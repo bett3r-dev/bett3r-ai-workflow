@@ -11,6 +11,9 @@
                                        attach this laptop to the session and answer its rings
   blueprint-pv4 status                 the record's host and session, the sign-in, the attachment
   blueprint-pv4 disconnect             detach, stop this checkout's listener, remove the record
+  blueprint-pv4 show-branch [--host <url>]
+                                       open a code session on this checkout's pushed branch,
+                                       adopt its change, print the board link
 
 login is RFC 8628 against pv4's device sign-in (POST /_pv4/device/code, then polls POST
 /_pv4/device/token, pv4 web/device.go); the pv4s_ token is kept owner-only (0600) in
@@ -36,9 +39,22 @@ which the SessionStart hook reads; it removes the file when it ends (SIGTERM, SI
 SIGHUP or a refusal). disconnect sends DetachLaptop for the record's session and SIGTERMs
 the listener the pid file names.
 
+show-branch (the code-first session, blueprint-pv4 docs/designs/code-first-session.md)
+refuses a checkout on no branch (SHOW_NO_BRANCH), and one whose branch has no upstream on
+origin or holds commits its upstream lacks (SHOW_NOT_PUSHED: Blueprint reads pushed tips
+only; unpushed branches are not supported yet). It posts OpenCodeSession {id (a fresh
+uuid), name, repository, branch} to /api/session_engine/open-code-session; a refusal
+naming an open session of the branch (ABranchIsOpenedOnce) makes that session the one
+used. It reads SessionCodeChanges (GET /api/session_engine/session-code-changes?session_id=)
+before and after one AdoptCodeChange (POST .../session/<id>/adopt-code-change, {}), prints
+<host>/sessions/<id>/board and the new elements adopted, and those it left (edits and
+removals). A branch Blueprint has not read against its merge-base yet (ACodeChangeIsRead)
+is SHOW_NOT_READ with the board link and how to retry; it never retries itself. pv4's /api
+refusal is {field, message} with no invariant name, so both are told by their message.
+
 Refusals print one line starting with their code (CONNECT_NO_SESSION, CONNECT_SEVERAL,
 CONNECT_NOT_SIGNED_IN, CONNECT_NO_ORIGIN, CONNECT_HOST_REQUIRED, LISTEN_HELD,
-LISTEN_FAILED) and exit 1; a usage error exits 2. The TS /blueprint command's
+LISTEN_FAILED, SHOW_NO_BRANCH, SHOW_NOT_PUSHED, SHOW_NOT_READ, SHOW_REFUSED) and exit 1; a usage error exits 2. The TS /blueprint command's
 blueprint-connection.json is never read or written.
 """
 
@@ -56,6 +72,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 
 CLIENT_ID = "blueprint-cli"
 DEVICE_CODE_PATH = "/_pv4/device/code"
@@ -95,6 +112,14 @@ def seconds(name, default):
 REATTACH_S = seconds("BLUEPRINT_PV4_REATTACH_S", 240.0)  # 4 minutes on a 10-minute lease
 ANSWER_S = seconds("BLUEPRINT_PV4_ANSWER_S", 8.0)  # the ring takes an answer for 10 s less 2
 RECONNECT_S = seconds("BLUEPRINT_PV4_RECONNECT_S", 1.0)  # first wait before a reconnect; doubles to 30 s
+# The code-first session (blueprint-pv4 modules/session_engine: capability session_engine.code).
+OPEN_CODE_SESSION_PATH = "/api/session_engine/open-code-session"
+CODE_CHANGES_PATH = "/api/session_engine/session-code-changes"
+BOARD_PAGE = "%s/sessions/%s/board"
+# ABranchIsOpenedOnce: "<branch> is shown by open session <name> (<id>) already: open that one".
+OPENED_ONCE = re.compile(r"is shown by open session .* \(([0-9A-Fa-f-]{36})\) already")
+# ACodeChangeIsRead: "Blueprint has not read <branch>'s change against its merge-base yet: ...".
+NOT_READ = "against its merge-base yet"
 STOP_WAIT_S = 3.0  # disconnect waits this long for a stopped listener to exit before it detaches
 
 
@@ -624,6 +649,87 @@ def cmd_listen(args):
     return 0
 
 
+# ---- show-branch: the code-first session ------------------------------------
+
+def pushed_branch():
+    """(repository, branch Blueprint knows) of this checkout; refused unless the branch
+    is pushed to origin with nothing left unpushed."""
+    _, repository, local = checkout()
+    if not local:
+        raise Refused("SHOW_NO_BRANCH: this checkout is on no branch; check out the branch to show")
+    remote = git("config", "--get", "branch.%s.remote" % local)
+    merge = git("config", "--get", "branch.%s.merge" % local)
+    upstream = git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
+    if remote != "origin" or not merge.startswith("refs/heads/") or not upstream:
+        raise Refused("SHOW_NOT_PUSHED: %s has no upstream on origin. Blueprint shows a pushed branch only "
+                      "(unpushed branches are not supported yet): run `git push -u origin %s`, then show-branch again" % (local, local))
+    ahead = git("rev-list", "--count", "@{u}..HEAD")
+    if ahead and ahead != "0":
+        raise Refused("SHOW_NOT_PUSHED: %s commit(s) on %s are not pushed. Blueprint shows the pushed tip only "
+                      "(unpushed commits are not supported yet): push them, then show-branch again" % (ahead, local))
+    return repository, merge[len("refs/heads/"):]
+
+
+def answered(host, status, out, what):
+    """Refused for an answer that is neither 200 nor a refusal show-branch handles."""
+    if status == 401:
+        raise Refused("CONNECT_NOT_SIGNED_IN: %s no longer takes this laptop's sign-in; run `blueprint-pv4 login --host %s`" % (host, host))
+    if status == 403:
+        raise Refused("SHOW_REFUSED: %s refused %s (403): your role may not open or adopt a code session (a contributor may; a viewer may not)" % (host, what))
+    message = out.get("message", "") if isinstance(out, dict) else ""
+    raise Refused("SHOW_REFUSED: %s answered %d to %s%s" % (host, status, what, ": " + message if message else ""))
+
+
+def code_changes(host, token, session):
+    status, rows = request("GET", host + CODE_CHANGES_PATH + "?" + urllib.parse.urlencode({"session_id": session}), token)
+    if status != 200 or not isinstance(rows, list):
+        answered(host, status, rows, "SessionCodeChanges")
+    return [r for r in rows if isinstance(r, dict)]
+
+
+def change_line(r):
+    if r.get("kind") == "edge":
+        return "edge %s: %s -> %s" % (r.get("edge_kind") or "", r.get("from_key"), r.get("to_key"))
+    return "%s %s (%s)" % (r.get("type") or "node", r.get("label") or r.get("key"), r.get("subdomain") or "no subdomain")
+
+
+def cmd_show_branch(args):
+    repository, branch = pushed_branch()
+    _, record = read_record()
+    host, token = signed_in_host(args.host or (record or {}).get("host"))
+    session = str(uuid.uuid4())
+    status, out = request("POST", host + OPEN_CODE_SESSION_PATH, token,
+                          body={"id": session, "name": branch, "repository": repository, "branch": branch})
+    if status == 422 and isinstance(out, dict) and OPENED_ONCE.search(out.get("message", "")):
+        session = OPENED_ONCE.search(out["message"]).group(1)
+        print("%s already has an open session, %s: showing it." % (branch, session))
+    elif status != 200:
+        answered(host, status, out, "OpenCodeSession")
+    board = BOARD_PAGE % (host, session)
+    before = code_changes(host, token, session)
+    status, out = request("POST", host + SESSION_COMMAND_PATH % (session, "adopt-code-change"), token, body={})
+    if status == 422 and isinstance(out, dict) and NOT_READ in out.get("message", ""):
+        raise Refused("SHOW_NOT_READ: %s\nThe session is open: %s\nSteward reads the branch's change with its next extraction "
+                      "(after a push, when it polls %s). Run show-branch again then; it adopts into the same session." % (out["message"], board, repository))
+    if status != 200:
+        answered(host, status, out, "AdoptCodeChange")
+    after = code_changes(host, token, session)
+    left = {(r.get("kind"), r.get("key")) for r in after}
+    adopted = [r for r in before if r.get("change") == "new" and (r.get("kind"), r.get("key")) not in left]
+    print("Board: %s" % board)
+    if adopted:
+        print("Adopted %d new element(s) from %s %s:" % (len(adopted), repository, branch))
+        for r in adopted:
+            print("  " + change_line(r))
+    else:
+        print("Nothing new to adopt: the board already holds %s's new elements." % branch)
+    if after:
+        print("Not adopted (Blueprint adopts new elements only, not edits or removals yet):")
+        for r in after:
+            print("  %s %s" % (r.get("change"), change_line(r)))
+    return 0
+
+
 def parser():
     p = argparse.ArgumentParser(prog="blueprint-pv4", description="Sign this laptop in to Blueprint (pv4) and connect a checkout to its session.")
     sub = p.add_subparsers(dest="command", required=True)
@@ -649,6 +755,9 @@ def parser():
     s.set_defaults(run=cmd_status)
     s = sub.add_parser("disconnect", help="detach, stop the listener, remove the record")
     s.set_defaults(run=cmd_disconnect)
+    s = sub.add_parser("show-branch", help="show this checkout's pushed branch's change on a code session's board")
+    s.add_argument("--host")
+    s.set_defaults(run=cmd_show_branch)
     return p
 
 

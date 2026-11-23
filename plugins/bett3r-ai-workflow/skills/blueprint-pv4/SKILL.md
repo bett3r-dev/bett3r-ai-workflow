@@ -30,6 +30,8 @@ Each tool is a pv4 command or read model, named as the tenant names it. Among th
 - **Writes**: ProposeChange, UnlinkElements, WriteComments, ResolveComments, RaiseForks, ChooseOptions, CiteSources, PostMapNodes, StrikeMapNodes, NoteMapLists, GroundMap.
 - **Reads**: DesignElements, ShapeFields, Discussion, SessionMaps, MapNodes, MapLinks, MapForks, ForkOptions, MapNotes, DesignRuns, Search, Why, BoardGraph.
 
+OpenCodeSession, AdoptCodeChange and SessionCodeChanges show a pushed branch's change on a code session's board; they are the person's `/blueprint-show-branch`, run when the person types it.
+
 Read the session's design, discussion and map before you write to it. Every write is one transaction, recorded and attributed to whoever the token or key acts as; a no-op answer means the session already holds it, so treat it as success.
 
 ## The person's presses

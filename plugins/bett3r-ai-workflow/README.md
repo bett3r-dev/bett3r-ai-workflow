@@ -21,7 +21,7 @@ Fleet:
 | Multi | `/bett3r-ai-workflow:start-multi` | Drives N units through the flow unattended, one worktree each, parallel where safe. Every unit PR targets one integration branch, `int/<run-id>`; the run ends at N PRs, merging nothing. `/bett3r-ai-workflow:design-multi` does the same for N designs, batching the genuine forks into one sitting. |
 | Land | `/bett3r-ai-workflow:merge-multi` | After review, in a fresh session: merges the unit PRs into the integration branch (conflicts resolved once), runs the gate once there, opens one integration PR. `--land` merges it. |
 
-Utilities: `/bett3r-ai-workflow:commit` (logically grouped commits for ad-hoc work), `/bett3r-ai-workflow:run-report` (where a unit's time and tokens went, from the transcripts; `--aggregate` compares runs by plugin version), `/bett3r-ai-workflow:cpu-pool` (lift the compiler token pool before a compile-heavy fleet), `/bett3r-ai-workflow:blueprint-send` (this conversation into Blueprint's memory, the secret check first) and `/bett3r-ai-workflow:blueprint` (`connect` this checkout to its hosted Blueprint session and run the local listener your Asks ring; `disconnect`; `status`; `docs/adr/ADR-018`).
+Utilities: `/bett3r-ai-workflow:commit` (logically grouped commits for ad-hoc work), `/bett3r-ai-workflow:run-report` (where a unit's time and tokens went, from the transcripts; `--aggregate` compares runs by plugin version), `/bett3r-ai-workflow:cpu-pool` (lift the compiler token pool before a compile-heavy fleet), `/bett3r-ai-workflow:blueprint-send` (this conversation into Blueprint's memory, the secret check first), `/bett3r-ai-workflow:blueprint-show-branch` (this checkout's pushed branch on a pv4 tenant's board: a code session opened on it, its new elements adopted, the board link printed; only when you type it) and `/bett3r-ai-workflow:blueprint` (`connect` this checkout to its hosted Blueprint session and run the local listener your Asks ring; `disconnect`; `status`; `docs/adr/ADR-018`).
 
 ## The gate is the host repo's
 
@@ -46,7 +46,7 @@ Roles and method ship here; domain knowledge stays in the host repo and its fram
 
 In a repo with a `.blueprint/` design layer, `/design` opens a second surface: decisions still go to the committed design, structure goes to a live board the user watches, through the `blueprint-mcp` tools. The `blueprint-design` skill carries the standing rules, `blueprint-pending` the rule for the hook line below, and `skills/blueprint-design/BOARD-SETUP.md` everything downstream of a board being present, opened only when the command's gates say so.
 
-This mode, both skills and their hooks are the TypeScript `blueprint-mcp` board (a local board, or `/blueprint connect`). A pv4 tenant (blueprint-pv4) is a different server: the `blueprint-pv4` skill carries how to connect a local session to it and the rules for its tools, and the plugin's `bin/blueprint-pv4` is its CLI (`login` by device code, `logout`, `whoami`, `connect`, `listen`, `status`, `disconnect`).
+This mode, both skills and their hooks are the TypeScript `blueprint-mcp` board (a local board, or `/blueprint connect`). A pv4 tenant (blueprint-pv4) is a different server: the `blueprint-pv4` skill carries how to connect a local session to it and the rules for its tools, and the plugin's `bin/blueprint-pv4` is its CLI (`login` by device code, `logout`, `whoami`, `connect`, `listen`, `status`, `disconnect`, `show-branch`).
 
 ## Glossary
 

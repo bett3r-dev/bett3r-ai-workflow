@@ -2054,6 +2054,13 @@ cat >"$TMP/pv4-server.py" <<'PYPV4'
 # /api/session_engine/open-laptop-rings lists the script's "open" rows on the
 # session_id asked whose "from_stream" connection has opened and whose run no
 # answer has taken yet, as the read model drops an answered ring.
+#
+# show-branch's half (the code-first session) follows the same script: POST
+# /api/session_engine/open-code-session takes the script's "open" replies in turn
+# ([status, body], the last repeated; none: 200 {"id": <the id sent>}), POST
+# .../session/<id>/adopt-code-change its "adopt" replies (none: 200 {}), and GET
+# /api/session_engine/session-code-changes answers its "changes"[n] rows on the
+# n-th read (the last repeated; none: []).
 import json, sys, threading, time, urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 try:
@@ -2067,7 +2074,13 @@ script_path = sys.argv[3] if len(sys.argv) > 3 else ""
 TOKEN = "pv4s_stubtoken0123456789"
 polls = {"n": 0}
 lock = threading.Lock()
-listen = {"streams": 0, "taken": set(), "answers": {}}
+listen = {"streams": 0, "taken": set(), "answers": {}, "open": 0, "adopt": 0, "changes": 0}
+def in_turn(name, default):
+    replies = script().get(name) or [default]
+    with lock:
+        n = listen[name]
+        listen[name] = n + 1
+    return replies[min(n, len(replies) - 1)]
 def script():
     try:
         return json.load(open(script_path))
@@ -2116,7 +2129,15 @@ class H(BaseHTTPRequestHandler):
                 self.reply(status, out); return
             if parts[5] in ("attach-laptop", "detach-laptop"):
                 self.reply(200, {}); return
+            if parts[5] == "adopt-code-change":
+                status, out = in_turn("adopt", [200, {}])
+                self.reply(status, out); return
             self.reply(404, {"error": "no such route"}); return
+        if u.path == "/api/session_engine/open-code-session":
+            if self.headers.get("Authorization", "") != "Bearer " + TOKEN:
+                self.reply(401, {"message": "sign in first"}); return
+            status, out = in_turn("open", [200, {"id": (body or {}).get("id") if isinstance(body, dict) else None}])
+            self.reply(status, out); return
         if u.path == "/_pv4/device/code":
             if form.get("client_id") != "blueprint-cli":
                 self.reply(400, {"error": "invalid_client", "error_description": "not a client this app signs in"}); return
@@ -2164,6 +2185,8 @@ class H(BaseHTTPRequestHandler):
                     self.wfile.flush()
             except OSError:
                 pass
+        elif u.path == "/api/session_engine/session-code-changes":
+            self.reply(200, in_turn("changes", [])); return
         elif u.path == "/api/session_engine/open-laptop-rings":
             q = dict(urllib.parse.parse_qsl(u.query))
             with lock:
@@ -2782,6 +2805,143 @@ print(sum(p.endswith("/attach-laptop") for p in paths[d[0]:]) if d else "no deta
     *) fail 'listen where a live listener holds the pid file prints LISTEN_HELD and leaves the file' "exit $pstatus" "stdout: [$( cat "$TMP/pout" )]" "stderr: $( cat "$TMP/perr" )" ;;
   esac
   rm -f "$PV4_PIDFILE"
+  stop_pv4_server
+fi
+
+# ── Showing a branch on the board (bin/blueprint-pv4 show-branch) ────────────
+#
+# The code-first session (blueprint-pv4 docs/designs/code-first-session.md):
+# show-branch takes the checkout's plain repository and its pushed branch,
+# refuses an unpushed one, opens a code session (OpenCodeSession, a fresh uuid;
+# a refusal naming the branch's open session makes that one used), reads
+# SessionCodeChanges, adopts once (AdoptCodeChange) and prints the board link
+# and what it adopted; a change not read yet (ACodeChangeIsRead) is SHOW_NOT_READ,
+# one adopt and no retry. The stub answers by the script in $TMP/pv4-listen.json.
+
+printf '\nblueprint-pv4 show-branch (the code-first session)\n'
+
+PV4_S1=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa
+PV4_NEW_CMD='{"session_id": "X", "key": "checkout_cmd_refund-order", "kind": "node", "change": "new", "type": "command", "label": "RefundOrder", "subdomain": "checkout", "from_key": "", "to_key": "", "edge_kind": ""}'
+PV4_NEW_EDGE='{"session_id": "X", "key": "checkout_cmd_refund-order|checkout_evt_order-refunded|produces", "kind": "edge", "change": "new", "type": "", "label": "", "subdomain": "", "from_key": "checkout_cmd_refund-order", "to_key": "checkout_evt_order-refunded", "edge_kind": "produces"}'
+PV4_EDITED='{"session_id": "X", "key": "checkout_agg_orders", "kind": "node", "change": "edited", "type": "aggregate", "label": "Orders", "subdomain": "checkout", "from_key": "", "to_key": "", "edge_kind": ""}'
+pv4_git(){ GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -C "$TMP/pv4-repo" -c user.name=t -c user.email=t@example.com "$@" >/dev/null 2>&1; }
+# pv4_pushed [ahead]: the checkout's feat/x with one commit, origin/feat/x its
+# upstream at that commit; with "ahead", one more commit on top, not pushed.
+pv4_pushed(){
+  pv4_repo git@github.com:Acme/Shop.git feat/x
+  pv4_git commit -q --allow-empty -m one
+  pv4_git update-ref refs/remotes/origin/feat/x HEAD
+  pv4_git config branch.feat/x.remote origin
+  pv4_git config branch.feat/x.merge refs/heads/feat/x
+  [ "$#" = 0 ] || [ "$1" != ahead ] || pv4_git commit -q --allow-empty -m two
+}
+# pv4_show_script <json>: the stub's replies, from a fresh stub (counters at 0).
+pv4_show_script(){ printf '%s\n' "$1" >"$TMP/pv4-listen.json"; stop_pv4_server; start_pv4_server; pv4_creds; }
+pv4_creds(){
+  rm -rf "$TMP/pv4-home"; mkdir -p "$TMP/pv4-home/.config/blueprint-pv4"
+  printf '{"hosts": {"%s": {"token": "pv4s_stubtoken0123456789"}}}\n' "$PV4_HOST" >"$PV4_CREDS"
+}
+
+if ! command -v python3 >/dev/null 2>&1 || [ ! -f "$PV4_BIN" ]; then
+  fail 'bin/blueprint-pv4 and python3 are there for the show-branch cases' "bin: $PV4_BIN"
+else
+  pv4_show_script '{}'
+
+  # ── an unpushed branch is refused, nothing asked of the host ──
+  pv4_repo git@github.com:acme/shop.git feat/x
+  pv4_run show-branch
+  case $( cat "$TMP/pout" ) in
+    SHOW_NOT_PUSHED*'no upstream'*'not supported yet'*'git push -u origin feat/x'*)
+      if [ "$pstatus" = 1 ] && [ "$( pv4_count open-code-session )" = 0 ]; then
+        pass 'show-branch on a branch with no upstream prints SHOW_NOT_PUSHED (unpushed branches not supported yet) and opens nothing'
+      else
+        fail 'show-branch on a branch with no upstream prints SHOW_NOT_PUSHED (unpushed branches not supported yet) and opens nothing' "exit $pstatus" "opens: $( pv4_count open-code-session )"
+      fi ;;
+    *) fail 'show-branch on a branch with no upstream prints SHOW_NOT_PUSHED (unpushed branches not supported yet) and opens nothing' "exit $pstatus" "stdout: [$( cat "$TMP/pout" )]" "stderr: $( cat "$TMP/perr" )" ;;
+  esac
+  pv4_pushed ahead
+  pv4_run show-branch
+  case $( cat "$TMP/pout" ) in
+    'SHOW_NOT_PUSHED: 1 commit(s) on feat/x are not pushed'*)
+      if [ "$pstatus" = 1 ] && [ "$( pv4_count open-code-session )" = 0 ]; then
+        pass 'show-branch with commits its upstream lacks prints SHOW_NOT_PUSHED and opens nothing'
+      else
+        fail 'show-branch with commits its upstream lacks prints SHOW_NOT_PUSHED and opens nothing' "exit $pstatus" "opens: $( pv4_count open-code-session )"
+      fi ;;
+    *) fail 'show-branch with commits its upstream lacks prints SHOW_NOT_PUSHED and opens nothing' "exit $pstatus" "stdout: [$( cat "$TMP/pout" )]" "stderr: $( cat "$TMP/perr" )" ;;
+  esac
+
+  # ── a pushed branch: opened, adopted, the board link and what was adopted ──
+  pv4_show_script "{\"changes\": [[$PV4_NEW_CMD, $PV4_NEW_EDGE, $PV4_EDITED], [$PV4_EDITED]]}"
+  pv4_pushed
+  pv4_run show-branch
+  pshow=$( python3 - "$TMP/preq" "$TMP/pout" "$PV4_HOST" <<'PYSHOW' 2>&1
+import json, re, sys
+reqs = [json.loads(l) for l in open(sys.argv[1])]
+out, host = open(sys.argv[2]).read(), sys.argv[3]
+bearer = "Bearer pv4s_stubtoken0123456789"
+bad = []
+opens = [r for r in reqs if r["path"] == "/api/session_engine/open-code-session"]
+if len(opens) != 1: bad.append("opens: %r" % opens)
+else:
+    j = opens[0].get("json") or {}
+    if opens[0]["auth"] != bearer: bad.append("open's auth %r" % opens[0]["auth"])
+    if not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", str(j.get("id"))): bad.append("open's id %r is not a fresh uuid" % j.get("id"))
+    if j.get("repository") != "github.com/acme/shop" or j.get("branch") != "feat/x" or j.get("name") != "feat/x": bad.append("open's body %r" % j)
+    sid = j.get("id")
+    adopts = [r for r in reqs if r["path"].endswith("/adopt-code-change")]
+    if [(r["path"], r["auth"], r.get("json")) for r in adopts] != [("/api/session_engine/session/%s/adopt-code-change" % sid, bearer, {})]: bad.append("adopts: %r" % adopts)
+    reads = [r for r in reqs if r["path"] == "/api/session_engine/session-code-changes"]
+    if [r["query"].get("session_id") for r in reads] != [sid, sid]: bad.append("SessionCodeChanges reads: %r" % reads)
+    if "Board: %s/sessions/%s/board" % (host, sid) not in out: bad.append("no board link for %s" % sid)
+for want in ("Adopted 2 new element(s) from github.com/acme/shop feat/x:", "  command RefundOrder (checkout)",
+             "  edge produces: checkout_cmd_refund-order -> checkout_evt_order-refunded", "not edits or removals yet", "  edited aggregate Orders (checkout)"):
+    if want not in out: bad.append("stdout lacks %r" % want)
+print("; ".join(bad) or "ok")
+PYSHOW
+)
+  if [ "$pstatus" = 0 ] && [ "$pshow" = ok ]; then
+    pass 'show-branch opens a code session on the plain repository and branch (a fresh uuid), adopts once, prints the board link, the new elements adopted and the edits left'
+  else
+    fail 'show-branch opens a code session on the plain repository and branch (a fresh uuid), adopts once, prints the board link, the new elements adopted and the edits left' \
+      "exit $pstatus" "$pshow" "stdout: $( cat "$TMP/pout" )"
+  fi
+
+  # ── the branch's open session is the one shown ──
+  pv4_show_script "{\"open\": [[422, {\"field\": \"branch\", \"message\": \"feat/x is shown by open session Refunds ($PV4_S1) already: open that one\"}]], \"changes\": [[$PV4_NEW_CMD], []]}"
+  pv4_run show-branch
+  if [ "$pstatus" = 0 ] && [ "$( pv4_count "/session/$PV4_S1/adopt-code-change" )" = 1 ] && [ "$( pv4_count open-code-session )" = 1 ] \
+     && grep -q "Board: $PV4_HOST/sessions/$PV4_S1/board" "$TMP/pout"; then
+    pass 'show-branch refused ABranchIsOpenedOnce adopts into the session the refusal names and links its board'
+  else
+    fail 'show-branch refused ABranchIsOpenedOnce adopts into the session the refusal names and links its board' "exit $pstatus" "stdout: $( cat "$TMP/pout" )" "requests: $( cat "$TMP/preq" )"
+  fi
+
+  # ── a change not read yet: said, how to retry, one adopt only ──
+  pv4_show_script "{\"adopt\": [[422, {\"field\": \"\", \"message\": \"Blueprint has not read feat/x's change against its merge-base yet: it does with the branch's next extraction\"}]]}"
+  pv4_run show-branch
+  case $( cat "$TMP/pout" ) in
+    "SHOW_NOT_READ: Blueprint has not read feat/x's change"*"$PV4_HOST/sessions/"*"/board"*"Run show-branch again"*)
+      if [ "$pstatus" = 1 ] && [ "$( pv4_count adopt-code-change )" = 1 ]; then
+        pass 'show-branch refused ACodeChangeIsRead prints SHOW_NOT_READ with the board link and how to retry, after one adopt'
+      else
+        fail 'show-branch refused ACodeChangeIsRead prints SHOW_NOT_READ with the board link and how to retry, after one adopt' "exit $pstatus" "adopts: $( pv4_count adopt-code-change )"
+      fi ;;
+    *) fail 'show-branch refused ACodeChangeIsRead prints SHOW_NOT_READ with the board link and how to retry, after one adopt' "exit $pstatus" "stdout: [$( cat "$TMP/pout" )]" "stderr: $( cat "$TMP/perr" )" ;;
+  esac
+
+  # ── a role that may not: SHOW_REFUSED, nothing adopted ──
+  pv4_show_script '{"open": [[403, {"message": "your role viewer may not run OpenCodeSession"}]]}'
+  pv4_run show-branch
+  case $( cat "$TMP/pout" ) in
+    SHOW_REFUSED*403*)
+      if [ "$pstatus" = 1 ] && [ "$( pv4_count adopt-code-change )" = 0 ]; then
+        pass 'show-branch refused 403 prints SHOW_REFUSED and adopts nothing'
+      else
+        fail 'show-branch refused 403 prints SHOW_REFUSED and adopts nothing' "exit $pstatus" "adopts: $( pv4_count adopt-code-change )"
+      fi ;;
+    *) fail 'show-branch refused 403 prints SHOW_REFUSED and adopts nothing' "exit $pstatus" "stdout: [$( cat "$TMP/pout" )]" ;;
+  esac
   stop_pv4_server
 fi
 
