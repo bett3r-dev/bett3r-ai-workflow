@@ -43,6 +43,10 @@ GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 GIT_AUTHOR_NAME=pool-test GIT_AUTHOR_EMAIL=pool@test GIT_COMMITTER_NAME=pool-test GIT_COMMITTER_EMAIL=pool@test
 export GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE WORKTREE_POOL_INSTALL WORKTREE_POOL_BUILD
+# No dependency cloner unless a case asks for one: the machine running this may
+# have a real `new-worktree` on PATH, which provision would otherwise detect and
+# run against these fixtures. The clone-deps section unsets it on purpose.
+WORKTREE_POOL_CLONE_DEPS=''; export WORKTREE_POOL_CLONE_DEPS
 
 passed=0
 failed=0
@@ -679,6 +683,133 @@ check 'regenerate: out_gen.txt carries both units' "$( g show int:out_gen.txt | 
 pool "$TMP/out" regenerate "$UB"
 v=$( verdict "$TMP/out" )
 check 'regenerate: a second run finds nothing to commit' "$( attr "$v" outcome ) regen=$( attr "$v" regen )" 'regenerated regen=clean' "$( cat "$TMP/out" )"
+
+# ---------------------------------------------------------------------------
+printf '\nprovision + clone-deps — new worktrees get the host'\''s copy-on-write dependency trees, never a bare add\n\n'
+# ---------------------------------------------------------------------------
+# The stub stands in for ~/bin/new-worktree: it logs its argv and copies the
+# main checkout's node_modules/ into the worktree it is handed, which is what
+# --deps-only does with a copy-on-write clone. STUB_MODE=refuse exits non-zero
+# having written nothing (no COW filesystem, nothing built to clone);
+# STUB_MODE=half exits non-zero after writing a partial tree.
+CLONE_LOG="$TMP/clone.log"; export CLONE_LOG
+mkdir -p "$TMP/stubbin" "$HOME/bin"
+cat > "$TMP/stubbin/new-worktree" <<'STUB'
+#!/bin/sh
+printf '%s\n' "$*" >> "$CLONE_LOG"
+while [ $# -gt 0 ]; do case $1 in --from) S=$2; shift 2 ;; --deps-only) W=$2; shift 2 ;; *) shift ;; esac; done
+case "${STUB_MODE:-ok}" in
+  refuse) exit 1 ;;
+  half) mkdir -p "$W/node_modules"; exit 1 ;;
+esac
+cp -R "$S/node_modules" "$W/node_modules"
+STUB
+chmod +x "$TMP/stubbin/new-worktree"
+cp "$TMP/stubbin/new-worktree" "$HOME/bin/new-worktree"
+# PATH without any real new-worktree, so the ~/bin case cannot be shadowed by one.
+CLEAN_PATH=''
+OLDIFS=$IFS; IFS=:
+for d in $PATH; do [ -x "$d/new-worktree" ] || CLEAN_PATH="${CLEAN_PATH:+$CLEAN_PATH:}$d"; done
+IFS=$OLDIFS
+
+new_repo repo-k
+mkdir -p "$REPO/node_modules/dep" && printf 'cow\n' > "$REPO/node_modules/dep/index.js"
+WK1="$TMP/pool-k/wt-1"; WK2="$TMP/pool-k/wt-2"
+: > "$CLONE_LOG"
+( unset WORKTREE_POOL_CLONE_DEPS; PATH="$TMP/stubbin:$CLEAN_PATH"; pool "$TMP/out" provision 2 --root "$TMP/pool-k" )
+v=$( verdict "$TMP/out" )
+check 'clone-deps: a new-worktree on PATH is the default cloner, run for each new worktree' \
+      "$( attr "$v" outcome ) cloner=$( attr "$v" cloner ) cloned=$( attr "$v" cloned ) fallback=$( attr "$v" fallback )" \
+      'provisioned cloner=default cloned=2 fallback=0' "$( cat "$TMP/out" )"
+check 'clone-deps: it is called as --from <main checkout> --deps-only <worktree>' \
+      "$( head -n 1 "$CLONE_LOG" )" "--from $REPO --deps-only $WK1" "$( cat "$CLONE_LOG" )"
+check 'clone-deps: both worktrees hold the cloned node_modules/' \
+      "$( cat "$WK1/node_modules/dep/index.js" 2>/dev/null )+$( cat "$WK2/node_modules/dep/index.js" 2>/dev/null )" 'cow+cow'
+
+: > "$CLONE_LOG"
+( unset WORKTREE_POOL_CLONE_DEPS; PATH="$TMP/stubbin:$CLEAN_PATH"; pool "$TMP/out" provision 2 --root "$TMP/pool-k" )
+v=$( verdict "$TMP/out" )
+check 'clone-deps: reused worktrees are not cloned into again' "$( attr "$v" outcome ) cloned=$( attr "$v" cloned )" 'provisioned cloned=0' "$( cat "$TMP/out" )"
+check_empty 'clone-deps: and the cloner was not called' "$( cat "$CLONE_LOG" )"
+
+pool "$TMP/out" reset "$WK1" task --install "$STUB_INSTALL" --build "$STUB_BUILD"
+v=$( verdict "$TMP/out" )
+check 'clone-deps: reset keeps the cloned tree (ignored, so clean leaves it)' \
+      "$( attr "$v" outcome ) $( cat "$WK1/node_modules/dep/index.js" 2>/dev/null )" 'reset cow' "$( cat "$TMP/out" )"
+pool "$TMP/out" teardown --root "$TMP/pool-k"
+v=$( verdict "$TMP/out" )
+check 'clone-deps: teardown removes worktrees holding cloned trees' "$( attr "$v" outcome ) n=$( attr "$v" n )" 'removed n=2' "$( cat "$TMP/out" )"
+check 'clone-deps: the main checkout'\''s own node_modules/ is untouched' "$( cat "$REPO/node_modules/dep/index.js" )" 'cow'
+
+( unset WORKTREE_POOL_CLONE_DEPS; PATH="$CLEAN_PATH"; pool "$TMP/out" provision 1 --root "$TMP/pool-k" )
+v=$( verdict "$TMP/out" )
+check 'clone-deps: with none on PATH, ~/bin/new-worktree is the default' \
+      "$( attr "$v" cloner ) cloned=$( attr "$v" cloned )" 'default cloned=1' "$( cat "$TMP/out" )"
+pool "$TMP/out" teardown --root "$TMP/pool-k"
+
+mv "$HOME/bin/new-worktree" "$HOME/bin/new-worktree.off"
+( unset WORKTREE_POOL_CLONE_DEPS; PATH="$CLEAN_PATH"; pool "$TMP/out" provision 1 --root "$TMP/pool-k" )
+v=$( verdict "$TMP/out" )
+check 'clone-deps: no cloner anywhere is the plain add, cloner=none' \
+      "$( attr "$v" outcome ) cloner=$( attr "$v" cloner ) cloned=$( attr "$v" cloned )" 'provisioned cloner=none cloned=0' "$( cat "$TMP/out" )"
+check 'clone-deps: and the worktree has no node_modules/' "$( [ -e "$WK1/node_modules" ] && printf present || printf absent )" 'absent'
+pool "$TMP/out" teardown --root "$TMP/pool-k"
+mv "$HOME/bin/new-worktree.off" "$HOME/bin/new-worktree"
+
+( unset WORKTREE_POOL_CLONE_DEPS; PATH="$TMP/stubbin:$CLEAN_PATH"; pool "$TMP/out" provision 1 --root "$TMP/pool-k" --clone-deps '' )
+v=$( verdict "$TMP/out" )
+check 'clone-deps: an empty --clone-deps turns the default off' "$( attr "$v" cloner ) cloned=$( attr "$v" cloned )" 'none cloned=0' "$( cat "$TMP/out" )"
+pool "$TMP/out" teardown --root "$TMP/pool-k"
+
+# The host declares its own cloner; it wins over the environment, and the
+# {worktree} placeholder and POOL_SOURCE both reach it.
+printf '{"worktreePool":{"cloneDeps":"echo {worktree} >> %s && echo \\"$POOL_SOURCE\\" >> %s && mkdir {worktree}/node_modules"}}\n' "$CLONE_LOG" "$CLONE_LOG" > "$REPO/.blueprint.config.json"
+g add -A && g commit -q -m 'declare cloneDeps'
+: > "$CLONE_LOG"
+( WORKTREE_POOL_CLONE_DEPS='exit 9'; pool "$TMP/out" provision 1 --root "$TMP/pool-k" )
+v=$( verdict "$TMP/out" )
+check 'clone-deps: worktreePool.cloneDeps is the declared cloner, ahead of the environment' \
+      "$( attr "$v" outcome ) cloner=$( attr "$v" cloner ) cloned=$( attr "$v" cloned )" 'provisioned cloner=config cloned=1' "$( cat "$TMP/out" )"
+check 'clone-deps: {worktree} and POOL_SOURCE reach the command' "$( tr '\n' '|' < "$CLONE_LOG" )" "$WK1|$REPO|" "$( cat "$TMP/out" )"
+pool "$TMP/out" teardown --root "$TMP/pool-k"
+
+( WORKTREE_POOL_CLONE_DEPS='exit 9'; g rm -q --cached .blueprint.config.json >/dev/null; mv "$REPO/.blueprint.config.json" "$TMP/cfg.json"; g commit -q -m 'drop config'; pool "$TMP/out" provision 1 --root "$TMP/pool-k" )
+v=$( verdict "$TMP/out" )
+check 'clone-deps: without a declaration WORKTREE_POOL_CLONE_DEPS is the cloner' \
+      "$( attr "$v" outcome ) step=$( attr "$v" step ) rc=$( attr "$v" rc ) cloner=$( attr "$v" cloner )" 'failed step=clone-deps rc=9 cloner=env' "$( cat "$TMP/out" )"
+pool "$TMP/out" teardown --root "$TMP/pool-k"
+v=$( verdict "$TMP/out" )
+check 'clone-deps: what the failed provision added still tears down' "$( attr "$v" outcome )" 'removed' "$( cat "$TMP/out" )"
+
+printf '{"worktreePool":{"cloneDeps":"exit 7"}}\n' > "$REPO/.blueprint.config.json"
+g add -A && g commit -q -m 'failing cloneDeps'
+pool "$TMP/out" provision 1 --root "$TMP/pool-k"
+v=$( verdict "$TMP/out" )
+check 'clone-deps: a declared cloner that fails is failed step=clone-deps' \
+      "$( attr "$v" outcome ) step=$( attr "$v" step ) rc=$( attr "$v" rc ) cloner=$( attr "$v" cloner )" 'failed step=clone-deps rc=7 cloner=config' "$( cat "$TMP/out" )"
+pool "$TMP/out" teardown --root "$TMP/pool-k"
+
+printf '{"worktreePool":{"cloneDeps":["new-worktree"]}}\n' > "$REPO/.blueprint.config.json"
+g commit -q -am 'non-string cloneDeps'
+pool "$TMP/out" provision 1 --root "$TMP/pool-k"
+v=$( verdict "$TMP/out" )
+check 'clone-deps: a cloneDeps that is not a command string is a config error' \
+      "$( attr "$v" outcome ) reason=$( attr "$v" reason )" 'error reason=worktreePool.cloneDeps-not-a-command' "$( cat "$TMP/out" )"
+check 'clone-deps: and adds no worktree' "$( g worktree list --porcelain | grep -c "^worktree $TMP/pool-k/" )" '0'
+g rm -q .blueprint.config.json && g commit -q -m 'no config'
+
+# The default cloner refusing (nothing to clone, no copy-on-write filesystem)
+# leaves the worktree as a plain add would; refusing after writing is a failure.
+( unset WORKTREE_POOL_CLONE_DEPS; PATH="$TMP/stubbin:$CLEAN_PATH"; STUB_MODE=refuse; export STUB_MODE; pool "$TMP/out" provision 1 --root "$TMP/pool-k" )
+v=$( verdict "$TMP/out" )
+check 'clone-deps: the default cloner refusing cleanly falls back to the plain add' \
+      "$( attr "$v" outcome ) cloned=$( attr "$v" cloned ) fallback=$( attr "$v" fallback )" 'provisioned cloned=0 fallback=1' "$( cat "$TMP/out" )"
+pool "$TMP/out" teardown --root "$TMP/pool-k"
+( unset WORKTREE_POOL_CLONE_DEPS; PATH="$TMP/stubbin:$CLEAN_PATH"; STUB_MODE=half; export STUB_MODE; pool "$TMP/out" provision 1 --root "$TMP/pool-k" )
+v=$( verdict "$TMP/out" )
+check 'clone-deps: the default cloner failing after writing a tree is failed, not a fallback' \
+      "$( attr "$v" outcome ) step=$( attr "$v" step ) cloner=$( attr "$v" cloner )" 'failed step=clone-deps cloner=default' "$( cat "$TMP/out" )"
+pool "$TMP/out" teardown --root "$TMP/pool-k"
 
 # ---------------------------------------------------------------------------
 printf '\nverdict lines — parse for every subcommand; a swallowed exit code cannot fake a pass\n\n'

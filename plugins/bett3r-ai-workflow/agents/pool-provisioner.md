@@ -22,7 +22,11 @@ The worktree path, the task branch, the host repo's install and build commands, 
 
 A fresh worktree holds `*.enc.*` and no decrypted sibling. For every `*.enc.*` whose decrypted sibling exists in the source checkout and not here, copy it or run the repo's decrypt task, and confirm with `git check-ignore` that the copy is ignored. Done when every `*.enc.*` has its sibling.
 
-## 2 — Reset the worktree through the tool
+## 2 — Keep the cloned dependency trees
+
+`worktree-pool provision` has already given a new worktree copy-on-write clones of the main checkout's `node_modules/` and Cargo `target/` (its verdict's `cloner=`, `cloned=`). Install and build on top of them: never delete them, `cargo clean` or reinstall from scratch, and never cut or re-cut the worktree yourself with `git worktree add`. A worktree that lacks a tree the main checkout has is reported in **Dependencies**, not repaired here.
+
+## 3 — Reset the worktree through the tool
 
 One call, in place of any hand-run install:
 
@@ -30,7 +34,7 @@ One call, in place of any hand-run install:
 
 `/build` resets through this same call before every slice, so readiness has one definition. Done when the call has printed its `WORKTREE-POOL:v1` line.
 
-## 3 — Confirm the scratchpad
+## 4 — Confirm the scratchpad
 
 Confirm the subdirectory you were handed exists and create it if it does not; worktrees are isolated, the session scratchpad is not.
 
@@ -51,6 +55,8 @@ Report `BLOCKED` and name what you found when `worktree-pool reset` printed no `
 **Worktree:** [path, and the task branch you reset it to]
 
 **Config staged:** [what you copied, or *none required*]
+
+**Dependencies:** [`node_modules/` / `target/` present before the reset, as cloned, or *none cloned*]
 
 **Scratchpad:** [path, confirmed]
 

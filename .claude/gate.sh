@@ -205,7 +205,7 @@ sh scripts/test-blueprint-design.sh
 PREFLIGHT_SH=dash sh scripts/test-blueprint-design.sh
 PREFLIGHT_SH=bash sh scripts/test-blueprint-design.sh
 EOF
-step worktree-pool full 'plugins/bett3r-ai-workflow/bin/worktree-pool' 'plugins/bett3r-ai-workflow/commands/*' 'scripts/test-worktree-pool.sh' <<'EOF'
+step worktree-pool full 'plugins/bett3r-ai-workflow/bin/worktree-pool' 'plugins/bett3r-ai-workflow/scripts/worktree-pool.py' 'plugins/bett3r-ai-workflow/commands/*' 'scripts/test-worktree-pool.sh' <<'EOF'
 sh scripts/test-worktree-pool.sh
 POOL_SH=dash dash scripts/test-worktree-pool.sh
 POOL_SH=bash bash scripts/test-worktree-pool.sh

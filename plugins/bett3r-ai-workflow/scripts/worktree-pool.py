@@ -31,15 +31,35 @@ Subcommands (run from the main checkout, which has the task branch checked out):
       min(width, --max-parallel, --pool-max), and 0 — no pool — when that is
       below 2.
 
-  provision <n> [--root DIR]
-      outcome=provisioned. Adds worktrees DIR/wt-1..n detached at the task
-      branch tip, one after another. DIR defaults to `<checkout>-pool`, a
+  provision <n> [--root DIR] [--clone-deps CMD]
+      outcome=provisioned cloner=<source> cloned=C fallback=F. Adds worktrees
+      DIR/wt-1..n detached at the task branch tip, one after another. DIR defaults to `<checkout>-pool`, a
       sibling of the checkout, never inside it (a nested tree is walked by the
       host repo's own test and typecheck globs). A path that is already one of
       this repo's worktrees is reused — unless it holds work (any tracked or
       untracked change, or a commit not on the task branch), which is
       outcome=refused reason=reused-worktree-holds-work path=<worktree>. It installs and builds nothing: every
       take of a worktree goes through `reset`, which does.
+
+      Copy-on-write dependency trees. A plain `git worktree add` leaves every
+      new worktree to install and compile from scratch (GBs and minutes each),
+      so right after adding one it runs the host's dependency cloner in the
+      main checkout: CMD with `{source}` (the main checkout) and `{worktree}`
+      (the new one) replaced by shell-quoted paths, also exported as
+      POOL_SOURCE / POOL_WORKTREE. The cloner is, first that applies:
+      --clone-deps (`cloner=flag`), `worktreePool.cloneDeps` in
+      `.blueprint.config.json` (`cloner=config`), the environment's
+      WORKTREE_POOL_CLONE_DEPS (`cloner=env`), then a `new-worktree` on PATH
+      or at ~/bin/new-worktree, run as `new-worktree --from {source}
+      --deps-only {worktree}` (`cloner=default`). An empty CMD at any level
+      means no cloner, as does finding none (`cloner=none`, today's plain
+      add). A reused worktree is never cloned into: its ignored trees survived
+      the last reset. A declared cloner that fails is outcome=failed
+      step=clone-deps; the default one failing (nothing built to clone, no
+      copy-on-write filesystem) on a worktree it left without a node_modules/
+      or target/ is counted in `fallback=` and the worktree is kept: `reset`
+      installs it the plain way. One that failed after writing either tree is
+      outcome=failed, since a half-cloned tree is worse than none.
 
   reset <worktree> <tip> --install CMD --build CMD
       outcome=reset. `git switch --detach <tip>`, `git clean -fd` (ignored
@@ -103,6 +123,8 @@ Subcommands (run from the main checkout, which has the task branch checked out):
 import json
 import os
 import re
+import shlex
+import shutil
 import subprocess
 import sys
 from urllib.parse import quote
@@ -366,14 +388,18 @@ def unlanded(wt, upstream):
 # --- provision / reset / land / teardown -------------------------------------------
 
 def cmd_provision(args):
-    pos, flags = parse_flags(args, {"--root"})
+    pos, flags = parse_flags(args, {"--root", "--clone-deps"})
     if len(pos) != 1:
         raise Usage("provision-takes-a-count")
     n = positive_int(pos[0], "count")
     top, branch = checkout()
     root = default_root(top, flags)
+    try:
+        cloner, source = clone_deps_command(top, flags)
+    except ConfigError as e:
+        return verdict("provision", "error", reason=str(e))
     _, tip, _ = git("rev-parse", branch)
-    made, registered = [], worktrees()
+    made, registered, cloned, fallback = [], worktrees(), 0, 0
     for i in range(1, n + 1):
         path = os.path.join(root, f"wt-{i}")
         if os.path.realpath(path) in registered:
@@ -393,8 +419,63 @@ def cmd_provision(args):
                 note(err)
                 return verdict("provision", "failed", step="worktree-add", path=enc([path]))
             note(f"added {path}")
+            if cloner:
+                rc = clone_deps(cloner, top, os.path.realpath(path))
+                if rc == 0:
+                    cloned += 1
+                elif source == "default" and not holds_dep_tree(path):
+                    note(f"default cloner refused {path} (rc={rc}); reset installs it the plain way")
+                    fallback += 1
+                else:
+                    return verdict("provision", "failed", step="clone-deps", rc=rc, cloner=source, path=enc([path]))
         made.append(path)
-    return verdict("provision", "provisioned", n=n, branch=branch, tip=tip, root=enc([root]), worktrees=enc(made))
+    return verdict("provision", "provisioned", n=n, branch=branch, tip=tip, root=enc([root]), worktrees=enc(made),
+                   cloner=source if cloner else "none", cloned=cloned, fallback=fallback)
+
+
+CLONE_ENV = "WORKTREE_POOL_CLONE_DEPS"
+DEP_TREES = ("node_modules", "target")
+
+
+def default_cloner():
+    """`new-worktree` on PATH, else ~/bin/new-worktree, else None."""
+    found = shutil.which("new-worktree")
+    if not found:
+        home = os.path.join(os.path.expanduser("~"), "bin", "new-worktree")
+        if os.path.isfile(home) and os.access(home, os.X_OK):
+            found = home
+    return found
+
+
+def clone_deps_command(top, flags):
+    """The dependency cloner's command template and where it came from."""
+    if "--clone-deps" in flags:
+        return flags["--clone-deps"].strip(), "flag"
+    pool = load_config(top).get("worktreePool")
+    if pool is not None and not isinstance(pool, dict):
+        raise ConfigError("worktreePool-not-an-object")
+    if isinstance(pool, dict) and "cloneDeps" in pool:
+        value = pool["cloneDeps"]
+        if not isinstance(value, str):
+            raise ConfigError("worktreePool.cloneDeps-not-a-command")
+        return value.strip(), "config"
+    env = os.environ.get(CLONE_ENV)
+    if env is not None:
+        return env.strip(), "env"
+    found = default_cloner()
+    if found:
+        return f"{shlex.quote(found)} --from {{source}} --deps-only {{worktree}}", "default"
+    return "", "none"
+
+
+def clone_deps(template, top, wt):
+    cmd = template.replace("{source}", shlex.quote(top)).replace("{worktree}", shlex.quote(wt))
+    env = dict(os.environ, POOL_SOURCE=top, POOL_WORKTREE=wt)
+    return subprocess.run(cmd, shell=True, cwd=top, env=env, stdout=sys.stderr.fileno()).returncode
+
+
+def holds_dep_tree(wt):
+    return any(os.path.lexists(os.path.join(wt, d)) for d in DEP_TREES)
 
 
 def run_host(cmd, wt):
@@ -479,17 +560,23 @@ class ConfigError(Exception):
     pass
 
 
-def regen_tooling(top):
-    """`designTooling.regenerate` and `.regenerateCheck`, each a command or None."""
+def load_config(top):
+    """The host's `.blueprint.config.json` as a dict; {} when it has none."""
     path = os.path.join(top, CONFIG)
     if not os.path.exists(path):
-        return None, None
+        return {}
     try:
         with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
     except (OSError, UnicodeDecodeError, ValueError):
         raise ConfigError("config-unparseable")
-    tools = data.get("designTooling") if isinstance(data, dict) else None
+    return data if isinstance(data, dict) else {}
+
+
+def regen_tooling(top):
+    """`designTooling.regenerate` and `.regenerateCheck`, each a command or None."""
+    data = load_config(top)
+    tools = data.get("designTooling")
     tools = tools if isinstance(tools, dict) else {}
     out = []
     for key in ("regenerate", "regenerateCheck"):
