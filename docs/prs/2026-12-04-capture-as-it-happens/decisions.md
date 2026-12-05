@@ -81,3 +81,35 @@ sources: [code:chunks, code:redact (plugins/bett3r-ai-workflow/hooks/blueprint-c
 rejected: drop the three over-1 MiB tests with the ask they lived beside — the code they pin survives
 supersedes: —
 The first pass removed the chunking tests with the old ask. The fix round restores them on the hook path: values past 900 KB go in at least two checks each under 1 MiB, a private key across the cut is masked (OVERLAP=0 turns it red), and overlapping spans mask to the furthest end (deleting the merge turns it red). Open follow-up (low): the private-key fixture mirrors the cut constant (109 × 8,192) instead of reading where the hook cut from the stub's log.
+
+## D11 — A line written on a detached HEAD is sent on no branch; only a line naming none asks git
+kind: silent-seam
+step: build · slice: 3 · decidedBy: verifier
+sources: [code:segments (plugins/bett3r-ai-workflow/hooks/blueprint-capture.py), map.json CAH-1-F12 option A walk "Ana works on a detached HEAD", option B rejection]
+rejected: treat `gitBranch: "HEAD"` as naming none and ask git — git's branch at send time is not the one the line was written on (the reason F12 option B was rejected)
+supersedes: —
+Claude Code writes `"HEAD"` on a detached HEAD (local count, no text copied: 1,813 `"HEAD"` and no `""`). The first pass sent such a line to git's current branch; fix round 1 maps it to no branch, and only a missing key or `""` falls back to `git symbolic-ref` in the project. A failure partway now says which segments are captured ("the first N of M segments are captured, the rest are not").
+
+## D12 — The size fit keeps a line's identity and never grows a value
+kind: silent-seam
+step: build · slice: 3 · decidedBy: verifier
+sources: [code:fit, code:KEPT (plugins/bett3r-ai-workflow/hooks/blueprint-capture.py), design.md:149, design.md:237, /home/tomas/bp-pv4-3/modules/conversations/aggregates/segment/record_segment_text_handle.go:42]
+rejected: replace every string value until under — replacing uuid, sessionId and gitBranch sent a made-up branch and a `last` the transcript never holds, so every later send of the conversation failed for good
+supersedes: —
+A line that would reach 1 MiB has its largest string values replaced, largest first, by `[too large: <n> bytes]` (n the value's UTF-8 bytes after masking), skipping uuid, parentUuid, sessionId, gitBranch, type and timestamp at any depth and any value no longer than its marker. A line still over after that is sent alone in a segment over 1 MiB: the bucket allows 50 MiB and the server marks such a segment not stored (SaidTextMax applies to the rendered text), so progress still advances. Secrets are checked before the fit. "Under 1 MiB" is strictly below 1,048,576 bytes.
+
+## D13 — The cut lives in capture(), which the worker and /blueprint-send share
+kind: deviation
+step: build · slice: 3 · decidedBy: verifier
+sources: [code:capture (plugins/bett3r-ai-workflow/hooks/blueprint-capture.py)]
+rejected: put the cut in blueprint-capture-worker.py as the slice's touches named — the send has lived in capture() since slice 2, and /blueprint-send would then not cut
+supersedes: —
+The plan's `touches:` for slices 3-6 name blueprint-capture-worker.py; since slice 2 the worker only calls capture() in blueprint-capture.py. Later slices should expect their logic there.
+
+## D14 — The 500 ms hook bound flaked once under the gate's load
+kind: shipped-finding
+step: build · slice: 3 · decidedBy: verifier
+sources: [scripts/test-hooks.sh:2044-2048, D6]
+rejected: —
+supersedes: —
+During slice 3's gate run, run [1] of the hooks step failed "UserPromptSubmit … exit 0 in 606 ms (expected 0 in under 500)"; runs [2] and [3] and two idle runs passed, and the verifier's idle gate passed. The assertion is slice 1's and untouched by slice 3. Second occurrence after D6: a recurring flake, owed a disposition through /capture-learnings (a load-independent bound, or a lighter launcher).
