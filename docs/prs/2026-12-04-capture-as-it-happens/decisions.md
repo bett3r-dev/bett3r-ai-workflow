@@ -161,3 +161,19 @@ sources: [code:send_thread (blueprint-capture.py), /home/tomas/bp-pv4-3/handrout
 rejected: —
 supersedes: —
 Text the check refuses (a 4xx other than 401, 403, 408, 429) is checked again line by line, three tries each, and a run it still refuses goes as SkipCapture with the check's answer. A 5xx, an unreachable Blueprint or a store refusal stays a failure the next wake retries. Open (medium): the real /secret-check rarely refuses (only non-JSON or over 1 MiB, which chunks() avoids), and a single line still over 50 MB after the size fit would be refused by the upload grant for good and block its thread. Deciding what "can never be prepared" covers is owed. Low: the lock-death test does not assert the held request arrived before the kill (the mutant shows it is not vacuous today).
+
+## D21 — A line over the upload limit after the size fit is a skipped stretch
+kind: in-lane-fork
+step: build · slice: 5 · decidedBy: orchestrator
+sources: [code:oversized, code:upload_bytes (plugins/bett3r-ai-workflow/hooks/blueprint-capture.py), /home/tomas/bp-pv4-3/handroutes/document_upload_grant_serve.go:56, /home/tomas/bp-pv4-3/modules/record/objectsign/objectsign.go:34, /home/tomas/bp-pv4-3/modules/conversations/module.yaml:242-256, D12, D20]
+rejected: wait for the grant's refusal — the grant answers 400 for a bad sha, type or session too, so telling them apart means matching the server's wording · shrink further — D12 keeps a line's identity fields · split one line across uploads — a segment is whole lines
+supersedes: D20 (its open 50 MB case)
+Coordinator's decision, built in f221711: a line whose bytes after masking and the fit, newline included, exceed the grant's bound (objectsign.MaxSize, 52,428,800 bytes, inclusive) is sent as its own SkipCapture, reason "the line is N bytes, over the L bytes an upload may be", found before any grant is asked; skips chain like captures (ASkipFollowsItsThread), so the lines after it are captured and the thread never blocks. BLUEPRINT_CAPTURE_UPLOAD_BYTES lowers the bound for tests and is clamped to the real one. Tests: a mid-thread line with the lines after it arriving and a second wake finding nothing new; the exact edge (limit bytes captured, limit + 1 skipped), red against a newline-excluded and a >= mutant; the default and the clamp. Fix rounds: 1 (oracle-wrong: the edge and the clamp were unpinned). [doc] follow-up, older than this change: fit()'s docstring says it returns None when nothing was replaced and that a line still over is sent as written; it returns None only under the segment size and always re-serializes a line over it.
+
+## D22 — Slice 5's plan text says what was built
+kind: deviation
+step: build · slice: 5 · decidedBy: orchestrator
+sources: [.work/slices.yaml slice 5, D18]
+rejected: —
+supersedes: —
+Per the coordinator, slice 5's behaviour and two scenarios in .work/slices.yaml now say the worker asks Blueprint where each thread stands on every wake, the saved place only says where to start reading, and a refusal is corrected by asking once more (D18's [doc] follow-up, closed).
