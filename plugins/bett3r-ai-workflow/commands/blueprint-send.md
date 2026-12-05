@@ -1,15 +1,15 @@
 ---
-description: Send this conversation to Blueprint's memory now, the secret check first. A captured conversation becomes log hits of the repository, labelled "said in conversation, not decided".
+description: Send what is new of this conversation to Blueprint now, the secret check first and every secret masked, then show the capture's status in this repository. The capture hook already sends each turn; this sends without waiting for the next one and says whether capture is working.
 disable-model-invocation: true
 ---
 
-# /blueprint-send — this conversation, into Blueprint's memory
+# /blueprint-send — send this conversation to Blueprint now, show status
 
-The person asked for this, so it is their yes: do not ask again whether to send. When this session ends, the capture hook sends it again, whole (unless the person's `BLUEPRINT_CAPTURE` is `off`), so the turns after this one land too. A choice is by message: a `--redact` or `--anyway` covers only the messages the person was shown when they chose (those of the last "This looks like a secret" warning, else those of the send) that no earlier choice covers, and never re-decides an earlier one. The session's end sends each of those messages the way its own choice says and checks every later message again: a secret there, or a match that runs from a chosen message into a later one, sends nothing and is raised by the next session in the repository, and the person's answer to that warning covers only the messages no earlier choice does. A choice run after a later message brought a new secret, before a warning showed it, blocks again. A conversation sent as edited with `--text` is not sent again. What is sent: prompts and replies in full, tool calls and tool output cut to 400 characters (a private key that starts before the cut is kept through its END marker, or, with no END marker of its own, cut at its header), no thinking. It lands as a conversation of the repository named by `BLUEPRINT_CAPTURE_REPOSITORY` (the repository's checked-in settings), attached to the Blueprint session `/blueprint connect` connected this checkout to, if any (not when `BLUEPRINT_HOST_URL` chooses the host).
+The capture hook sends each turn to Blueprint by itself, nobody asked, in a repository the organisation has in Blueprint; this command is the same send, now. It sends the lines of the conversation Blueprint does not have yet: the repository is named from the clone's `origin` and must be one of the organisation's, every value goes through Blueprint's secret check first and a match is masked as `[redacted: <rule>]`, and the lines land on the conversation, attached to the Blueprint session the checkout is connected to, if any. It then prints the status: whether capture of this repository is working or failing (and since when, with the last outcome), the secrets masked in all, and any thread whose line Blueprint holds that the transcript does not.
 
 ## Argument: $ARGUMENTS
 
-Empty sends this session's conversation. `--transcript <path>` or `--session-id <id>` names another of this project's conversations.
+Empty sends this project's newest conversation, which is this session's. `--transcript <path>` or `--session-id <id>` names another of this project's conversations.
 
 ## Run it
 
@@ -21,8 +21,7 @@ Branch on its exit status:
 
 | exit | what you do |
 |---|---|
-| `0` | Say its one line. Done. |
-| `3` | It printed "This looks like a secret" and nothing was sent. Show the person those lines as they are, and ask which they want: **Redact and send**, **Edit** (they change the file it names, then you run its `--text` line), or **Send anyway**. Run the line it printed for their choice, and branch on that run's exit the same way. Never choose for them. |
-| `1` | Say its one line (Blueprint unreachable, no sign-in it can read, not set up, refused). With no sign-in it can read, the line names the fix: `! blueprint login --host <host> --store file` (a sign-in kept in the OS keychain, the CLI's default, cannot be read) or `BLUEPRINT_ACCESS_TOKEN`. Do not retry in a loop; the person runs `/blueprint-send` again when it is fixed. |
+| `0` | Say its two lines: what it sent and how many secrets it masked (or that nothing was new), then the status. Done. |
+| `1` | Say its two lines: what failed (Blueprint unreachable, no sign-in, not one of the organisation's repositories, refused), then the status. With no sign-in, the line names the fix: `! blueprint-pv4 login --host <url>`. Do not retry in a loop; the person runs `/blueprint-send` again when it is fixed. |
 
 If `blueprint-send` is not on `PATH`, the plugin is older than this command: say so and stop.

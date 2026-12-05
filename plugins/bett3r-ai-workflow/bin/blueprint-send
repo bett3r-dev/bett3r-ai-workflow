@@ -1,7 +1,8 @@
 #!/bin/sh
-# Launcher for hooks/blueprint-capture.py's send: this conversation, or the one
-# --transcript names, to Blueprint's memory, the secret check first. Exits 0 sent,
-# 3 "This looks like a secret" (nothing sent), 1 any other failure (one line).
+# Launcher for hooks/blueprint-capture.py's send: what is new of this conversation,
+# or of the one --transcript or --session-id names, to Blueprint now, the secret
+# check first and a match masked. Exits 0 when it sent or nothing was new, 1 on
+# any other outcome (one line).
 #
 # Here for the same reason as `work-docs-path`: `CLAUDE_PLUGIN_ROOT` is substituted
 # for hook invocations only, while every enabled plugin's `bin/` is on `PATH`.

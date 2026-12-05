@@ -1,0 +1,47 @@
+{
+  "about": "PlainRepository's vectors (modules/branch_overrides/domain/repository.go), the one source for its Go test and the capture hook's: the plugin keeps a byte-identical copy and both tests name this file's sha256.",
+  "plain": [
+    {
+      "remote": "git@github.com:Acme/Shop.git",
+      "repository": "github.com/acme/shop"
+    },
+    {
+      "remote": "https://github.com/acme/shop",
+      "repository": "github.com/acme/shop"
+    },
+    {
+      "remote": "https://github.com/acme/shop.git/",
+      "repository": "github.com/acme/shop"
+    },
+    {
+      "remote": "ssh://git@github.com/Acme/Shop",
+      "repository": "github.com/acme/shop"
+    },
+    {
+      "remote": "github.com/acme/shop",
+      "repository": "github.com/acme/shop"
+    },
+    {
+      "remote": " ",
+      "repository": ""
+    }
+  ],
+  "problem": [
+    {
+      "repository": "github.com/acme/shop",
+      "problem": ""
+    },
+    {
+      "repository": "",
+      "problem": "Name the repository."
+    },
+    {
+      "repository": "shop",
+      "problem": "Name the repository as host/owner/name, not shop."
+    },
+    {
+      "repository": "git@github.com:Acme/Shop.git",
+      "problem": "Name the repository as github.com/acme/shop, not git@github.com:Acme/Shop.git."
+    }
+  ]
+}
