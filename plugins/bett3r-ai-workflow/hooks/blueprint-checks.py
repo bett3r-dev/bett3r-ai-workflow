@@ -6,6 +6,8 @@
   blueprint-checks.py run-pull-request <job> the report worker
   blueprint-checks.py monitor               monitors/monitors.json's blueprint-checks: prints a
                                             ready check, once, in the session on its branch
+  blueprint-checks.py prompt                hooks/blueprint-checks.sh prompt (UserPromptSubmit):
+                                            the same where no monitor runs, at the next prompt
 
 When Claude opens a pull request (a Bash call running gh pr create, or a GitHub MCP tool
 whose name ends in create_pull_request), the PostToolUse hook finds the pull request in the
@@ -302,6 +304,7 @@ class Checks:
         self.session = Session(env, self.capture, env.get("CLAUDE_PID") or env.get("CLAUDE_CODE_SESSION_ID") or "")
         self.repository = self.host = self.token = ""
         self.prefix = prefix
+        self.until = None  # a deadline over every read (the prompt hook's bound)
 
     def ready(self):
         """True when this checkout has a repository, a host and a token."""
@@ -314,10 +317,18 @@ class Checks:
         return bool(self.token)
 
     def get(self, path, query, timeout):
-        """(status, rows or None) of a read model, one request bounded by timeout."""
+        """(status, rows or None) of a read model, one request bounded by timeout and by
+        the deadline over every read, when there is one."""
+        if self.until is not None:
+            timeout = min(timeout, self.until - time.monotonic())
+            if timeout <= 0:
+                return 0, None
         self.capture._deadline = time.monotonic() + timeout
         self.capture._request_s = timeout
-        return self.capture.get_rows(self.host, self.token, path, query)
+        try:
+            return self.capture.get_rows(self.host, self.token, path, query)
+        except self.capture.Unreachable:
+            return 0, None
 
     def due(self, timeout):
         """The ready, unanswered checks of the repository on the branch the checkout is on
@@ -467,6 +478,36 @@ def monitor(env, out=None):
             wait = min(wait * 2, RECONNECT_MAX_S)
         time.sleep(wait)
 
+PROMPT_S = 1.5  # the prompt hook's two reads in all: a prompt never waits longer on Blueprint
+
+
+def prompt(env, raw):
+    """UserPromptSubmit, the fallback where no monitor runs in this session (claude -p, a
+    monitor refused or gone): prints the ready checks of the checkout's branch not yet
+    printed in this session, as the monitor prints them, and keeps them as printed. Asks
+    nothing while this session's monitor is alive (its pid in the session's record), nor
+    in a repository the capture has not learned is the organisation's (its local record);
+    otherwise one ChecksDue read and one PullRequestCheck read per check, PROMPT_S in all,
+    failing open."""
+    payload = payload_of(raw)
+    env = dict(env)
+    if not env.get("CLAUDE_PID") and not env.get("CLAUDE_CODE_SESSION_ID"):
+        env["CLAUDE_CODE_SESSION_ID"] = text(payload, "session_id")
+    project = text(payload, "cwd") or env.get("CLAUDE_PROJECT_DIR") or os.getcwd()
+    checks = Checks(env, project)
+    if alive(checks.session.read()["monitor"]):
+        return
+    if not checks.ready():
+        return
+    record = checks.capture.read_json(checks.capture.repository_path(env, checks.repository))
+    if record.get("captured") is not True:
+        return
+    checks.until = time.monotonic() + seconds(env, "BLUEPRINT_CHECKS_PROMPT_S", PROMPT_S)
+    try:
+        checks.show(PROMPT_S, sys.stdout)
+    except Exception:
+        pass
+
 
 def main(argv, env):
     try:
@@ -476,6 +517,8 @@ def main(argv, env):
             run_pull_request(env, argv[1])
         elif argv[:1] == ["monitor"]:
             monitor(env)
+        elif argv[:1] == ["prompt"]:
+            prompt(env, sys.stdin.read())
     except Exception:  # a hook never blocks work, and a worker or monitor has nobody to tell
         pass
     return 0

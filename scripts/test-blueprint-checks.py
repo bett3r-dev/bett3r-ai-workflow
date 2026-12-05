@@ -27,6 +27,7 @@ ORG = {"github.com/acme/shop"}
 reqs = []
 lock = threading.Lock()
 hold = threading.Event()
+hang = threading.Event()
 release = threading.Event()
 due = []          # ChecksDue rows: {repository, branch, number, url}
 checks = {}       # (repository, number) -> [line, ...] (PullRequestCheck)
@@ -59,6 +60,8 @@ class H(BaseHTTPRequestHandler):
         u = urlsplit(self.path)
         q = {k: v[0] for k, v in parse_qs(u.query).items()}
         log({"method": "GET", "path": u.path, "query": q, "auth": self.headers.get("Authorization", "")})
+        if hang.is_set():
+            time.sleep(5)
         if self.headers.get("Authorization", "") != "Bearer " + TOKEN:
             return self.reply(401, {"message": "the bearer is unknown"})
         if u.path == "/api/conversations/captured-repositories":
@@ -418,6 +421,58 @@ times = [q["t"] for q in tries]
 ok503 = len(times) >= 4 and times[2] - times[0] >= 2.0 and times[3] - times[1] >= 1.9
 check("a 503 with Retry-After 2 delays the reconnect by at least 2 s", ok503, json.dumps([round(t - times[0], 2) for t in times]) if times else "no tries")
 a.stop(); b.stop()
+
+# ---- P3: the check at the next prompt where no monitor runs --------------------------
+
+ups = hook_args("UserPromptSubmit", "hooks/blueprint-checks.sh")
+check("hooks.json declares hooks/blueprint-checks.sh prompt on UserPromptSubmit", len(ups) == 1 and ups[0][1:] == ["prompt"], json.dumps(ups))
+ups_args = ups[0] if ups else [os.path.join(plugin, "hooks", "blueprint-checks.sh"), "prompt"]
+with lock:
+    checks[(REPO, 15)] = ["Blueprint check for PR #15 (feat/x)", "Goal: made up fifteen.", "d1  Open: who may export?"]
+    due[:] = [{"repository": REPO, "branch": "feat/x", "number": 15, "url": "https://github.com/acme/shop/pull/15"}]
+claude = subprocess.Popen(["sleep", "600"])
+cara = home("cara", captured=REPO)
+
+def prompt_payload(cwd, session="s-prompt"):
+    return {"session_id": session, "transcript_path": os.path.join(work, session + ".jsonl"), "cwd": cwd,
+            "hook_event_name": "UserPromptSubmit", "prompt": "a made-up prompt"}
+
+penv = environ(cara, shop, {"CLAUDE_PID": str(claude.pid)})
+r, took = run_hook(ups_args, prompt_payload(shop), penv)
+blocks = [l for l in r.stdout.splitlines() if l.startswith("Blueprint's check of pull request #")]
+check("no monitor in this session and a check ready for feat/x: the prompt hook prints it, exit 0",
+      r.returncode == 0 and len(blocks) == 1 and "#15" in blocks[0] and "d1  Open: who may export?" in r.stdout, "exit %s %r" % (r.returncode, r.stdout[:300]))
+r, _ = run_hook(ups_args, prompt_payload(shop), penv)
+check("the next prompt prints it no more", r.returncode == 0 and r.stdout == "", r.stdout[:200])
+
+dana = home("dana", captured=REPO)
+mon_pid = subprocess.Popen(["sleep", "600"])
+state = os.path.join(dana, ".local", "state", "blueprint", "capture", "checks")
+os.makedirs(state, exist_ok=True)
+with open(os.path.join(state, "%d.json" % claude.pid), "w") as f:
+    json.dump({"monitor": mon_pid.pid, "printed": []}, f)
+before = len(reqs)
+r, _ = run_hook(ups_args, prompt_payload(shop), environ(dana, shop, {"CLAUDE_PID": str(claude.pid)}))
+check("the monitor runs in this session: the prompt hook prints nothing and asks nothing", r.returncode == 0 and r.stdout == "" and len(reqs) == before, r.stdout[:200])
+mon_pid.kill(); mon_pid.wait()
+r, _ = run_hook(ups_args, prompt_payload(shop), environ(dana, shop, {"CLAUDE_PID": str(claude.pid)}))
+check("that monitor gone: the prompt hook prints the check", r.returncode == 0 and "#15" in r.stdout, r.stdout[:200])
+
+before = len(reqs)
+r, _ = run_hook(ups_args, prompt_payload(shop), environ(home("eve"), shop, {"CLAUDE_PID": str(claude.pid)}))
+check("a repository the capture has not learned is the organisation's: no request, nothing printed", r.returncode == 0 and r.stdout == "" and len(reqs) == before)
+
+r, took = run_hook(ups_args, prompt_payload(shop), environ(home("fay", captured=REPO), shop,
+                   {"CLAUDE_PID": str(claude.pid), "BLUEPRINT_HOST_URL": "http://127.0.0.1:9", "BLUEPRINT_ACCESS_TOKEN": TOKEN}))
+check("Blueprint down: the prompt hook prints nothing and exits 0 at once", r.returncode == 0 and r.stdout == "" and r.stderr == "" and took < 1.5, "took %.2fs" % took)
+hang.set()
+r, took = run_hook(ups_args, prompt_payload(shop), environ(home("gus", captured=REPO), shop, {"CLAUDE_PID": str(claude.pid)}))
+hang.clear()
+check("Blueprint never answering: the prompt hook prints nothing and exits 0 within its bound (1.5 s, under 3 s in all)",
+      r.returncode == 0 and r.stdout == "" and took < 3.0, "took %.2fs" % took)
+r, _ = run_hook(ups_args, prompt_payload(shop_y), environ(home("hal", captured=REPO), shop_y, {"CLAUDE_PID": str(claude.pid)}))
+check("a session on feat/y: the prompt hook prints nothing", r.returncode == 0 and r.stdout == "", r.stdout[:200])
+claude.kill(); claude.wait()
 
 server.shutdown()
 for name, ok, detail in results:

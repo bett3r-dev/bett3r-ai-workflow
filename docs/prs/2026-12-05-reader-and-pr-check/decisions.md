@@ -51,3 +51,9 @@ The push's payload is the least settled part of the server contract; ChecksDue a
 kind: fork · decidedBy: agent (measured)
 rejected: CLAUDE_CODE_SESSION_ID (a monitor keeps the id it started with across /clear, hooks see the new one)
 <state>/checks/<CLAUDE_PID>.json holds the monitor's pid and the checks printed; the prompt fallback (P3) reads it.
+
+
+## D11: the prompt fallback asks Blueprint only where the capture learned the repository is the organisation's
+kind: fork · decidedBy: agent on recommendation (C2: the developer never waits)
+rejected: ask captured-repositories at every prompt
+The capture keeps that answer in <state>/repositories/<repository>.json; every other repository costs the prompt a file read. Where it asks, the two reads share a 1.5 s bound. In an interactive session the live monitor's pid in the session record makes it ask nothing.
