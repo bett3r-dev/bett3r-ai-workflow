@@ -49,7 +49,9 @@ One capture, in this order, every failure one line and nothing captured:
    on a detached HEAD) has none. A line over 1 MiB has its largest values, largest first,
    replaced by "[too large: <n> bytes]" until it is under (fork CAH-1-F10), never a uuid,
    parentUuid, sessionId, gitBranch, type or timestamp nor a value no longer than its
-   marker; one still over is sent so, alone in a segment over 1 MiB.
+   marker; one still over is sent so, alone in a segment over 1 MiB, unless it is over
+   the 50 MB an upload may be (UPLOAD_BYTES): then it is sent as a SkipCapture naming
+   its size and the limit, and the thread goes on after it.
 8. Per segment, an upload grant, the bytes to the bucket as text/plain with their SHA-256
    checksum, then CaptureConversation names them, with the thread and agent type for a
    subagent's, each after the one before's last. A
@@ -92,6 +94,10 @@ BLOCK = 8_192
 OVERLAP = 2
 # A segment's object stays under 1 MiB (fork CAH-1-F10).
 SEGMENT_BYTES = 1 << 20
+# The most an upload may be: blueprint-pv4's grant refuses a size over objectsign.MaxSize,
+# 50 << 20 bytes ("size is not 1 byte to 50 MB.", handroutes/document_upload_grant_serve.go:56).
+# BLUEPRINT_CAPTURE_UPLOAD_BYTES lowers it in tests (upload_bytes).
+UPLOAD_BYTES = 50 << 20
 # Keys whose values fit never replaces, wherever they are: uuid, sessionId and gitBranch
 # are read back (new_lines, segments, a capture's last); parentUuid, type and timestamp
 # say where a line hangs, what it is and when it was written.
@@ -494,6 +500,37 @@ def fit(entry):
     return json.dumps(entry, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "backslashreplace")
 
 
+def upload_bytes(env):
+    """The upload bound: BLUEPRINT_CAPTURE_UPLOAD_BYTES when it is a positive whole number no
+    over UPLOAD_BYTES, else UPLOAD_BYTES: the env only lowers it, since a line over the
+    grant's bound would be refused on every wake."""
+    try:
+        value = int(env.get("BLUEPRINT_CAPTURE_UPLOAD_BYTES", ""))
+    except ValueError:
+        return UPLOAD_BYTES
+    return min(value, UPLOAD_BYTES) if value > 0 else UPLOAD_BYTES
+
+
+def oversized(runs, limit):
+    """runs with each line whose bytes (after the size fit) are over limit taken out of its
+    send run as a skip of its own, its reason naming its size and the limit: the upload
+    grant would refuse it on every wake, so it is skipped and the thread goes on after it."""
+    out = []
+    for run in runs:
+        if run[0] != "send":
+            out.append(run)
+            continue
+        for line, raw in zip(run[1], run[2]):
+            if len(raw) > limit:
+                out.append(("skip", [line], "the line is %d bytes, over the %d bytes an upload may be" % (len(raw), limit)))
+                continue
+            if not out or out[-1][0] != "send":
+                out.append(("send", [], []))
+            out[-1][1].append(line)
+            out[-1][2].append(raw)
+    return out
+
+
 def masked(host, token, lines):
     """([each line's bytes], how many secrets were masked) for lines, or a string saying why
     the secret check could not run. A line over SEGMENT_BYTES has its largest values
@@ -872,7 +909,7 @@ def send_thread(to, thread, kind, path, after):
 def send_lines(to, thread, kind, name, lines, spans, after):
     """(SENT, line), (FAILED, line) or (REFUSED, line, the after Blueprint refused):
     lines (each at its span) sent after the line after, segment by segment, a stretch
-    the secret check refuses as SkipCapture."""
+    the secret check refuses, and a line over the upload bound, as SkipCapture."""
     at = {id(line): span for line, span in zip(lines, spans)}
     n, units = 0, []
     try:
@@ -880,7 +917,7 @@ def send_lines(to, thread, kind, name, lines, spans, after):
         if isinstance(prepared, str):
             return FAILED, prepared
         runs, secrets = prepared
-        for run in runs:
+        for run in oversized(runs, upload_bytes(to.env)):
             if run[0] == "skip":
                 units.append(run)
             else:

@@ -1076,6 +1076,8 @@ class H(BaseHTTPRequestHandler):
             self.reply(200, {"spans": sorted(spans, key=lambda x: x["start"])})
         elif self.path == "/documents/upload-grant":
             sha = body["sha"]
+            if os.path.exists(log_path + ".maxsize") and not 1 <= body.get("size", 0) <= int(open(log_path + ".maxsize").read()):
+                self.reply(400, {"error": "size is not 1 byte to 50 MB."}); return
             self.reply(200, {"url": "http://127.0.0.1:%d/bucket" % self.server.server_port,
                              "fields": {"key": "acme/" + sha, "Content-Type": "text/plain",
                                         "x-amz-checksum-algorithm": "SHA256",
@@ -1114,7 +1116,7 @@ capture_server_pid=''
 # start_capture_server [hold]
 start_capture_server(){
   rm -f "$TMP/cport" "$TMP/creq" "$TMP/cupload" "$TMP/creq.seed" "$TMP/creq.fail" "$TMP/creq.drop" "$TMP/creq.release" \
-    "$TMP/creq.hold" "$TMP/creq.down" "$TMP/creq.erased" "$TMP/creq.stale" "$TMP/creq.pair" "$TMP/creq.refuse" "$TMP/creq.slow" "$TMP/creq.flaky" "$TMP/creq.arrived"
+    "$TMP/creq.hold" "$TMP/creq.down" "$TMP/creq.erased" "$TMP/creq.stale" "$TMP/creq.pair" "$TMP/creq.refuse" "$TMP/creq.slow" "$TMP/creq.flaky" "$TMP/creq.arrived" "$TMP/creq.maxsize"
   : >"$TMP/creq"
   python3 "$TMP/capture-server.py" "$TMP/creq" "$TMP/cupload" "${1:-}" >"$TMP/cport" 2>/dev/null &
   capture_server_pid=$!
@@ -1501,7 +1503,7 @@ capture_setup(){
 # cap_env NAME=VALUE... -- command...: the command in the person's environment.
 cap_env(){
   set -- HOME="$chome" CLAUDE_PROJECT_DIR="$cwork" CLAUDE_CODE_ENTRYPOINT=cli BLUEPRINT_CAPTURE_FOREGROUND=1 "$@"
-  env -u BLUEPRINT_ACCESS_TOKEN -u BLUEPRINT_HOST_URL -u BLUEPRINT_CAPTURE -u BLUEPRINT_CAPTURE_REPOSITORY -u XDG_STATE_HOME \
+  env -u BLUEPRINT_ACCESS_TOKEN -u BLUEPRINT_HOST_URL -u BLUEPRINT_CAPTURE -u BLUEPRINT_CAPTURE_REPOSITORY -u BLUEPRINT_CAPTURE_UPLOAD_BYTES -u XDG_STATE_HOME \
       -u CLAUDE_CONFIG_DIR -u GIT_DIR -u GIT_WORK_TREE -u CLAUDE_CODE_ENTRYPOINT "$@"
 }
 
@@ -2408,6 +2410,159 @@ PYSK
       pass 'the secret check answering 429: nothing is skipped or sent, and the next wake tries again'
     else
       fail 'the secret check answering 429: nothing is skipped or sent, and the next wake tries again' "requests [$creqs]; outcome [$clatersaid]"
+    fi
+
+    # ── A line still over the upload limit after the size fit is skipped, not stuck ──
+    # The grant refuses a size over 50 MB (blueprint-pv4 handroutes/document_upload_grant_serve.go:56,
+    # objectsign.MaxSize = 50 << 20); BLUEPRINT_CAPTURE_UPLOAD_BYTES lowers the hook's bound to
+    # 2 MiB here and <log>.maxsize the stub grant's to the same. u4 is 2.5 MiB of numbers, which the
+    # fit cannot shorten: u1-u3 are captured, u4 is a SkipCapture naming its size and the limit,
+    # u5-u7 are captured after it, and a second wake has nothing new.
+    cap_lines "$TMP/claude-oversized.jsonl" claude-oversized 1 3
+    python3 - "$TMP/claude-oversized.jsonl" <<'PYBG'
+import json, sys
+row = {"parentUuid": "claude-oversized-u3", "isSidechain": False, "userType": "external", "cwd": "/home/ana/shop",
+       "sessionId": "claude-oversized", "version": "2.1.337", "gitBranch": "feature/retries", "type": "user",
+       "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_big", "content": list(range(400000))}]},
+       "uuid": "claude-oversized-u4", "timestamp": "2026-12-05T12:04:00.000Z"}
+open(sys.argv[1], "a", encoding="utf-8").write(json.dumps(row, separators=(",", ":")) + "\n")
+PYBG
+    cap_lines "$TMP/claude-oversized.jsonl" claude-oversized 5 7
+    printf '2097152' >"$TMP/creq.maxsize"
+    capture_hook Stop claude-oversized "$TMP/claude-oversized.jsonl" BLUEPRINT_CAPTURE_UPLOAD_BYTES=2097152
+    coversizedsaid=$( cap_outcome )
+    coversized=$( python3 - "$TMP/creq" "$TMP/cupload" "$TMP/claude-oversized.jsonl" <<'PYBS' 2>&1
+import json, sys
+reqs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+rows = open(sys.argv[3], "rb").read().splitlines(True)
+bad = []
+if len(rows[3]) <= 2097152:
+    bad.append("u4 is %d bytes, not over the limit" % len(rows[3]))
+sent = [(r["path"].rsplit("/", 1)[1], r["body"]) for r in reqs if r["path"].endswith(("capture-conversation", "skip-capture"))]
+kinds = [k for k, _ in sent]
+if kinds != ["capture-conversation", "skip-capture", "capture-conversation"]:
+    bad.append("sent %r, expected a capture, a skip, a capture" % kinds)
+else:
+    (_, c1), (_, s), (_, c2) = sent
+    if (c1.get("after"), c1["last"], c1["lines"]) != (None, "claude-oversized-u3", 3):
+        bad.append("first capture %r" % c1)
+    want = {"repository": "github.com/acme/shop", "conversation": "claude-oversized", "after": "claude-oversized-u3",
+            "last": "claude-oversized-u4", "lines": 1,
+            "reason": "the line is %d bytes, over the 2097152 bytes an upload may be" % len(rows[3])}
+    if s != want:
+        bad.append("skip %r, expected %r" % ({k: v for k, v in s.items()}, want))
+    if (c2.get("after"), c2["last"], c2["lines"]) != ("claude-oversized-u4", "claude-oversized-u7", 3):
+        bad.append("second capture %r" % c2)
+grants = [r["body"]["size"] for r in reqs if r["path"] == "/documents/upload-grant"]
+if grants != [len(b"".join(rows[0:3])), len(b"".join(rows[4:7]))]:
+    bad.append("grants asked for %r, expected %r" % (grants, [len(b"".join(rows[0:3])), len(b"".join(rows[4:7]))]))
+for n, part in ((1, rows[0:3]), (2, rows[4:7])):
+    try:
+        got = open("%s.%d" % (sys.argv[2], n), "rb").read()
+    except OSError:
+        got = None
+    if got != b"".join(part):
+        bad.append("upload %d is %s, not the lines as written" % (n, "missing" if got is None else "%d bytes" % len(got)))
+print("; ".join(bad) or "ok")
+PYBS
+)
+    capture_hook Stop claude-oversized "$TMP/claude-oversized.jsonl" BLUEPRINT_CAPTURE_UPLOAD_BYTES=2097152
+    rm -f "$TMP/creq.maxsize"
+    coversized2=$( creq_paths ) coversized2said=$( cap_outcome )
+    case $coversizedsaid in 'sent 6 lines of claude-oversized'*'; 1 line skipped (the line is '*' bytes, over the 2097152 bytes an upload may be); 0 secrets masked') csaid=1 ;; *) csaid=0 ;; esac
+    if [ "$coversized" = ok ] && [ "$csaid" = 1 ] && [ "$coversized2" = "$CAP_PROGRESS" ] && [ "$coversized2said" = 'nothing new in claude-oversized' ]; then
+      pass 'a line still over the upload limit after the size fit: SkipCapture after u3 naming its size and the limit, u1-u3 and u5-u7 captured around it, and the next wake has nothing new'
+    else
+      fail 'a line still over the upload limit after the size fit: SkipCapture after u3 naming its size and the limit, u1-u3 and u5-u7 captured around it, and the next wake has nothing new' \
+        "$coversized" "outcome [$coversizedsaid]; next wake [$coversized2] [$coversized2said]"
+    fi
+    # The bound's edge: a line of exactly the limit's bytes, its newline counted, is uploaded,
+    # and one byte more is skipped. u2 is 2097152 bytes and u3 2097153 (numbers the fit cannot
+    # shorten), each alone in its segment; the stub grant refuses over 2097152, so a bound that
+    # left the newline out would ask a grant for u3 and stop there on every wake.
+    cap_lines "$TMP/claude-edge.jsonl" claude-edge 1 1
+    python3 - "$TMP/claude-edge.jsonl" <<'PYEG'
+import json, sys
+def row(n, size):
+    base = {"parentUuid": "claude-edge-u%d" % (n - 1), "isSidechain": False, "userType": "external",
+            "cwd": "/home/ana/shop", "sessionId": "claude-edge", "version": "2.1.337", "gitBranch": "feature/retries",
+            "type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_edge",
+            "content": []}]}, "uuid": "claude-edge-u%d" % n, "timestamp": "2026-12-05T12:%02d:00.000Z" % n}
+    empty = len(json.dumps(base, separators=(",", ":"))) + 1
+    zeros = (size - empty + 1) // 2
+    numbers = [0] * zeros
+    if (size - empty + 1) % 2:
+        numbers[0] = 10
+    base["message"]["content"][0]["content"] = numbers
+    out = json.dumps(base, separators=(",", ":")) + "\n"
+    assert len(out.encode()) == size, (len(out.encode()), size)
+    return out
+open(sys.argv[1], "a", encoding="utf-8").write(row(2, 2097152) + row(3, 2097153))
+PYEG
+    cap_lines "$TMP/claude-edge.jsonl" claude-edge 4 4
+    printf '2097152' >"$TMP/creq.maxsize"
+    capture_hook Stop claude-edge "$TMP/claude-edge.jsonl" BLUEPRINT_CAPTURE_UPLOAD_BYTES=2097152
+    cedgesaid=$( cap_outcome )
+    cedge=$( python3 - "$TMP/creq" "$TMP/cupload" "$TMP/claude-edge.jsonl" <<'PYBE' 2>&1
+import json, sys
+reqs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+rows = open(sys.argv[3], "rb").read().splitlines(True)
+bad = []
+if [len(r) for r in rows[1:3]] != [2097152, 2097153]:
+    bad.append("u2, u3 are %r bytes, not [2097152, 2097153]" % [len(r) for r in rows[1:3]])
+sent = [(r["path"].rsplit("/", 1)[1], r["body"]) for r in reqs if r["path"].endswith(("capture-conversation", "skip-capture"))]
+got = [(k, b.get("after"), b["last"], b["lines"]) for k, b in sent]
+want = [("capture-conversation", None, "claude-edge-u1", 1), ("capture-conversation", "claude-edge-u1", "claude-edge-u2", 1),
+        ("skip-capture", "claude-edge-u2", "claude-edge-u3", 1), ("capture-conversation", "claude-edge-u3", "claude-edge-u4", 1)]
+if got != want:
+    bad.append("sent %r, expected %r" % (got, want))
+skips = [b.get("reason") for k, b in sent if k == "skip-capture"]
+if skips != ["the line is 2097153 bytes, over the 2097152 bytes an upload may be"]:
+    bad.append("skip reasons %r" % skips)
+grants = [r["body"]["size"] for r in reqs if r["path"] == "/documents/upload-grant"]
+if grants != [len(rows[0]), 2097152, len(rows[3])]:
+    bad.append("grants asked for %r, expected %r" % (grants, [len(rows[0]), 2097152, len(rows[3])]))
+for n, part in ((1, rows[0]), (2, rows[1]), (3, rows[3])):
+    try:
+        up = open("%s.%d" % (sys.argv[2], n), "rb").read()
+    except OSError:
+        up = None
+    if up != part:
+        bad.append("upload %d is %s, not the line as written" % (n, "missing" if up is None else "%d bytes" % len(up)))
+print("; ".join(bad) or "ok")
+PYBE
+)
+    capture_hook Stop claude-edge "$TMP/claude-edge.jsonl" BLUEPRINT_CAPTURE_UPLOAD_BYTES=2097152
+    rm -f "$TMP/creq.maxsize"
+    cedge2=$( creq_paths ) cedge2said=$( cap_outcome )
+    case $cedgesaid in 'sent 3 lines of claude-edge'*'; 1 line skipped (the line is 2097153 bytes, over the 2097152 bytes an upload may be); 0 secrets masked') cesaid=1 ;; *) cesaid=0 ;; esac
+    if [ "$cedge" = ok ] && [ "$cesaid" = 1 ] && [ "$cedge2" = "$CAP_PROGRESS" ] && [ "$cedge2said" = 'nothing new in claude-edge' ]; then
+      pass 'the upload bound'"'"'s edge, newline counted: a line of exactly the limit is captured, one of the limit + 1 bytes is a SkipCapture, and the next wake has nothing new'
+    else
+      fail 'the upload bound'"'"'s edge, newline counted: a line of exactly the limit is captured, one of the limit + 1 bytes is a SkipCapture, and the next wake has nothing new' \
+        "$cedge" "outcome [$cedgesaid]; next wake [$cedge2] [$cedge2said]"
+    fi
+    # The bound's default is the grant's, 50 MB (objectsign.MaxSize = 50 << 20 = 52428800), and
+    # only a positive whole number in BLUEPRINT_CAPTURE_UPLOAD_BYTES changes it.
+    cbound=$( python3 - "$CAPTURE_PY" <<'PYUB' 2>&1
+import importlib.machinery, importlib.util, sys
+sys.dont_write_bytecode = True
+loader = importlib.machinery.SourceFileLoader("blueprint_capture", sys.argv[1])
+m = importlib.util.module_from_spec(importlib.util.spec_from_loader("blueprint_capture", loader))
+loader.exec_module(m)
+bound = getattr(m, "upload_bytes", lambda env: None)
+got = [getattr(m, "UPLOAD_BYTES", None)] + [bound(e) for e in ({}, {"BLUEPRINT_CAPTURE_UPLOAD_BYTES": ""},
+       {"BLUEPRINT_CAPTURE_UPLOAD_BYTES": "0"}, {"BLUEPRINT_CAPTURE_UPLOAD_BYTES": "-5"},
+       {"BLUEPRINT_CAPTURE_UPLOAD_BYTES": "1.5"}, {"BLUEPRINT_CAPTURE_UPLOAD_BYTES": "4096"},
+       {"BLUEPRINT_CAPTURE_UPLOAD_BYTES": "99999999"})]
+want = [52428800, 52428800, 52428800, 52428800, 52428800, 52428800, 4096, 52428800]
+print("ok" if got == want else "got %r, expected %r" % (got, want))
+PYUB
+)
+    if [ "$cbound" = ok ]; then
+      pass 'the upload bound defaults to the grant'"'"'s 50 MB (52428800 bytes); BLUEPRINT_CAPTURE_UPLOAD_BYTES sets it only to a positive whole number, never above the grant'"'"'s'
+    else
+      fail 'the upload bound defaults to the grant'"'"'s 50 MB (52428800 bytes); BLUEPRINT_CAPTURE_UPLOAD_BYTES sets it only to a positive whole number, never above the grant'"'"'s' "$cbound"
     fi
 
     # ── An unwatched run waits for its send (fork CAH-1-F6): claude -p and a lane ──
