@@ -22,8 +22,15 @@ One capture, in this order, every failure one line and nothing captured:
 4. Once a session it asks Blueprint whether the repository is the organisation's
    (CapturedRepositories); the answer is kept in <state>/sessions/<session>.json, and a
    repository that is not sends nothing more.
-5. It asks where the main thread stands (CaptureProgress) and takes the whole lines after
-   that one (ending in a newline) that carry a uuid and the conversation's sessionId.
+5. It asks where each thread stands (CaptureProgress) and, from each thread's own file,
+   takes the whole lines after that one (ending in a newline) that carry a uuid and the
+   conversation's sessionId. The threads (fork CAH-1-F7) are the main one, the transcript,
+   and each subagent's, <transcript without .jsonl>/subagents/agent-<agent id>.jsonl,
+   named by its agent id with the agentType of agent-<agent id>.meta.json; a subagent's
+   lines carry the parent session's id. Steps 6-8 run per thread, the main one first;
+   a thread that fails does not stop the next, and the line names it, except when
+   Blueprint stops answering: the line keeps what was sent, names that thread and how
+   many after it were not sent, and those wait for the next wake.
 6. Binary content (a {"type": "base64", "data": ...} source) becomes "[binary: <n> bytes]";
    every string value goes to POST /secret-check, the values joined by newlines into pieces
    under 1 MiB, and a match is masked as [redacted: <rule>] in the values it covers. A line
@@ -36,7 +43,8 @@ One capture, in this order, every failure one line and nothing captured:
    parentUuid, sessionId, gitBranch, type or timestamp nor a value no longer than its
    marker; one still over is sent so, alone in a segment over 1 MiB.
 8. Per segment, an upload grant, the bytes to the bucket as text/plain with their SHA-256
-   checksum, then CaptureConversation names them, each after the one before's last. A
+   checksum, then CaptureConversation names them, with the thread and agent type for a
+   subagent's, each after the one before's last. A
    failure stops there; the segments before it stay captured, and the line says how many.
 """
 
@@ -182,6 +190,28 @@ def token_of(env, host):
     except (OSError, ValueError, KeyError, TypeError):
         return ""
     return token if isinstance(token, str) else ""
+
+
+def threads(transcript):
+    """[(thread, agent type, path)] of the subagents beside the transcript: each
+    <transcript without .jsonl>/subagents/agent-<agent id>.jsonl, in name order, a thread
+    named by its agent id, its agent type the agentType of agent-<agent id>.meta.json
+    beside it, else ""."""
+    folder = os.path.join(os.path.splitext(transcript)[0], "subagents")
+    try:
+        names = sorted(n for n in os.listdir(folder) if n.startswith("agent-") and n.endswith(".jsonl"))
+    except OSError:
+        return []
+    out = []
+    for name in names:
+        agent = name[len("agent-"):-len(".jsonl")]
+        try:
+            with open(os.path.join(folder, "agent-%s.meta.json" % agent), encoding="utf-8") as f:
+                kind = json.load(f).get("agentType")
+        except (OSError, ValueError, AttributeError):
+            kind = ""
+        out.append((agent, kind if isinstance(kind, str) else "", os.path.join(folder, name)))
+    return out
 
 
 def find_transcript(env, project, session_id):
@@ -527,13 +557,51 @@ def capture(env, project, cwd, transcript, session_id):
         status, rows = get_rows(host, token, PROGRESS_PATH, {"repository": repository, "conversation": conversation})
         if status != 200 or rows is None:
             return FAILED, "Blueprint's CaptureProgress answered %d; nothing was sent" % status
-        after = next((str(r.get("last") or "") for r in rows if not r.get("thread")), "")
-        lines = new_lines(transcript, conversation, after)
-        if lines is None:
-            return FAILED, "Blueprint has captured %s through line %s, which the transcript does not hold; nothing was sent" % (
-                conversation, after)
-        if not lines:
-            return SENT, "nothing new in %s" % conversation
+        # The main thread, then each subagent's (fork CAH-1-F7): a thread of the same
+        # conversation, its lines carrying the parent session's id, sent from its own file.
+        code, line = SENT, ""
+        todo = [("", "", transcript)] + threads(transcript)
+        for i, (thread, kind, path) in enumerate(todo):
+            after = next((str(r.get("last") or "") for r in rows if (r.get("thread") or "") == thread), "")
+            try:
+                got, said = send_thread(project, host, token, repository, conversation, about, thread, kind, path, after)
+            except Unreachable as e:
+                # Blueprint stopped answering: what was sent stays in the line, this
+                # thread is named, and the threads after it wait for the next wake.
+                got, said = FAILED, "Blueprint is unreachable at %s (%s); %s" % (
+                    host, e.args[0], e.args[1] if len(e.args) > 1 else "nothing was captured")
+                rest = len(todo) - i - 1
+                if rest:
+                    said += "; the %d thread%s after it %s not sent" % (rest, "" if rest == 1 else "s", "was" if rest == 1 else "were")
+            code = FAILED if FAILED in (code, got) else code
+            if not thread:
+                line = said
+            elif got == FAILED and "thread " + thread not in said:
+                line += "; %s's thread %s: %s" % (conversation, thread, said)
+            elif not said.startswith("nothing new"):
+                line += "; " + said
+            if said.startswith("Blueprint is unreachable"):
+                break
+    except Unreachable as e:
+        return FAILED, "Blueprint is unreachable at %s (%s); nothing was sent" % (host, e.args[0])
+    return code, line
+
+
+def send_thread(project, host, token, repository, conversation, about, thread, kind, path, after):
+    """(SENT or FAILED, one line): what is new of one thread (the main one, "", or a
+    subagent's, its agent id) after the line after, sent."""
+    name = "%s's thread %s" % (conversation, thread) if thread else conversation
+    try:
+        lines = new_lines(path, conversation, after)
+    except OSError as e:
+        return FAILED, "could not read %s (%s); nothing was sent" % (name, e)
+    if lines is None:
+        return FAILED, "Blueprint has captured %s through line %s, which the transcript does not hold; nothing was sent" % (
+            name, after)
+    if not lines:
+        return SENT, "nothing new in %s" % name
+    n, parts = 0, []
+    try:
         prepared = masked(host, token, lines)
         if isinstance(prepared, str):
             return FAILED, prepared
@@ -544,11 +612,16 @@ def capture(env, project, cwd, transcript, session_id):
             if why:
                 return FAILED, "%s; %s" % (why, captured(n, len(parts)))
             # CaptureConversation's fields (blueprint-pv4 modules/conversations/module.yaml:221-241);
-            # thread, after and branch are optional there, and left out when blank: the main thread,
-            # its first segment, a segment on no branch (which tracks none: the server records
-            # CaptureReachedBranch only for a branch != "", capture_conversation_handle.go:54).
+            # thread, agent_type, after and branch are optional there, and left out when blank: the
+            # main thread, a subagent with no agent type, the thread's first segment, a segment on
+            # no branch (which tracks none: the server records CaptureReachedBranch only for a
+            # branch != "", capture_conversation_handle.go:54).
             body = {"repository": repository, "conversation": conversation, "last": part[-1][1]["uuid"],
                     "lines": len(part), "url": url, "sha": hashlib.sha256(raw).hexdigest(), "size": len(raw)}
+            if thread:
+                body["thread"] = thread
+            if kind:
+                body["agent_type"] = kind
             if after:
                 body["after"] = after
             if branch:
@@ -560,12 +633,11 @@ def capture(env, project, cwd, transcript, session_id):
                 said = answer.get("message") or answer.get("error") if isinstance(answer, dict) else ""
                 return FAILED, "CaptureConversation was refused (%s); %s" % (said or status, captured(n, len(parts)))
             after = body["last"]
+        return SENT, "sent %d lines of %s to Blueprint's capture of %s; %d secret%s masked" % (
+            len(lines), name, repository, secrets, "" if secrets == 1 else "s")
     except Unreachable as e:
-        return FAILED, "Blueprint is unreachable at %s (%s); nothing was sent" % (host, e)
-    except OSError as e:
-        return FAILED, "could not read the conversation (%s); nothing was sent" % e
-    return SENT, "sent %d lines of %s to Blueprint's capture of %s; %d secret%s masked" % (
-        len(lines), conversation, repository, secrets, "" if secrets == 1 else "s")
+        # n is the segment it stopped at: the ones before it are captured.
+        raise Unreachable(e.args[0], captured(n, len(parts)))
 
 
 def main(argv, env):

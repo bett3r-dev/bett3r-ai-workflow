@@ -14,10 +14,11 @@ setting, wakes nothing. The worker gets only the payload keys in KEYS, the ones 
 its send reads (a prompt or a last message can be longer than an argument may be).
 
 The worker sends what is new of the conversation (blueprint-capture.py's capture(): the
-repository named from origin and asked about once a session, the lines after where the main
-thread stands, every value through the secret check, a match masked, then the upload and
-CaptureConversation of each segment: one branch, under 1 MiB unless one line stays over it
-with its large values replaced, in file order). It then appends one JSON line to <state>/blueprint/capture/worker.log
+repository named from origin and asked about once a session, the lines after where each
+thread stands, the main one's and each subagent's from its own file, every value through
+the secret check, a match masked, then the upload and CaptureConversation of each segment:
+one branch, under 1 MiB unless one line stays over it with its large values replaced, in
+file order). It then appends one JSON line to <state>/blueprint/capture/worker.log
 ($XDG_STATE_HOME, else ~/.local/state): when it ended, the event that woke it, the session,
 transcript_path, agent_transcript_path, source, reason, and the outcome, the send's one line.
 """

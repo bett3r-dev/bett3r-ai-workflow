@@ -912,8 +912,9 @@ cat >"$TMP/capture-server.py" <<'PYSRV'
 #       row {repository} for a repository in ORG, else none.
 #   GET /api/conversations/capture-progress?repository=&conversation=  CaptureProgress
 #       (module.yaml:713-723): {repository, conversation, thread, last, erased},
-#       the main thread's row ("" thread) once a line of it is captured; <log>.seed,
-#       {conversation: last}, says where a conversation stands before any capture.
+#       a row per thread once a line of it is captured (the main thread's thread "",
+#       a subagent's its agent id); <log>.seed, {conversation: last}, says where a
+#       conversation's main thread stands before any capture.
 # POST /secret-check answers spans as the real route does (every rule's matches,
 # sorted by start, in UTF-16 units, not merged) for a GitHub token and a Stripe
 # key (the shapes of gitleaks' github-pat and stripe-access-token), a private key
@@ -925,9 +926,10 @@ cat >"$TMP/capture-server.py" <<'PYSRV'
 # does) and keeps them, the last as <upload> and each as <upload>.<n>, n counting
 # from 1 while no <upload>.<n> was cleared; /api/conversations/capture-conversation takes the body of
 # CaptureConversation (module.yaml:221-241) and refuses, 422, a repository not in
-# ORG (OnlyTheOrgsRepositoriesAreCaptured), an after that is not where the thread
-# stands (ACaptureFollowsItsThread), conversation claude-refused, and claude-halfway's
-# captures after its first.
+# ORG (OnlyTheOrgsRepositoriesAreCaptured), an after that is not where its thread
+# (the body's thread, "" when absent) stands (ACaptureFollowsItsThread), conversation claude-refused, and claude-halfway's
+# captures after its first, and drops the connection unanswered (as a Blueprint
+# that stops answering does) for a capture of the thread <log>.drop names.
 # A third argument, hold, holds every request, its answer and its log line until
 # <log>.release exists (60 s at most), so a client waiting for an answer cannot
 # get one before the test creates that file.
@@ -946,12 +948,12 @@ RULES = [("github-pat", re.compile(r"ghp_[0-9a-zA-Z]{36}")),
          ("private-key", re.compile(r"(?i)-----BEGIN[ A-Z0-9_-]{0,100}PRIVATE KEY(?: BLOCK)?-----[\s\S-]{64,}?KEY(?: BLOCK)?-----")),
          ("generic-api-key", re.compile(r"api_key=\S{12}"))]
 def u16(s): return len(s.encode("utf-16-le", "surrogatepass")) // 2
-def last_of(repository, conversation):
+def last_of(repository, conversation, thread=""):
     try:
         seed = json.load(open(log_path + ".seed"))
     except (OSError, ValueError):
         seed = {}
-    return LAST.get((repository, conversation), seed.get(conversation, ""))
+    return LAST.get((repository, conversation, thread), "" if thread else seed.get(conversation, ""))
 class H(BaseHTTPRequestHandler):
     def reply(self, status, obj):
         body = json.dumps(obj).encode()
@@ -968,9 +970,12 @@ class H(BaseHTTPRequestHandler):
         if url.path == "/api/conversations/captured-repositories":
             self.reply(200, [{"repository": q["repository"]}] if q.get("repository") in ORG else [])
         elif url.path == "/api/conversations/capture-progress":
-            last = last_of(q.get("repository", ""), q.get("conversation", ""))
-            self.reply(200, [{"repository": q.get("repository", ""), "conversation": q.get("conversation", ""),
-                              "thread": "", "last": last, "erased": False}] if last else [])
+            repo, conv = q.get("repository", ""), q.get("conversation", "")
+            stand = {t: l for (r, c, t), l in LAST.items() if (r, c) == (repo, conv)}
+            if last_of(repo, conv):
+                stand[""] = last_of(repo, conv)
+            self.reply(200, [{"repository": repo, "conversation": conv, "thread": t, "last": stand[t], "erased": False}
+                             for t in sorted(stand)])
         else:
             self.reply(404, {"error": "no such route"})
     def do_POST(self):
@@ -1019,14 +1024,16 @@ class H(BaseHTTPRequestHandler):
                              "object_url": "http://127.0.0.1:%d/bucket/acme/%s" % (self.server.server_port, sha)})
         elif self.path == "/api/conversations/capture-conversation":
             repo, conv = body.get("repository", ""), body.get("conversation", "")
+            if os.path.exists(log_path + ".drop") and open(log_path + ".drop").read().strip() == body.get("thread", ""):
+                self.close_connection = True; return
             if repo not in ORG:
                 self.reply(422, {"message": "Only the organisation's repositories are captured."})
             elif conv == "claude-refused" or conv == "claude-halfway" and body.get("after"):
                 self.reply(422, {"message": "The file's URL is under another org's prefix: upload it again from this org."})
-            elif body.get("after", "") != last_of(repo, conv):
-                self.reply(422, {"message": "This thread is captured through line %s: send what follows it." % last_of(repo, conv)})
+            elif body.get("after", "") != last_of(repo, conv, body.get("thread", "")):
+                self.reply(422, {"message": "This thread is captured through line %s: send what follows it." % last_of(repo, conv, body.get("thread", ""))})
             else:
-                LAST[(repo, conv)] = body.get("last", "")
+                LAST[(repo, conv, body.get("thread", ""))] = body.get("last", "")
                 self.reply(200, {})
         else:
             self.reply(404, {"error": "no such route"})
@@ -1041,7 +1048,7 @@ PYSRV
 capture_server_pid=''
 # start_capture_server [hold]
 start_capture_server(){
-  rm -f "$TMP/cport" "$TMP/creq" "$TMP/cupload" "$TMP/creq.seed" "$TMP/creq.fail" "$TMP/creq.release"
+  rm -f "$TMP/cport" "$TMP/creq" "$TMP/cupload" "$TMP/creq.seed" "$TMP/creq.fail" "$TMP/creq.drop" "$TMP/creq.release"
   : >"$TMP/creq"
   python3 "$TMP/capture-server.py" "$TMP/creq" "$TMP/cupload" "${1:-}" >"$TMP/cport" 2>/dev/null &
   capture_server_pid=$!
@@ -1258,6 +1265,48 @@ json.dump(segs, open(path + ".segs", "w", encoding="utf-8"))
 PYSG
 }
 
+# write_subagent <transcript> <agent id> <n> [agent type]: a made-up subagent
+# transcript where Claude Code keeps one, <transcript without .jsonl>/subagents/
+# agent-<agent id>.jsonl, with agent-<agent id>.meta.json beside it naming the
+# agent type (no meta file without one). Its lines are of the shape a subagent's
+# are: the parent session's sessionId, isSidechain true, agentId, gitBranch
+# feature/retries; uuids <agent id>-s<k>. It holds <n> lines of the session and,
+# among them, two lines whose sessionId is another session's (claude-elsewhere)
+# and a bookkeeping line with no uuid. It writes <path>.want, the object the
+# worker should upload (the session's <n> lines, as written), and <path>.last.
+# Called again on a file that exists it appends <n> more lines instead, .want and
+# .last for those.
+write_subagent(){
+  python3 - "$1" "$2" "$3" "${4:-}" <<'PYSA'
+import json, os, sys
+tp, agent, n, kind = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+sid = os.path.basename(tp)[:-len(".jsonl")]
+folder = os.path.join(tp[:-len(".jsonl")], "subagents")
+path = os.path.join(folder, "agent-%s.jsonl" % agent)
+os.makedirs(folder, exist_ok=True)
+if kind:
+    json.dump({"agentType": kind, "description": "Find the retry limit", "isBuiltIn": True}, open(path[:-len(".jsonl")] + ".meta.json", "w"))
+first = 1
+if os.path.exists(path):
+    first = sum(1 for l in open(path, encoding="utf-8") if '"sessionId":"%s"' % sid in l) + 1
+def dump(o):
+    return json.dumps(o, separators=(",", ":"))
+def line(k, session):
+    return {"parentUuid": "%s-s%d" % (agent, k - 1) if k > 1 else None, "isSidechain": True, "userType": "external",
+            "cwd": "/home/ana/shop", "sessionId": session, "version": "2.1.337", "gitBranch": "feature/retries",
+            "agentId": agent, "type": "user" if k % 2 else "assistant",
+            "message": {"role": "user" if k % 2 else "assistant", "content": "step %d of the search for the retry limit" % k},
+            "uuid": "%s-s%d" % (agent, k), "timestamp": "2026-12-05T10:30:%02d.000Z" % (k % 60)}
+mine = [line(k, sid) for k in range(first, first + n)]
+other = [dict(line(900 + k, "claude-elsewhere"), message={"role": "user", "content": "a line another session wrote"}) for k in (1, 2)]
+rows = mine[:n // 2] + [other[0], {"type": "summary", "summary": "Retry limit", "leafUuid": mine[0]["uuid"]}] + mine[n // 2:] + [other[1]]
+with open(path, "a", encoding="utf-8") as f:
+    f.write("".join(dump(r) + "\n" for r in rows))
+open(path + ".want", "w", encoding="utf-8").write("".join(dump(r) + "\n" for r in mine))
+open(path + ".last", "w").write(mine[-1]["uuid"])
+PYSA
+}
+
 # cap_segs <transcript> <after>: "ok" when the request log holds one capture per
 # segment of the transcript's .segs, in order, each uploaded byte for byte
 # (<upload>.<n>) under 1 MiB (one marked "over" may not be), on its branch (a blank one: no branch field, which
@@ -1333,7 +1382,8 @@ cap_env(){
 }
 
 # capture_hook <event> <session id> <transcript> [NAME=VALUE...]: every script
-# hooks.json declares for the event, under HOOK_SH, the payload on stdin, the
+# hooks.json declares for the event, under HOOK_SH, the payload on stdin (with
+# $CAP_EXTRA, the event's own fields, appended when set), the
 # request log emptied first; stdout, stderr and status in $TMP (status 'missing'
 # when none is declared), and whatever it printed added to $TMP/cprinted.
 capture_hook(){
@@ -1344,8 +1394,8 @@ capture_hook(){
   cscripts=$( capture_args "$ev" )
   if [ -z "$cscripts" ]; then cstatus=missing; return; fi
   for cscript in $cscripts; do
-    printf '{"session_id":"%s","transcript_path":"%s","cwd":"%s","hook_event_name":"%s","stop_hook_active":false}' \
-      "$sid" "$tp" "$cwork" "$ev" |
+    printf '{"session_id":"%s","transcript_path":"%s","cwd":"%s","hook_event_name":"%s","stop_hook_active":false%s}' \
+      "$sid" "$tp" "$cwork" "$ev" "${CAP_EXTRA:-}" |
       cap_env "$@" "$HOOK_SH" "$cscript" >>"$TMP/cout" 2>>"$TMP/cerr"
     crc=$?
     [ "$crc" -eq 0 ] || cstatus=$crc
@@ -1373,17 +1423,18 @@ CAP_PROGRESS='/api/conversations/capture-progress'
 CAP_SENDS='/secret-check /documents/upload-grant /bucket /api/conversations/capture-conversation'
 CAP_ALL="$CAP_ASKED $CAP_PROGRESS $CAP_SENDS"
 
-# cap_sent <transcript> <after> [repository] [conversation]: "ok" when the request
-# log holds one capture of the transcript's .want: every request as Bearer
-# pv4s_ana, the bucket given its .want byte for byte as text/plain, and a
-# CaptureConversation body naming the repository (github.com/acme/shop), the
-# conversation (the transcript's file name), the main thread (no thread), after,
+# cap_sent <transcript> <after> [repository] [conversation] [thread] [agent type]:
+# "ok" when the request log holds one capture of the transcript's .want: every
+# request as Bearer pv4s_ana, the bucket given its .want byte for byte as
+# text/plain, and a CaptureConversation body naming the repository
+# (github.com/acme/shop), the conversation (the transcript's file name), the
+# thread and agent_type (the main thread's: neither field), after,
 # last = its .last, lines = its line count, branch feature/retries, the grant's
 # object_url, the sha and size of the bytes; else what differs.
 cap_sent(){
-  python3 - "$TMP/creq" "$TMP/cupload" "$1" "$2" "${3:-github.com/acme/shop}" "${4:-$( basename "$1" .jsonl )}" <<'PYCS' 2>&1
+  python3 - "$TMP/creq" "$TMP/cupload" "$1" "$2" "${3:-github.com/acme/shop}" "${4:-$( basename "$1" .jsonl )}" "${5:-}" "${6:-}" <<'PYCS' 2>&1
 import hashlib, json, sys
-log, upload, tp, after, repository, conversation = sys.argv[1:7]
+log, upload, tp, after, repository, conversation, thread, agent_type = sys.argv[1:9]
 reqs = [json.loads(l) for l in open(log) if l.strip()]
 want = open(tp + ".want", "rb").read()
 last = open(tp + ".last").read()
@@ -1418,8 +1469,9 @@ else:
         bad.append("url %r is not the grant's object_url" % c.get("url"))
     if c.get("after", "") != after:
         bad.append("after = %r, expected %r" % (c.get("after"), after))
-    if c.get("thread", "") != "":
-        bad.append("thread = %r, expected the main thread's (none)" % c.get("thread"))
+    for k, v in (("thread", thread), ("agent_type", agent_type)):
+        if c.get(k, "") != v or not v and k in c:
+            bad.append("%s = %r, expected %s" % (k, c.get(k), repr(v) if v else "none (the main thread's)"))
 print("; ".join(bad) or "ok")
 PYCS
 }
@@ -1495,6 +1547,118 @@ else
       pass 'a Stop with nothing new asks where the thread stands and sends nothing'
     else
       fail 'a Stop with nothing new asks where the thread stands and sends nothing' "requests [$creqs], expected [$CAP_PROGRESS]"
+    fi
+
+    # ── Ana's turn started a subagent (F7): it is a thread of the same conversation ──
+    # The subagent (agent a1b2, an Explore agent) wrote 40 lines to its own
+    # transcript, and two lines of another session sit among them; the main
+    # thread has nothing new. SubagentStop runs with the payload Claude Code gives it.
+    csub="$TMP/claude-ana/subagents/agent-a1b2.jsonl"
+    write_subagent "$TMP/claude-ana.jsonl" a1b2 40 Explore
+    CAP_EXTRA=',"agent_id":"a1b2","agent_type":"Explore","agent_transcript_path":"'"$csub"'"'
+    capture_hook SubagentStop claude-ana "$TMP/claude-ana.jsonl"
+    CAP_EXTRA=''
+    creqs=$( creq_paths ) cverdict=$( cap_sent "$csub" '' github.com/acme/shop claude-ana a1b2 Explore )
+    cbodies=$( python3 -c 'import json,sys; print(" ".join("%s/%s/%s/%s" % (b.get("conversation"), b.get("thread", "-"), b.get("agent_type", "-"), b.get("lines")) for b in (json.loads(l)["body"] for l in open(sys.argv[1]) if l.strip() and json.loads(l)["path"].endswith("capture-conversation"))))' "$TMP/creq" )
+    if [ "$cstatus" = 0 ] && [ "$creqs" = "$CAP_PROGRESS $CAP_SENDS" ] && [ "$cbodies" = 'claude-ana/a1b2/Explore/40' ] && [ "$cverdict" = ok ] \
+       && [ ! -s "$TMP/cout" ] && [ ! -s "$TMP/cerr" ]; then
+      pass 'a subagent finishes in the middle of Ana'"'"'s turn: SubagentStop captures its 40 lines as thread a1b2 (agent_type Explore) of conversation claude-ana, and sends no body for the main thread, which has nothing new'
+    else
+      fail 'a subagent finishes in the middle of Ana'"'"'s turn: SubagentStop captures its 40 lines as thread a1b2 (agent_type Explore) of conversation claude-ana, and sends no body for the main thread, which has nothing new' \
+        "exit $cstatus; requests [$creqs], expected [$CAP_PROGRESS $CAP_SENDS]" "capture bodies [$cbodies], expected [claude-ana/a1b2/Explore/40]" "$cverdict"
+    fi
+    if [ -s "$TMP/cupload" ] && ! grep -q 'claude-elsewhere' "$TMP/cupload" && [ "$( wc -l <"$TMP/cupload" | tr -d ' ' )" = 40 ]; then
+      pass 'the two lines of another session in the subagent'"'"'s file are not in the uploaded object, and the capture'"'"'s 40 lines leave them out'
+    else
+      fail 'the two lines of another session in the subagent'"'"'s file are not in the uploaded object, and the capture'"'"'s 40 lines leave them out' \
+        "lines of claude-elsewhere uploaded: $( grep -c claude-elsewhere "$TMP/cupload" 2>/dev/null ); upload lines: $( wc -l 2>/dev/null <"$TMP/cupload" )"
+    fi
+    coutcome=$( cap_outcome )
+    case $coutcome in
+      'nothing new in claude-ana; sent 40 lines of claude-ana'"'"'s thread a1b2'*) pass 'the worker'"'"'s status line says the main thread had nothing new and the thread a1b2 sent 40 lines' ;;
+      *) fail 'the worker'"'"'s status line says the main thread had nothing new and the thread a1b2 sent 40 lines' "outcome: [$coutcome]" ;;
+    esac
+    # On every other wake too: the subagent wrote 2 more lines, and a second one
+    # (c3d4, no meta file) 3; Ana's Stop sends each thread from where it stands.
+    write_subagent "$TMP/claude-ana.jsonl" a1b2 2
+    write_subagent "$TMP/claude-ana.jsonl" c3d4 3
+    capture_hook Stop claude-ana "$TMP/claude-ana.jsonl"
+    creqs=$( creq_paths )
+    cbodies=$( python3 -c 'import json,sys; print(" ".join("%s/%s/%s/%s/%s" % (b.get("thread", "-"), b.get("agent_type", "-"), b.get("after", "-"), b.get("last"), b.get("lines")) for b in (json.loads(l)["body"] for l in open(sys.argv[1]) if l.strip() and json.loads(l)["path"].endswith("capture-conversation"))))' "$TMP/creq" )
+    if [ "$cstatus" = 0 ] && [ "$creqs" = "$CAP_PROGRESS $CAP_SENDS $CAP_SENDS" ] && [ "$cbodies" = 'a1b2/Explore/a1b2-s40/a1b2-s42/2 c3d4/-/-/c3d4-s3/3' ]; then
+      pass 'a Stop also sends each subagent'"'"'s new lines from where its thread stands (a1b2 after a1b2-s40), a subagent with no meta file with no agent_type, and nothing for the main thread'
+    else
+      fail 'a Stop also sends each subagent'"'"'s new lines from where its thread stands (a1b2 after a1b2-s40), a subagent with no meta file with no agent_type, and nothing for the main thread' \
+        "exit $cstatus; requests [$creqs]" "capture bodies [$cbodies], expected [a1b2/Explore/a1b2-s40/a1b2-s42/2 c3d4/-/-/c3d4-s3/3]"
+    fi
+    coutcome=$( cap_outcome )
+    case $coutcome in
+      'nothing new in claude-ana; sent 2 lines of claude-ana'"'"'s thread a1b2 '*'; sent 3 lines of claude-ana'"'"'s thread c3d4 '*) pass 'the status line names the main thread (nothing new), then each thread sent, in name order' ;;
+      *) fail 'the status line names the main thread (nothing new), then each thread sent, in name order' "outcome: [$coutcome]" ;;
+    esac
+    # Claude Code's own agents fire SubagentStop with a path that never exists (D5).
+    CAP_EXTRA=',"agent_id":"aside","agent_type":"","agent_transcript_path":"'"$TMP/claude-ana/subagents/agent-aside.jsonl"'"'
+    capture_hook SubagentStop claude-ana "$TMP/claude-ana.jsonl"
+    CAP_EXTRA=''
+    creqs=$( creq_paths )
+    if [ "$cstatus" = 0 ] && [ "$creqs" = "$CAP_PROGRESS" ] && [ ! -s "$TMP/cout" ] && [ ! -s "$TMP/cerr" ]; then
+      pass 'a SubagentStop whose agent transcript never exists, with nothing new in any thread, asks where the threads stand and sends nothing'
+    else
+      fail 'a SubagentStop whose agent transcript never exists, with nothing new in any thread, asks where the threads stand and sends nothing' "exit $cstatus; requests [$creqs], expected [$CAP_PROGRESS]"
+    fi
+    # One thread fails alone, and /blueprint-send says which and exits 1: the
+    # secret check is down while only a1b2 has a new line.
+    write_subagent "$TMP/claude-ana.jsonl" a1b2 1
+    : >"$TMP/creq.fail"
+    capture_send -- --transcript "$TMP/claude-ana.jsonl"
+    rm -f "$TMP/creq.fail"
+    creqs=$( creq_paths ) cout=$( cat "$TMP/cout" )
+    if [ "$cstatus" = 1 ] && [ "$creqs" = "$CAP_PROGRESS /secret-check" ] \
+       && [ "$cout" = "blueprint-send: nothing new in claude-ana; claude-ana's thread a1b2: the secret check answered 500; nothing was sent" ]; then
+      pass 'blueprint-send sends the threads too: with the secret check down for thread a1b2 alone it exits 1 and its line names the thread that failed'
+    else
+      fail 'blueprint-send sends the threads too: with the secret check down for thread a1b2 alone it exits 1 and its line names the thread that failed' "exit $cstatus; requests [$creqs]" "stdout: [$cout]"
+    fi
+    # A thread whose line Blueprint stands at is gone from its file fails, and the
+    # thread after it is still sent.
+    cp "$csub" "$TMP/csub.keep"
+    head -n 5 "$TMP/csub.keep" >"$csub"
+    write_subagent "$TMP/claude-ana.jsonl" c3d4 1
+    capture_send -- --transcript "$TMP/claude-ana.jsonl"
+    cp "$TMP/csub.keep" "$csub"
+    cout=$( cat "$TMP/cout" )
+    cbodies=$( python3 -c 'import json,sys; print(" ".join("%s/%s/%s" % (b.get("thread", "-"), b.get("after", "-"), b.get("last")) for b in (json.loads(l)["body"] for l in open(sys.argv[1]) if l.strip() and json.loads(l)["path"].endswith("capture-conversation"))))' "$TMP/creq" )
+    case $cout in
+      "blueprint-send: nothing new in claude-ana; Blueprint has captured claude-ana's thread a1b2 through line a1b2-s42, which the transcript does not hold; nothing was sent; sent 1 lines of claude-ana's thread c3d4 "*) csaid=1 ;;
+      *) csaid=0 ;;
+    esac
+    if [ "$cstatus" = 1 ] && [ "$csaid" = 1 ] && [ "$cbodies" = 'c3d4/c3d4-s3/c3d4-s4' ]; then
+      pass 'a thread whose captured line is gone from its file is not sent and says so, and the thread after it is still captured (c3d4 after c3d4-s3)'
+    else
+      fail 'a thread whose captured line is gone from its file is not sent and says so, and the thread after it is still captured (c3d4 after c3d4-s3)' "exit $cstatus; capture bodies [$cbodies]" "stdout: [$cout]"
+    fi
+
+    # Blueprint stops answering partway through: Cleo's main thread is captured,
+    # then the capture of her subagent's thread aa gets no answer. The line keeps
+    # what was sent, names the thread that failed, and stops there: thread zz,
+    # after it, is not sent and waits for the next wake.
+    write_transcript "$TMP/claude-cleo.jsonl" claude-cleo plain
+    write_subagent "$TMP/claude-cleo.jsonl" aa 1
+    write_subagent "$TMP/claude-cleo.jsonl" zz 1
+    printf 'aa\n' >"$TMP/creq.drop"
+    capture_hook Stop claude-cleo "$TMP/claude-cleo.jsonl"
+    rm -f "$TMP/creq.drop"
+    cbodies=$( python3 -c 'import json,sys; print(" ".join("%s/%s" % (b.get("thread", "-"), b.get("lines")) for b in (json.loads(l)["body"] for l in open(sys.argv[1]) if l.strip() and json.loads(l)["path"].endswith("capture-conversation"))))' "$TMP/creq" )
+    coutcome=$( cap_outcome )
+    case $coutcome in
+      "sent 5 lines of claude-cleo to Blueprint's capture of github.com/acme/shop; 0 secrets masked; claude-cleo's thread aa: Blueprint is unreachable at http://127.0.0.1:$CAPTURE_PORT ("*"); nothing was captured; the 1 thread after it was not sent") csaid=1 ;;
+      *) csaid=0 ;;
+    esac
+    if [ "$cstatus" = 0 ] && [ "$cbodies" = '-/5 aa/1' ] && [ "$csaid" = 1 ] && [ ! -s "$TMP/cout" ] && [ ! -s "$TMP/cerr" ]; then
+      pass 'Blueprint stops answering at subagent thread aa: the status line keeps the main thread'"'"'s 5 lines sent, names thread aa as unreachable, and thread zz after it is not sent (no capture body) and is counted as not sent'
+    else
+      fail 'Blueprint stops answering at subagent thread aa: the status line keeps the main thread'"'"'s 5 lines sent, names thread aa as unreachable, and thread zz after it is not sent (no capture body) and is counted as not sent' \
+        "exit $cstatus; capture bodies [$cbodies], expected [-/5 aa/1]" "outcome: [$coutcome]"
     fi
 
     # ── Bruno set BLUEPRINT_CAPTURE to off (F1): his own switch stops it ──
@@ -3020,7 +3184,7 @@ PYCW
     fail 'blueprint-capture.sh is registered once under UserPromptSubmit, Stop, SubagentStop, SessionEnd and SessionStart, 5s each, with no matcher' "got: $cap_wiring"
   fi
   # The capture asks nobody (CAH-1 F1): its docs say so, name BLUEPRINT_CAPTURE=off
-  # as the switch and the mask, and keep nothing of the ask, the always mode, the
+  # as the switch and the mask, say a subagent is a thread of the same conversation (F7), and keep nothing of the ask, the always mode, the
   # consent, the pending record or BLUEPRINT_CAPTURE_REPOSITORY.
   cap_words=$( python3 - "$HOOKS_JSON" "$PLUGIN/README.md" "$PLUGIN/hooks/README.md" <<'PYNB' 2>&1
 import json, re, sys
@@ -3032,15 +3196,15 @@ start = hr.find("## blueprint-capture.sh")
 texts["hooks/README.md"] = hr[start:hr.find("\n## ", start + 1)] if start >= 0 else ""
 bad = ["%s: no capture text" % k for k, t in texts.items() if len(t) < 40]
 for k, t in texts.items():
-    bad += ["%s: does not say %r" % (k, w) for w in ("nobody is asked", "BLUEPRINT_CAPTURE=off", "[redacted: ") if w.lower() not in t.lower()]
+    bad += ["%s: does not say %r" % (k, w) for w in ("nobody is asked", "BLUEPRINT_CAPTURE=off", "[redacted: ", "a thread of the same conversation") if w.lower() not in t.lower()]
     bad += ["%s: still says %r" % (k, m.group(0)) for m in re.finditer(r"BLUEPRINT_CAPTURE_REPOSITORY|--consent|\balways\b|pending record|Send this conversation to Blueprint's memory\?|400 characters", t)]
 print("; ".join(bad) or "ok")
 PYNB
 )
   if [ "$cap_words" = ok ]; then
-    pass 'the capture'"'"'s docs say nobody is asked, BLUEPRINT_CAPTURE=off is the switch and a match is masked, and keep nothing of the ask'
+    pass 'the capture'"'"'s docs say nobody is asked, BLUEPRINT_CAPTURE=off is the switch, a match is masked and a subagent is a thread of the same conversation, and keep nothing of the ask'
   else
-    fail 'the capture'"'"'s docs say nobody is asked, BLUEPRINT_CAPTURE=off is the switch and a match is masked, and keep nothing of the ask' "$cap_words"
+    fail 'the capture'"'"'s docs say nobody is asked, BLUEPRINT_CAPTURE=off is the switch, a match is masked and a subagent is a thread of the same conversation, and keep nothing of the ask' "$cap_words"
   fi
   if python3 -c "import json,sys; json.load(open(sys.argv[1]))" "$HOOKS_JSON" 2>/dev/null; then
     pass 'hooks.json is valid JSON'
