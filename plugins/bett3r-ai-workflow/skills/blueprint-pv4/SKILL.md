@@ -1,21 +1,21 @@
 ---
 name: blueprint-pv4
-description: "pv4 tenant board (`mcp__blueprint-pv4__*`, /api/pv4/mcp): connect a local session to a blueprint-pv4 tenant, or before its first tool call. The TS board (`mcp__blueprint__*`) is blueprint-design."
+description: "pv4 tenant board (`mcp__blueprint-pv4__*`, /api/mcp): connect a local session to a blueprint-pv4 tenant, or before its first tool call. The TS board (`mcp__blueprint__*`) is blueprint-design."
 ---
 
 # Designing on a pv4 tenant
 
-A pv4 tenant serves its design board over MCP at `POST https://<tenant host>/api/pv4/mcp` (JSON-RPC: `initialize`, `ping`, `tools/list`, `tools/call`). It is a different system from the TypeScript board: none of `read_changes`, `mark_synced`, `get_map`, `get_design`, the `map_*` tools, port 3727 or a websocket summon exists here, and the `blueprint: N pending` hook line never speaks for it.
+A pv4 tenant serves its design board over MCP at `POST https://<tenant host>/api/mcp` (JSON-RPC: `initialize`, `ping`, `tools/list`, `tools/call`). It is a different system from the TypeScript board: none of `read_changes`, `mark_synced`, `get_map`, `get_design`, the `map_*` tools, port 3727 or a websocket summon exists here, and the `blueprint: N pending` hook line never speaks for it.
 
 ## Connect
 
 1. The person signs this laptop in by device code: `! blueprint-pv4 login --host https://<tenant host>`. It prints a URL and a code to approve there, then keeps the `pv4s_` token owner-only in `~/.config/blueprint-pv4/credentials.json`. Then, in the checkout, `blueprint-pv4 connect` records the session of the checkout's branch (`blueprint-pv4 status` shows it, `blueprint-pv4 disconnect` stops the listener, detaches this laptop from the session and removes it); from then on the session-start hook offers the `blueprint-pv4 listen` line, and conversation capture sends to that session with that token when the checkout has no `/blueprint connect` record.
 
-   Fallback, for a person who cannot sign in by device: an admin of the tenant mints an API key with the `design_agent` role, never `contributor`, at `https://<tenant host>/_pv4/api-keys` (or `pv4 apikey create -name <person>-laptop -role design_agent`). That role holds exactly a design run's tools and none of the person's presses. The key starts `pv4k_`; every call made with it acts as `agent:<key name>`.
+   Fallback, for a person who cannot sign in by device: an admin of the tenant mints an API key with the `design_agent` role, never `contributor`, at `https://<tenant host>/api-keys` (or `pv4 apikey create -name <person>-laptop -role design_agent`). That role holds exactly a design run's tools and none of the person's presses. The key starts `pv4k_`; every call made with it acts as `agent:<key name>`.
 2. The person registers the server (the token never passes through you) under the name `blueprint-pv4`, so its tools are `mcp__blueprint-pv4__*` and the TS board's rules stay out of reach:
 
    ```
-   claude mcp add --transport http blueprint-pv4 https://<tenant host>/api/pv4/mcp --header "Authorization: Bearer $(blueprint-pv4 whoami --host https://<tenant host> --token)"
+   claude mcp add --transport http blueprint-pv4 https://<tenant host>/api/mcp --header "Authorization: Bearer $(blueprint-pv4 whoami --host https://<tenant host> --token)"
    ```
 
    With the fallback key, the header is `"Authorization: Bearer pv4k_..."`.

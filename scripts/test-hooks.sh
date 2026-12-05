@@ -3714,10 +3714,10 @@ printf '\nblueprint-pv4 (device sign-in, connect)\n'
 PV4_BIN="$PLUGIN/bin/blueprint-pv4"
 
 cat >"$TMP/pv4-server.py" <<'PYPV4'
-# A pv4 tenant stub. POST /_pv4/device/code answers a code to the declared
-# client blueprint-cli only; POST /_pv4/device/token answers authorization_pending
-# once, then the pv4s_ token (approved at once); GET /_pv4/session answers who the
-# bearer is; POST /_pv4/sign-out ends it; GET /api/session_engine/hub-cards
+# A pv4 tenant stub. POST /device/code answers a code to the declared
+# client blueprint-cli only; POST /device/token answers authorization_pending
+# once, then the pv4s_ token (approved at once); GET /session answers who the
+# bearer is; POST /sign-out ends it; GET /api/session_engine/hub-cards
 # answers the cards in the file argv[2] filtered by repository, discarded and id,
 # as pv4's /api read does. Every request is a JSON line in argv[1].
 #
@@ -3726,7 +3726,7 @@ cat >"$TMP/pv4-server.py" <<'PYPV4'
 # (attach-laptop, detach-laptop, answer-laptop-ring, as JSON, the shape pv4's /api
 # commands take) answers 200 {}, an answer-laptop-ring taking the script's
 # "answer"["<run>"] replies in turn ([status, body], the last repeated); GET
-# /pv4/live/session_engine/session-boards is the script's "streams"[n] for the n-th
+# /live/session_engine/session-boards is the script's "streams"[n] for the n-th
 # connection (the last repeated): its frames as pv4's live hub writes them
 # (live/stream.go: `id:` for an update, `event: <name>`, `data: <json>`), then the
 # stream closes, or with "hold" pings until the client goes; GET
@@ -3796,21 +3796,21 @@ class H(BaseHTTPRequestHandler):
             if parts[5] in ("attach-laptop", "detach-laptop"):
                 self.reply(200, {}); return
             self.reply(404, {"error": "no such route"}); return
-        if u.path == "/_pv4/device/code":
+        if u.path == "/device/code":
             if form.get("client_id") != "blueprint-cli":
                 self.reply(400, {"error": "invalid_client", "error_description": "not a client this app signs in"}); return
             self.reply(200, {"device_code": "dev-123", "user_code": "WDJB-MJHT",
-                             "verification_uri": "http://x/_pv4/device",
-                             "verification_uri_complete": "http://x/_pv4/device?user_code=WDJB-MJHT",
+                             "verification_uri": "http://x/device",
+                             "verification_uri_complete": "http://x/device?user_code=WDJB-MJHT",
                              "expires_in": 600, "interval": 0})
-        elif u.path == "/_pv4/device/token":
+        elif u.path == "/device/token":
             if form.get("grant_type") != "urn:ietf:params:oauth:grant-type:device_code" or form.get("device_code") != "dev-123" or form.get("client_id") != "blueprint-cli":
                 self.reply(400, {"error": "invalid_grant", "error_description": "unknown"}); return
             polls["n"] += 1
             if polls["n"] == 1:
                 self.reply(400, {"error": "authorization_pending", "error_description": "not yet"}); return
             self.reply(200, {"access_token": TOKEN, "token_type": "Bearer", "expires_in": 2592000})
-        elif u.path == "/_pv4/sign-out":
+        elif u.path == "/sign-out":
             self.send_response(204); self.end_headers()
         else:
             self.reply(404, {"error": "no such route"})
@@ -3818,9 +3818,9 @@ class H(BaseHTTPRequestHandler):
         u, _ = self.log({})
         if self.headers.get("Authorization", "") != "Bearer " + TOKEN:
             self.reply(401, {"message": "sign in first"}); return
-        if u.path == "/_pv4/session":
+        if u.path == "/session":
             self.reply(200, {"actor": "member:ana-1", "role": "contributor", "method": "device", "email": "ana@acme.test", "name": "Ana"})
-        elif u.path == "/pv4/live/session_engine/session-boards":
+        elif u.path == "/live/session_engine/session-boards":
             with lock:
                 n = listen["streams"]
                 listen["streams"] = n + 1
@@ -3971,8 +3971,8 @@ try:
 except (OSError, ValueError) as e:
     bad.append("credentials: %s" % e)
 reqs = [json.loads(l) for l in open(log)]
-code = [r for r in reqs if r["path"] == "/_pv4/device/code"]
-tokens = [r for r in reqs if r["path"] == "/_pv4/device/token"]
+code = [r for r in reqs if r["path"] == "/device/code"]
+tokens = [r for r in reqs if r["path"] == "/device/token"]
 if len(code) != 1 or code[0]["form"].get("client_id") != "blueprint-cli": bad.append("device/code requests: %r" % code)
 if len(tokens) != 2: bad.append("expected 2 token polls (pending, then the token), got %d" % len(tokens))
 print("; ".join(bad) or "ok")
@@ -3985,7 +3985,7 @@ PYLOGIN
         "exit $pstatus" "$plogin" "stdout: $( cat "$TMP/pout" )" "stderr: $( cat "$TMP/perr" )"
     fi
     case $( cat "$TMP/pout" "$TMP/perr" ) in
-      *WDJB-MJHT*'/_pv4/device?user_code=WDJB-MJHT'*|*'/_pv4/device?user_code=WDJB-MJHT'*WDJB-MJHT*)
+      *WDJB-MJHT*'/device?user_code=WDJB-MJHT'*|*'/device?user_code=WDJB-MJHT'*WDJB-MJHT*)
         pass 'login shows the user code and the page to approve it at' ;;
       *) fail 'login shows the user code and the page to approve it at' "stdout: $( cat "$TMP/pout" )" "stderr: $( cat "$TMP/perr" )" ;;
     esac
@@ -4163,7 +4163,7 @@ print(r["sessionId"], r["repository"], q)' "$PV4_RECORD" "$TMP/preq" 2>&1 )
     plo=$( python3 -c 'import json,sys
 d = json.load(open(sys.argv[1]))
 print(sys.argv[2] in d.get("hosts", {}))' "$PV4_CREDS" "$PV4_HOST" 2>&1 )
-    if [ "$pstatus" = 0 ] && [ "$plo" = False ] && grep -q '"path": "/_pv4/sign-out", "query": {}, "auth": "Bearer pv4s_stubtoken0123456789"' "$TMP/preq"; then
+    if [ "$pstatus" = 0 ] && [ "$plo" = False ] && grep -q '"path": "/sign-out", "query": {}, "auth": "Bearer pv4s_stubtoken0123456789"' "$TMP/preq"; then
       pass 'logout signs the token out on its host and forgets it'
     else
       fail 'logout signs the token out on its host and forgets it' "exit $pstatus" "host still stored: $plo" "requests: $( grep sign-out "$TMP/preq" )"
@@ -4205,7 +4205,7 @@ fi
 #
 # 1.12 slice 9 (design seams 3, 4, 7, 8 and 11). `blueprint-pv4 listen --session
 # <id>` attaches the laptop (POST /api/session_engine/session/<id>/attach-laptop,
-# again on its interval), holds GET /pv4/live/session_engine/session-boards with
+# again on its interval), holds GET /live/session_engine/session-boards with
 # the bearer, prints `Ask from <member> on session <id>: <ask>` for each
 # LaptopRungShown push and answers it (answer-laptop-ring {run}); after each
 # (re)connect it reads OpenLaptopRings and answers the rings still open, each run
@@ -4317,7 +4317,7 @@ bearer = "Bearer pv4s_stubtoken0123456789"
 out = {}
 attach = [r for r in reqs if r["path"].endswith("/attach-laptop")]
 out["attach"] = "%s x%s" % (sorted({(r["method"], r["path"], r["auth"] == bearer, json.dumps(r.get("json"))) for r in attach}), "2+" if len(attach) >= 2 else len(attach))
-streams = [r for r in reqs if r["path"] == "/pv4/live/session_engine/session-boards"]
+streams = [r for r in reqs if r["path"] == "/live/session_engine/session-boards"]
 out["stream"] = sorted({(r["method"], json.dumps(r["query"], sort_keys=True), r["auth"] == bearer) for r in streams})
 rings = [r for r in reqs if r["path"] == "/api/session_engine/open-laptop-rings"]
 out["open"] = sorted({(r["method"], json.dumps(r["query"]), r["auth"] == bearer) for r in rings})
