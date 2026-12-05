@@ -35,3 +35,19 @@ With capture off Blueprint has no conversation of the branch to read, so there i
 kind: fork · decidedBy: agent on recommendation
 rejected: another heredoc in the 4,800-line test-hooks.sh
 One python file that test-hooks.sh runs, as its BP.120 section runs its heredoc, PASS/FAIL lines counted by the suite; it can also be run alone. The gate's hooks step lists it and monitors/ in its surface.
+
+
+## D8: the check's lines are data between two lines carrying a mark made for this print
+kind: fork · decidedBy: agent on recommendation (owner's ruling: reader text is data, quoted so it cannot instruct Claude)
+rejected: a prefix on each line (it would be printed in the code span); trusting the server's quoting alone
+The instruction line is a constant in the script, filled only with the local branch, the origin's repository and the check's number as an integer. Each server line is one line of at most 240 characters, controls and line breaks a space, a backtick a quote (it would close the inline code span); the fence carries 8 random hex digits per print, so no server text can close it. Claude Code also frames a monitor's event as a system notification, not user input (measured).
+
+## D9: a CheckReadyShown push only triggers a read of ChecksDue
+kind: fork · decidedBy: agent on recommendation
+rejected: print from the push's fields
+The push's payload is the least settled part of the server contract; ChecksDue already filters ready, unanswered checks of the repository, and the branch comparison is the monitor's. A missed push is caught at the next reconnect, which reads ChecksDue again.
+
+## D10: per-session record keyed by CLAUDE_PID
+kind: fork · decidedBy: agent (measured)
+rejected: CLAUDE_CODE_SESSION_ID (a monitor keeps the id it started with across /clear, hooks see the new one)
+<state>/checks/<CLAUDE_PID>.json holds the monitor's pid and the checks printed; the prompt fallback (P3) reads it.
