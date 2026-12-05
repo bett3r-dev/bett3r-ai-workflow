@@ -74,11 +74,11 @@ slices:
     fixRounds: [{ cause: invariant, executor: fresh }]
     verifier: pass
     redBeforeGreen: true
-    postDesignDecisions: [D23, D24, D25, D26, D27]
+    postDesignDecisions: [D23, D24, D25, D26, D27, D28, D29]
 ---
 ## What shipped
 
-Third run (2026-12-05, same settings, slice 6): the owner ruled on the fork question (D23, closing D4) and slice 6 committed as 7b7117f after one fix round (invariant: "the file is longer" re-captured every started conversation; a fork whose parent sat in another folder sent its copies; a fork's subagent copies; a link lost after a skipped first stretch). Two root-cause follow-ups found by the re-check went in as 2a7d4bc: a fork's own lines ahead of its copies are sent, with the parent found or not (D24). A live run on Claude Code 2.1.337 measured that a fork copies no subagent file and writes its transcript only at its first Stop (D24). Open for the owner: the first-time line appears one session late, and whether a SessionStart line reaches the person at all (D27). Open, Low: SessionStart's own time bound (D26), <state>/forks/ cleanup (D24).
+Third run (2026-12-05, same settings, slice 6): the owner ruled on the fork question (D23, closing D4) and slice 6 committed as 7b7117f after one fix round (invariant: "the file is longer" re-captured every started conversation; a fork whose parent sat in another folder sent its copies; a fork's subagent copies; a link lost after a skipped first stretch). Two root-cause follow-ups found by the re-check went in as 2a7d4bc: a fork's own lines ahead of its copies are sent, with the parent found or not (D24). A live run on Claude Code 2.1.337 measured that a fork copies no subagent file and writes its transcript only at its first Stop (D24). Open for the owner: the first-time line appears one session late, and whether a SessionStart line reaches the person at all (D27). Follow-ups after it (same day): SessionStart's own work bound to 1 s (D28) and <state>/forks/ cleanup (D29).
 
 Second run (2026-12-05, same settings, targeted slices 4 and 5): first a root-cause fix outside the plan, 9d0f807, replaced slice 1's load-sensitive 500 ms hook bound with an order criterion and a stand-in control (D15, two fix rounds, both oracle-wrong). Slices 4 and 5 then committed (fix rounds: design-silent, oracle-wrong; oracle-wrong). Slice 6 is held by the coordinator: it carries the fork question (D4), which waits for the owner. Open follow-ups: D18's [doc] slice-5 wording, D20's 50 MB grant case and what "can never be prepared" covers.
 

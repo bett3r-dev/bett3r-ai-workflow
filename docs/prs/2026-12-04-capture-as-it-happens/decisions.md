@@ -217,3 +217,19 @@ sources: [map.json CAH-1-F1 option A walk ("the first time in the repository she
 rejected: (pending the owner) — (b) a hedged line at the first SessionStart in any clone with an origin, without asking Blueprint · (c) ask Blueprint at SessionStart with a short wait (breaks F6)
 supersedes: —
 As built (a): the "your conversations go to Blueprint" line prints at the first SessionStart after a send learned that Blueprint captures the repository, so Ana's first session is sent before any line tells her. Also unmeasured: whether a SessionStart line reaches the person or only Claude's context. Both go to the owner.
+
+## D28 — SessionStart's own work has a hard 1 s bound
+kind: design-silent
+step: build · slice: 6 (follow-up) · decidedBy: orchestrator
+sources: [coordinator 2026-12-05, concern C3, D15, D26]
+rejected: a child process with a deadline — another python3 start on every SessionStart · SIGALRM — main thread only, absent on Windows · an env override with a clamp — tests set the module constant instead
+supersedes: —
+The module load, the fork-start write, the git call and the repository-record read run in a daemon thread; the hook waits for it at most START_S = 1.0 s, prints the lines only if ready, exits 0 with nothing on stderr. The told record is written only after the line is printed (a line may be said twice, never lost). Pinned by a FIFO record nobody writes, a git that sleeps 8 s, and an in-process check. Risk: on a starved CPU a normal SessionStart may miss 1 s and say its line a session later. Closes D26's open Low.
+
+## D29 — A fork's start record is removed once used, or after 30 days
+kind: design-silent
+step: build · slice: 6 (follow-up) · decidedBy: orchestrator
+sources: [coordinator 2026-12-05, D24]
+rejected: copy the start time into the saved lineage first — needed only while Blueprint holds nothing of the main thread, so no test could pin it · sweep by the file's started field — a damaged file has none
+supersedes: —
+<state>/forks/<session>.json is removed after an accepted main-thread CaptureConversation (a SkipCapture does not count, as with linked); any worker wake removes files there last written over 30 days ago. Edge: if <state>/places is deleted after acceptance the lineage is worked out again without the start time. Closes D24's open Low.
