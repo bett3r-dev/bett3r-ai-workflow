@@ -177,3 +177,11 @@ sources: [.work/slices.yaml slice 5, D18]
 rejected: —
 supersedes: —
 Per the coordinator, slice 5's behaviour and two scenarios in .work/slices.yaml now say the worker asks Blueprint where each thread stands on every wake, the saved place only says where to start reading, and a refusal is corrected by asking once more (D18's [doc] follow-up, closed).
+
+## D23 — A fork is a new conversation from the fork on, linked by follows and follows_at
+kind: false-premise
+step: build · slice: 6 · decidedBy: human
+sources: [human (owner ruling 2026-12-05, via the coordinator), D4, blueprint-pv4 modules/conversations/module.yaml:240 (follows), fork CAH-1-F9]
+rejected: capture the fork's copied parent lines again — the parent's history would be stored twice · treat a fork as a resume of the parent — the fork's turns would land in the parent's history
+supersedes: D4
+The owner ruled: a forked conversation (`claude --resume <id> --fork-session`) is captured as a new conversation holding only what comes after the fork, linked to its parent with `follows` + `follows_at`; the copied parent lines (same uuid, the fork's sessionId) are never sent again. Reading the fork back stops the parent at `follows_at`, so turns the parent took after the fork never appear in the fork's history; Blueprint's page shows "forked from <conversation> at turn <n>". Shared contract (fixed name, both halves): CaptureConversation's optional `follows` gains an optional `follows_at`, the uuid of the last line of the followed conversation that the new one holds; empty means the whole followed conversation (the /clear case, unchanged). The server half is added in blueprint-pv4 in parallel; the plugin codes to the contract and its test stub accepts `follows_at`. Slice 6 in .work/slices.yaml carries it.
