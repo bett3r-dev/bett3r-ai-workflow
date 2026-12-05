@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Send what is new of a Claude Code conversation to Blueprint (CAH-1).
 
-  blueprint-capture.py send [--transcript PATH | --session-id ID]   bin/blueprint-send: send now
+  blueprint-capture.py send [--transcript PATH | --session-id ID]   bin/blueprint-send: send now, show status
 
 The capture worker (blueprint-capture-worker.py run) calls capture() each time a hook wakes
 it; bin/blueprint-send calls it for the conversation it names, or this project's newest.
@@ -58,10 +58,20 @@ One capture, in this order, every failure one line and nothing captured:
    failure stops there; the segments before it stay captured, and the line says how many.
    A capture or skip Blueprint refuses has it ask once where the thread stands and, when
    that is another line, go on from it.
-9. The outcome goes to <state>/status/<conversation>.json (write_status).
+   The first capture of a conversation a /clear or a fork started names the one it
+   follows (follows; a fork also follows_at, the last line it copied), and a fork's
+   copied lines, its subagents' too, are never sent (lineage, thread_copies; D23).
+9. The outcome goes to <state>/status/<conversation>.json (write_status) and the
+   repository's record, <state>/repositories/<repository>.json (note_send), which
+   SessionStart's lines (notices) and blueprint-send's status (status_line) read.
+
+  blueprint-send prints its one line, then the status. At SessionStart the worker also
+  finishes the conversations it had started (finish_started).
 """
 
 import base64
+import calendar
+import datetime
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -118,6 +128,10 @@ REQUEST_S = 30.0
 _deadline, _request_s = float("inf"), REQUEST_S
 # How many times the secret check is given a line it refused before the line is skipped.
 TRIES = 3
+# SessionStart says capture is failing after FAILING failed sends of the repository in a
+# row, and behind once its sends have failed for BEHIND_S seconds (notices).
+FAILING = 3
+BEHIND_S = 2 * 3600
 DESIGN_RUN = re.compile(r"\.blueprint-worktrees/.")
 
 SENT, FAILED, SKIPPED, REFUSED = 0, 1, 2, 3
@@ -218,6 +232,135 @@ def write_status(env, conversation, code, line, report):
     write_json(os.path.join(state_dir(env), "status", slug(conversation) + ".json"), {
         "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "conversation": conversation,
         "repository": report["repository"], "failed": code == FAILED, "outcome": line, "diverged": report["diverged"]})
+
+
+def read_json(path):
+    """The JSON object in path, or {} when there is none."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            obj = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return obj if isinstance(obj, dict) else {}
+
+
+def repository_path(env, repository, kind="repositories"):
+    return os.path.join(state_dir(env), kind, slug(repository) + ".json")
+
+
+def note_send(env, code, line, report):
+    """<state>/repositories/<repository>.json, the repository's record across its
+    conversations, which SessionStart and blueprint-send read: captured (the last answer
+    to whether it is the organisation's), failures (the failed sends in a row, any
+    conversation) and failing_since (when the first of them ended), last_sent (when the
+    last send that did not fail ended), outcome (the last send's line) and masked (the
+    secrets masked in all). Updated under its own lock, one worker at a time."""
+    repository = report["repository"]
+    if not repository:
+        return
+    path = repository_path(env, repository)
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    try:
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        lock = open(path[:-len(".json")] + ".lock", "a+b")
+    except OSError:
+        return
+    with lock:
+        try:
+            wait_for(lock, time.monotonic() + TIMEOUT)
+        except Busy:
+            return
+        record = read_json(path)
+        record["repository"] = repository
+        if isinstance(report["captured"], bool):
+            record["captured"] = report["captured"]
+        if code == FAILED:
+            if not record.get("failures"):
+                record["failing_since"] = now
+            record["failures"] = int(record.get("failures") or 0) + 1
+        else:
+            record["failures"], record["failing_since"], record["last_sent"] = 0, "", now
+        record["outcome"] = line
+        record["masked"] = int(record.get("masked") or 0) + report["masked"]
+        write_json(path, record)
+
+
+def trouble(record, now):
+    """The line saying the repository's capture is failing (FAILING failed sends in a row)
+    or hours behind (its sends failing for BEHIND_S), else ""."""
+    failures, repository = int(record.get("failures") or 0), record.get("repository", "")
+    outcome = str(record.get("outcome", "")).replace("\n", " ")
+    if failures >= FAILING:
+        return "capture of %s is failing: the last %d sends failed, the first at %s (%s)" % (
+            repository, failures, record.get("failing_since", ""), outcome)
+    try:
+        since = calendar.timegm(time.strptime(record.get("failing_since", ""), "%Y-%m-%dT%H:%M:%SZ"))
+    except (TypeError, ValueError):
+        return ""
+    if failures and now - since >= BEHIND_S:
+        return "capture of %s is %d hours behind: no send has worked since %s (%s)" % (
+            repository, (now - since) // 3600, record["failing_since"], outcome)
+    return ""
+
+
+def notices(env, project, cwd=""):
+    """SessionStart's lines (design "The hook (plugin)"; user story 8, fork CAH-1-F1), read
+    from the repository's record, no request made: one when capture is failing or hours
+    behind; one, once per repository, once a send learned Blueprint captures it, saying
+    its conversations go to Blueprint and how to turn that off; one when secrets were
+    masked since the last one said so. What was told is kept in
+    <state>/notices/<repository>.json."""
+    if any(d and DESIGN_RUN.search(d) for d in (project, cwd)):
+        return []
+    remote = origin(project)
+    repository = repository_of(remote) if remote else ""
+    record = read_json(repository_path(env, repository)) if repository else {}
+    if not record:
+        return []
+    told_path = repository_path(env, repository, "notices")
+    told, out = read_json(told_path), []
+    bad = trouble(record, time.time())
+    if bad:
+        out.append(bad + "; /blueprint-send shows the status")
+    if record.get("captured") is True and told.get("captured") is not True:
+        out.append("Claude Code conversations in %s go to Blueprint, secrets masked; BLUEPRINT_CAPTURE=off in your "
+                   "own Claude Code settings turns that off" % repository)
+        told["captured"] = True
+    masked, said = int(record.get("masked") or 0), int(told.get("masked") or 0)
+    if masked > said:
+        out.append("capture masked %d secret%s in %s's conversations since this was last said; /blueprint-send shows "
+                   "the status" % (masked - said, "" if masked - said == 1 else "s", repository))
+        told["masked"] = masked
+    if len(out) > bool(bad):
+        write_json(told_path, told)
+    return ["Blueprint: " + line for line in out]
+
+
+def status_line(env, project, conversation):
+    """blueprint-send's status: the repository's record, and each thread of the
+    conversation Blueprint stands at a line the transcript does not hold."""
+    remote = origin(project)
+    repository = repository_of(remote) if remote else ""
+    if not repository:
+        return "this clone has no origin remote; nothing of it is captured"
+    record = read_json(repository_path(env, repository))
+    if record.get("captured") is False:
+        return "%s is not one of the organisation's repositories in Blueprint; nothing of it is sent" % repository
+    if not record:
+        return "no send of %s has run on this laptop yet" % repository
+    failures = int(record.get("failures") or 0)
+    if failures:
+        line = "capture of %s is failing: the last %d send%s failed, the first at %s (%s)" % (
+            repository, failures, "" if failures == 1 else "s", record.get("failing_since", ""), record.get("outcome", ""))
+    else:
+        line = "capture of %s works: the last send, at %s, did not fail" % (repository, record.get("last_sent", ""))
+    masked = int(record.get("masked") or 0)
+    line += "; %d secret%s masked in all" % (masked, "" if masked == 1 else "s")
+    diverged = read_json(os.path.join(state_dir(env), "status", slug(conversation) + ".json")).get("diverged")
+    for thread, last in sorted((diverged or {}).items()):
+        line += "; Blueprint stands at line %s of %s%s, which the transcript does not hold" % (
+            last, conversation, "'s thread " + thread if thread else "")
+    return line
 
 
 def write_json(path, obj):
@@ -325,10 +468,15 @@ def threads(transcript):
     return out
 
 
+def transcripts_folder(env, project):
+    """Where Claude Code keeps this project's transcripts."""
+    config = env.get("CLAUDE_CONFIG_DIR") or os.path.join(home(env), ".claude")
+    return os.path.join(config, "projects", re.sub(r"[^A-Za-z0-9]", "-", os.path.realpath(project)))
+
+
 def find_transcript(env, project, session_id):
     """This project's transcript for session_id, else its newest one, else ""."""
-    config = env.get("CLAUDE_CONFIG_DIR") or os.path.join(home(env), ".claude")
-    folder = os.path.join(config, "projects", re.sub(r"[^A-Za-z0-9]", "-", os.path.realpath(project)))
+    folder = transcripts_folder(env, project)
     if session_id:
         path = os.path.join(folder, session_id + ".jsonl")
         return path if os.path.isfile(path) else ""
@@ -343,10 +491,11 @@ def find_transcript(env, project, session_id):
 
 # ---- what is sent -----------------------------------------------------------
 
-def new_lines(path, conversation, after, place=None):
+def new_lines(path, conversation, after, place=None, copied=frozenset()):
     """([(raw line, entry)], [their (start, end) byte offsets], the (start, end) of the line
-    after or None): the whole lines after the one whose uuid is after (all, with after ""),
-    that carry a uuid and whose sessionId is the conversation; None when no line carries
+    after or None, the offset the read reached: the end of the last whole line, one with no
+    uuid too): the whole lines after the one whose uuid is after (all, with after ""),
+    that carry a uuid, none of copied, and whose sessionId is the conversation; None when no line carries
     after. The thread's saved place ({last, at, end}) is a shortcut: when the bytes at it
     are still the line after, the read starts past it; else the file is read from its start."""
     here = None
@@ -367,10 +516,158 @@ def new_lines(path, conversation, after, place=None):
         if not found:
             found = entry["uuid"] == after
             here = (start, at) if found else None
-        elif entry.get("sessionId") == conversation:
+        elif entry.get("sessionId") == conversation and entry["uuid"] not in copied:
             out.append((raw, entry))
             spans.append((start, at))
-    return (out, spans, here) if found else None
+    return (out, spans, here, at) if found else None
+
+
+def uuids_of(path):
+    """The uuids of the lines of the transcript at path (none when it cannot be read)."""
+    out = set()
+    try:
+        with open(path, "rb") as f:
+            for raw in f:
+                try:
+                    entry = json.loads(raw.decode("utf-8"))
+                except ValueError:
+                    continue
+                if isinstance(entry, dict) and isinstance(entry.get("uuid"), str):
+                    out.add(entry["uuid"])
+    except OSError:
+        pass
+    return out
+
+
+def parent_transcript(env, folder, parent):
+    """The transcript of the conversation parent: beside the fork's (folder), else in any
+    project folder of Claude Code's (<CLAUDE_CONFIG_DIR, else ~/.claude>/projects/*/, where
+    a fork made in another directory or worktree finds it), else ""."""
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", parent):
+        return ""
+    here = os.path.join(folder, parent + ".jsonl")
+    if os.path.isfile(here):
+        return here
+    projects = os.path.join(env.get("CLAUDE_CONFIG_DIR") or os.path.join(home(env), ".claude"), "projects")
+    try:
+        names = sorted(os.listdir(projects))
+    except OSError:
+        return ""
+    return next((p for p in (os.path.join(projects, n, parent + ".jsonl") for n in names) if os.path.isfile(p)), "")
+
+
+def forks_path(env, conversation):
+    return os.path.join(state_dir(env), "forks", slug(conversation) + ".json")
+
+
+def fork_started(env, conversation):
+    """When the hook saw the SessionStart (source fork) of conversation, in seconds since
+    the epoch (blueprint-capture-worker.py writes it), else None."""
+    started = read_json(forks_path(env, conversation)).get("started")
+    return float(started) if isinstance(started, (int, float)) and not isinstance(started, bool) else None
+
+
+def epoch(stamp):
+    """A transcript line's timestamp ("2026-12-05T14:48:51.762Z") in seconds, else None."""
+    try:
+        return datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
+def lineage(env, path, conversation):
+    """{"follows", "follows_at", "through", "parent"} of a conversation a /clear or a fork
+    started, read from its derived-from lines (D5: {"type": "derived-from", "sessions":
+    [{"id", "via"}, ...]}); every field "" for one neither started; None while the file
+    holds none of the conversation's lines (Claude Code 2.1.337 writes a fork's file only
+    at its first turn, hooks/README.md), so nothing is decided yet.
+    A fork (via fork, D4, D23) copies its parent's lines under its own sessionId, uuids
+    kept, ahead of its own: the copies are the conversation's lines through "through", and
+    follows_at is the last of them. The parent is the fork entry whose transcript
+    (parent_transcript) holds the most of this conversation's uuids (the later one on a
+    tie), and the copies are those lines; "parent" is its path. With no transcript of it
+    that shares a line, the parent is the last fork entry (the list names the parent's own
+    first) and the copies are the lines before the first one stamped at or after the
+    fork's SessionStart (fork_started; a copy keeps its parent's timestamp); with that not
+    seen either, every line the file holds now is taken as copied and follows_at is "":
+    a fork's first turn may go unsent, a parent's line is never sent twice.
+    Else a clear (via clear) follows the first clear entry whose transcript is here (an
+    empty session's never is), else the first; follows_at is "", the whole conversation."""
+    froms, mine = [], []
+    try:
+        with open(path, "rb") as f:
+            for raw in f:
+                try:
+                    entry = json.loads(raw.decode("utf-8"))
+                except ValueError:
+                    continue
+                if not isinstance(entry, dict):
+                    continue
+                if entry.get("type") == "derived-from" and isinstance(entry.get("sessions"), list):
+                    froms += [s for s in entry["sessions"] if isinstance(s, dict) and s.get("via") in ("clear", "fork")
+                              and isinstance(s.get("id"), str) and s["id"] and s["id"] != conversation]
+                elif isinstance(entry.get("uuid"), str) and entry["uuid"] and entry.get("sessionId") == conversation:
+                    mine.append((entry["uuid"], entry.get("timestamp")))
+    except OSError:
+        return None
+    if not mine:
+        return None
+    folder = os.path.dirname(path)
+    best = None
+    forks = [s["id"] for s in froms if s["via"] == "fork"]
+    for parent in forks:
+        found = parent_transcript(env, folder, parent)
+        theirs = uuids_of(found) if found else set()
+        shared = [u for u, _ in mine if u in theirs]
+        if shared and (best is None or len(shared) >= len(best[1])):
+            best = (parent, shared, found)
+    if best:
+        return {"follows": best[0], "follows_at": best[1][-1], "through": best[1][-1], "parent": best[2]}
+    if forks:
+        started, copies = fork_started(env, conversation), []
+        for u, stamp in mine:
+            at = epoch(stamp)
+            if started is not None and at is not None and at >= started:
+                break
+            copies.append(u)
+        through = copies[-1] if copies else ""
+        return {"follows": forks[-1], "follows_at": through if started is not None else "", "through": through, "parent": ""}
+    clears = [s["id"] for s in froms if s["via"] == "clear"]
+    here = [i for i in clears if os.path.isfile(os.path.join(folder, i + ".jsonl"))]
+    return {"follows": (here + clears + [""])[0], "follows_at": "", "through": "", "parent": ""}
+
+
+def copied_through(path, conversation, through):
+    """The uuids of the conversation's lines in path up to and including the one whose
+    uuid is through, in file order: a fork's copies (lineage)."""
+    out = set()
+    if not through:
+        return frozenset()
+    try:
+        with open(path, "rb") as f:
+            for raw in f:
+                try:
+                    entry = json.loads(raw.decode("utf-8"))
+                except ValueError:
+                    continue
+                if isinstance(entry, dict) and isinstance(entry.get("uuid"), str) and entry.get("sessionId") == conversation:
+                    out.add(entry["uuid"])
+                    if entry["uuid"] == through:
+                        break
+    except OSError:
+        pass
+    return frozenset(out)
+
+
+def thread_copies(parent, thread, path):
+    """The uuids a fork's subagent thread (its file at path) shares with the same agent's
+    file of the parent (parent: the parent's transcript): lines a fork would have copied.
+    Claude Code 2.1.337 copies no subagent file into a fork (hooks/README.md); this keeps
+    one that a later version copies from being sent twice."""
+    if not parent:
+        return frozenset()
+    theirs = uuids_of(os.path.join(os.path.splitext(parent)[0], "subagents", "agent-%s.jsonl" % thread))
+    return frozenset(theirs & uuids_of(path)) if theirs else frozenset()
 
 
 def holds(f, place, after):
@@ -479,9 +776,12 @@ def redact(text, spans):
 def fit(entry):
     """entry's compact JSON line, its largest string values replaced, largest first, by
     "[too large: <n> bytes]" (n the value's UTF-8 bytes) until the line is under
-    SEGMENT_BYTES; None when no value was. A value under a KEPT key, and one no longer
-    than its marker, is never replaced, so a line that is still over (mostly numbers,
-    say) is sent with them as written, alone in a segment over SEGMENT_BYTES."""
+    SEGMENT_BYTES; None only when its compact JSON is already under SEGMENT_BYTES (a line
+    written with escapes can be over as written and under compact: the caller then sends
+    it as written). A value under a KEPT key, and one no longer than its marker, is never
+    replaced, so a line still over after the fit (mostly numbers, say) is returned
+    re-serialized, every replaceable value replaced, and sent alone in a segment over
+    SEGMENT_BYTES."""
     def size(value):
         return len(json.dumps(value, ensure_ascii=False).encode("utf-8", "backslashreplace"))
     over = len(json.dumps(entry, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "backslashreplace")) + 1 - SEGMENT_BYTES
@@ -745,10 +1045,60 @@ def capture(env, project, cwd, transcript, session_id):
             wait_for(lock, _deadline)
         except Busy:
             return FAILED, "another send of %s still held its lock after %gs; nothing was sent" % (conversation, lifetime)
-        report = {"repository": "", "diverged": {}}
+        report = {"repository": "", "diverged": {}, "captured": None, "masked": 0}
         code, line = send_conversation(env, project, transcript, conversation, report)
         write_status(env, conversation, code, line, report)
+        note_send(env, code, line, report)
         return code, line
+
+
+def finish_started(env, project, cwd, transcript, session_id):
+    """[one line per conversation] of SessionStart's second pass (design "The hook
+    (plugin)"): each other conversation of the project's transcripts (the folder of
+    transcript, else the project's) that the worker had started, its saved places holding
+    a thread whose file now holds a whole line with a uuid past where its last read
+    reached ("read", set when the read left nothing unsent; else the end of the line
+    saved), captured: lines with no uuid written after it (cost-state, queue-operation)
+    are nothing to send. A transcript with no saved place is never sent here: backfill
+    is unit 7."""
+    folder = os.path.realpath(os.path.dirname(transcript) if transcript else transcripts_folder(env, project))
+    own = session_id or os.path.splitext(os.path.basename(transcript))[0]
+    try:
+        names = sorted(os.listdir(os.path.join(state_dir(env), "places")))
+    except OSError:
+        return []
+    out = []
+    for name in names:
+        places = read_json(os.path.join(state_dir(env), "places", name)) if name.endswith(".json") else {}
+        path = places.get("transcript")
+        if not isinstance(path, str) or os.path.realpath(os.path.dirname(path)) != folder or places.get("erased") is True:
+            continue
+        conversation = os.path.splitext(os.path.basename(path))[0]
+        files = dict([("", path)] + [(t, p) for t, _, p in threads(path)])
+        saved = places.get("threads") if isinstance(places.get("threads"), dict) else {}
+        try:
+            longer = any(isinstance(p, dict) and isinstance(p.get("end"), int) and t in files
+                         and unsent_after(files[t], p["read"] if isinstance(p.get("read"), int) else p["end"])
+                         for t, p in saved.items())
+        except OSError:
+            longer = False
+        if conversation != own and longer:
+            out.append("%s: %s" % (conversation, capture(env, project, cwd, path, conversation)[1]))
+    return out
+
+
+def unsent_after(path, offset):
+    """True when the file at path holds a whole line carrying a uuid past byte offset."""
+    with open(path, "rb") as f:
+        f.seek(offset)
+        for raw in f.read().split(b"\n")[:-1]:
+            try:
+                entry = json.loads(raw.decode("utf-8"))
+            except ValueError:
+                continue
+            if isinstance(entry, dict) and isinstance(entry.get("uuid"), str) and entry["uuid"]:
+                return True
+    return False
 
 
 def send_conversation(env, project, transcript, conversation, report):
@@ -773,6 +1123,7 @@ def send_conversation(env, project, transcript, conversation, report):
         ours = organisations(env, host, token, conversation, repository)
         if isinstance(ours, str):
             return FAILED, ours
+        report["captured"] = ours
         if not ours:
             return SKIPPED, "%s is not one of the organisation's repositories in Blueprint; nothing was sent" % repository
         stand = progress(to)
@@ -825,6 +1176,27 @@ class Target:
         if last and span:
             self.places.setdefault("threads", {})[thread] = {"last": last, "at": span[0], "end": span[1]}
             save_places(self.env, self.conversation, self.places)
+
+    def read_to(self, thread, offset):
+        """The thread's saved place also says its file was read to offset with nothing left
+        to send there (finish_started compares the file's size with it)."""
+        place = self.places.get("threads", {}).get(thread)
+        if isinstance(place, dict) and place.get("read") != offset:
+            place["read"] = offset
+            save_places(self.env, self.conversation, self.places)
+
+    def lineage(self, path):
+        """The conversation's lineage (lineage()), worked out once, from the first file that
+        holds its lines, and kept in its saved places."""
+        kept = self.places.get("lineage")
+        if isinstance(kept, dict) and all(isinstance(kept.get(k), str) for k in ("follows", "follows_at", "through", "parent")):
+            return kept
+        got = lineage(self.env, path, self.conversation)
+        if got is None:
+            return {"follows": "", "follows_at": "", "through": "", "parent": ""}
+        self.places["lineage"] = got
+        save_places(self.env, self.conversation, self.places)
+        return got
 
 
 def progress(to):
@@ -879,20 +1251,34 @@ def send_thread(to, thread, kind, path, after):
     send starts again from it."""
     name = "%s's thread %s" % (to.conversation, thread) if thread else to.conversation
     asked = False
+    # The main thread's first accepted capture names the conversation a /clear or fork
+    # started it from (until then places hold no "linked"), and a fork's copied lines, of
+    # the main thread and of a subagent's, are never sent (lineage; D23).
+    lin = to.lineage(to.places.get("transcript") or path)
     while True:
+        link = (lin["follows"], lin["follows_at"]) if not thread and to.places.get("linked") is not True else ("", "")
+        if after:
+            copied = frozenset()
+        elif thread:
+            copied = thread_copies(lin["parent"], thread, path)
+        else:
+            copied = copied_through(path, to.conversation, lin["through"])
         try:
-            found = new_lines(path, to.conversation, after, to.places.get("threads", {}).get(thread))
+            found = new_lines(path, to.conversation, after, to.places.get("threads", {}).get(thread), copied)
         except OSError as e:
             return FAILED, "could not read %s (%s); nothing was sent" % (name, e)
         if found is None:
             to.report["diverged"][thread] = after
             return FAILED, "Blueprint has captured %s through line %s, which the transcript does not hold; nothing was sent" % (
                 name, after)
-        lines, spans, here = found
+        lines, spans, here, reached = found
         to.keep(thread, after, here)
         if not lines:
+            to.read_to(thread, reached)
             return SENT, "nothing new in %s" % name
-        got = send_lines(to, thread, kind, name, lines, spans, after)
+        got = send_lines(to, thread, kind, name, lines, spans, after, link)
+        if got[0] == SENT:
+            to.read_to(thread, reached)
         if got[0] != REFUSED:
             return got
         if asked:
@@ -906,10 +1292,11 @@ def send_thread(to, thread, kind, path, after):
         after = stand.get(thread, "")
 
 
-def send_lines(to, thread, kind, name, lines, spans, after):
+def send_lines(to, thread, kind, name, lines, spans, after, link=("", "")):
     """(SENT, line), (FAILED, line) or (REFUSED, line, the after Blueprint refused):
     lines (each at its span) sent after the line after, segment by segment, a stretch
-    the secret check refuses, and a line over the upload bound, as SkipCapture."""
+    the secret check refuses, and a line over the upload bound, as SkipCapture. link,
+    (follows, follows_at), goes on the first capture; "" leaves a field out."""
     at = {id(line): span for line, span in zip(lines, spans)}
     n, units = 0, []
     try:
@@ -949,6 +1336,13 @@ def send_lines(to, thread, kind, name, lines, spans, after):
                     body["branch"] = branch
                 if to.about:
                     body["session"] = to.about
+                # follows (blueprint-pv4 modules/conversations/module.yaml, CaptureConversation)
+                # names the conversation this one follows; follows_at, the shared contract of
+                # D23, the last line of it this one holds, left out for the whole of it.
+                if link[0]:
+                    body["follows"] = link[0]
+                if link[1]:
+                    body["follows_at"] = link[1]
                 route = CAPTURE_PATH
             if thread:
                 body["thread"] = thread
@@ -960,11 +1354,16 @@ def send_lines(to, thread, kind, name, lines, spans, after):
                 what = "SkipCapture" if route == SKIP_PATH else "CaptureConversation"
                 return REFUSED, "%s was refused (%s); %s" % (what, said or status, captured(n, len(units))), after
             after = body["last"]
+            if route == CAPTURE_PATH:
+                link = ("", "")
+                if not thread:
+                    to.places["linked"] = True
             to.keep(thread, after, at[id(part[-1])])
             if unit[0] == "skip":
                 skipped.append("%d line%s skipped (%s)" % (len(part), "" if len(part) == 1 else "s", unit[2]))
             else:
                 sent += len(part)
+        to.report["masked"] += secrets
         return SENT, "sent %d lines of %s to Blueprint's capture of %s; %s%d secret%s masked" % (
             sent, name, to.repository, "".join(s + "; " for s in skipped), secrets, "" if secrets == 1 else "s")
     except Unreachable as e:
@@ -985,8 +1384,11 @@ def main(argv, env):
             print("blueprint-send: unknown argument %s" % a, file=sys.stderr)
             return 2
     project = env.get("CLAUDE_PROJECT_DIR") or os.getcwd()
-    code, line = capture(env, project, "", opts.get("--transcript", ""), opts.get("--session-id", ""))
+    transcript = opts.get("--transcript", "") or find_transcript(env, project, opts.get("--session-id", ""))
+    code, line = capture(env, project, "", transcript, opts.get("--session-id", ""))
     print("blueprint-send: " + line)
+    conversation = opts.get("--session-id", "") or os.path.splitext(os.path.basename(transcript))[0]
+    print("blueprint-send: status: " + status_line(env, project, conversation))
     return 0 if code == SENT else 1
 
 

@@ -5,7 +5,7 @@
                                                on stdin, wakes the worker, returns
   blueprint-capture-worker.py run <payload>    the worker
 
-On UserPromptSubmit, Stop, SubagentStop, SessionEnd and SessionStart the hook only wakes
+On UserPromptSubmit, Stop, SubagentStop, SessionEnd and SessionStart the hook wakes
 the worker, in a session and process group of its own with stdin, stdout and stderr
 closed, and returns: the session never waits for Blueprint, and nobody is asked. In a run
 nobody watches (claude -p or an SDK, or a lane: unwatched()), whose processes may be killed
@@ -15,6 +15,12 @@ BLUEPRINT_CAPTURE_FOREGROUND=1 runs the worker to its end before the hook return
 hook's stdio; that is how the tests wait for it. BLUEPRINT_CAPTURE=off, the one personal
 setting, wakes nothing. The worker gets only the payload keys in KEYS, the ones it logs or
 its send reads (a prompt or a last message can be longer than an argument may be).
+At SessionStart, before the wake, it prints blueprint-capture.py's notices(): a line when
+capture is failing or hours behind, once per repository that it goes to Blueprint, and
+once after a masked secret, read from local files; it prints nothing else on any event.
+At SessionStart the worker also finishes the conversations it had started. At a
+SessionStart whose source is fork the hook first writes when it saw it, which
+blueprint-capture.py's lineage reads when the parent's transcript is nowhere to be read.
 
 The worker sends what is new of the conversation (blueprint-capture.py's capture(): the
 repository named from origin and asked about once a session, the lines after where each
@@ -34,6 +40,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 KEYS = ("hook_event_name", "session_id", "transcript_path", "agent_transcript_path", "source", "reason",
@@ -83,12 +90,16 @@ def unwatched(env, payload):
 
 
 def send(env, payload):
-    """The capture's one line for this wake."""
+    """The capture's one line for this wake; at SessionStart, then the line of each
+    conversation it had started and finishes (blueprint-capture.py's finish_started)."""
     try:
         capture = capture_module()
         cwd = text(payload, "cwd")
-        _, line = capture.capture(env, env.get("CLAUDE_PROJECT_DIR") or cwd or os.getcwd(), cwd,
-                                  text(payload, "transcript_path"), text(payload, "session_id"))
+        project = env.get("CLAUDE_PROJECT_DIR") or cwd or os.getcwd()
+        _, line = capture.capture(env, project, cwd, text(payload, "transcript_path"), text(payload, "session_id"))
+        if payload.get("hook_event_name") == "SessionStart":
+            for said in capture.finish_started(env, project, cwd, text(payload, "transcript_path"), text(payload, "session_id")):
+                line += "; finished " + said
         return line
     except Exception as e:  # a worker has nobody to tell but its log
         return "the capture failed (%s: %s); nothing was sent" % (type(e).__name__, e)
@@ -112,6 +123,23 @@ def hook(env, raw):
     if (env.get("BLUEPRINT_CAPTURE") or "").strip().lower() == "off":
         return
     payload = payload_of(raw)
+    if payload.get("hook_event_name") == "SessionStart":
+        try:
+            capture = capture_module()
+            if payload.get("source") == "fork" and text(payload, "session_id"):
+                # When a fork started, before Claude Code writes its file (at its first turn,
+                # the parent's lines copied ahead of its own): a line stamped before it is a
+                # copy when the parent's transcript is nowhere to read (capture's lineage).
+                capture.write_json(capture.forks_path(env, text(payload, "session_id")), {"started": time.time()})
+            # SessionStart's lines (capture failing or behind, the first time in a
+            # repository, a masked secret), read from local files, no request made: the
+            # session's only output.
+            cwd = text(payload, "cwd")
+            for line in capture.notices(env, env.get("CLAUDE_PROJECT_DIR") or cwd or os.getcwd(), cwd):
+                sys.stdout.write(line + "\n")
+            sys.stdout.flush()
+        except Exception:
+            pass
     kept = json.dumps({k: payload[k] for k in KEYS if k in payload})
     if env.get("BLUEPRINT_CAPTURE_FOREGROUND") == "1":
         run(env, kept)

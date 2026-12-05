@@ -1402,6 +1402,110 @@ open(path + ".last", "w").write("%s-u%d" % (sid, b))
 PYCL
 }
 
+# cap_derive <path> <session id> <via> <parent>: the derived-from line Claude Code
+# writes in a conversation a /clear or a fork started (D5; key names read from local
+# transcripts, no text), put first in the transcript; it carries no uuid, so it is
+# never sent: {"type": "derived-from", "v": 1, "sessionId": <session id>,
+# "sessions": [{"type": "claude_code_session", "id": <parent>, "via": <via>}]}.
+cap_derive(){
+  python3 - "$1" "$2" "$3" "$4" <<'PYDV'
+import json, os, sys
+path, sid, via, parent = sys.argv[1:5]
+line = json.dumps({"type": "derived-from", "v": 1, "sessionId": sid,
+                   "sessions": [{"type": "claude_code_session", "id": parent, "via": via}]}, separators=(",", ":")) + "\n"
+rest = open(path, encoding="utf-8").read() if os.path.exists(path) else ""
+open(path, "w", encoding="utf-8").write(line + rest)
+PYDV
+}
+
+# write_fork <path> <fork id> <parent transcript> <from> <to>: a made-up fork, as
+# claude --resume <parent> --fork-session writes one (D4, D5). A new file starts with
+# the derived-from line naming the parent with via fork, then a copy of every line of
+# the parent that has a uuid, each keeping its uuid with sessionId the fork's, and
+# <path>.copied lists the copied uuids, one a line. Then the fork's own lines
+# <fork id>-u<from>..u<to> (none when to < from), the first hanging under the last
+# copied line, appended on a file that exists; <path>.want holds them and <path>.last
+# the last one's uuid. With CAP_FORK_NOW=1 the fork's own lines are stamped with the
+# time they are written (a copy keeps its parent's 2026-12-05T12 stamp), as they are
+# when the fork's turn runs after its SessionStart.
+write_fork(){
+  python3 - "$1" "$2" "$3" "$4" "$5" <<'PYFK'
+import datetime, json, os, sys
+path, sid, parent, a, b = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5])
+dump = lambda o: json.dumps(o, separators=(",", ":")) + "\n"
+out = ""
+if not os.path.exists(path):
+    pid = os.path.basename(parent)[:-len(".jsonl")]
+    copied = []
+    out = dump({"type": "derived-from", "v": 1, "sessionId": sid, "sessions": [{"type": "claude_code_session", "id": pid, "via": "fork"}]})
+    for raw in open(parent, encoding="utf-8"):
+        o = json.loads(raw)
+        if o.get("uuid"):
+            o["sessionId"] = sid
+            copied.append(o["uuid"])
+            out += dump(o)
+    open(path + ".copied", "w").write("".join(u + "\n" for u in copied))
+before = open(path + ".copied").read().split()[-1] if a == 1 else "%s-u%d" % (sid, a - 1)
+own = ""
+for n in range(a, b + 1):
+    role = "user" if n % 2 else "assistant"
+    own += dump({"parentUuid": before if n == a else "%s-u%d" % (sid, n - 1), "isSidechain": False, "userType": "external",
+                 "cwd": "/home/ana/shop", "sessionId": sid, "version": "2.1.337", "gitBranch": "feature/retries", "type": role,
+                 "message": {"role": role, "content": "Fork turn %d: try the retries with jitter instead." % n},
+                 "uuid": "%s-u%d" % (sid, n), "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+                 if os.environ.get("CAP_FORK_NOW") == "1" else "2026-12-05T14:%02d:00.000Z" % n})
+open(path, "a", encoding="utf-8").write(out + own)
+open(path + ".want", "w", encoding="utf-8").write(own)
+open(path + ".last", "w").write("%s-u%d" % (sid, b))
+PYFK
+}
+
+# cap_link <transcript> <follows> <follows_at> <after> [uuids]: "ok" when the request
+# log holds one CaptureConversation of the transcript's conversation, after <after>,
+# whose follows and follows_at are the ones given (a blank one: the field is not in the
+# body), whose upload is the transcript's .want byte for byte (or, given [uuids], a
+# comma list, holds exactly those lines in that order), and whose upload holds none of
+# the uuids in <transcript>.copied; else what differs.
+cap_link(){
+  python3 - "$TMP/creq" "$TMP/cupload" "$1" "$2" "$3" "$4" "${5:-}" <<'PYLK' 2>&1
+import json, os, sys
+log, upload, tp, follows, follows_at, after, uuids = sys.argv[1:8]
+conversation = os.path.basename(tp)[:-len(".jsonl")]
+cap = [json.loads(l)["body"] for l in open(log) if l.strip() and json.loads(l)["path"] == "/api/conversations/capture-conversation"]
+cap = [c for c in cap if c.get("conversation") == conversation]
+bad = []
+if len(cap) != 1:
+    bad.append("%d captures of %s, expected one: %r" % (len(cap), conversation, cap))
+else:
+    c = cap[0]
+    for k, v in (("follows", follows), ("follows_at", follows_at)):
+        if v and c.get(k) != v:
+            bad.append("%s = %r, expected %r" % (k, c.get(k), v))
+        if not v and k in c:
+            bad.append("%s = %r, expected none" % (k, c[k]))
+    if c.get("after", "") != after:
+        bad.append("after = %r, expected %r" % (c.get("after", ""), after))
+try:
+    got = open(upload, encoding="utf-8").read()
+except OSError:
+    got = ""
+if uuids:
+    sent = [json.loads(l).get("uuid") for l in got.splitlines() if l.strip()]
+    if sent != uuids.split(","):
+        bad.append("uploaded lines %r, expected %r" % (sent, uuids.split(",")))
+elif got != open(tp + ".want", encoding="utf-8").read():
+    bad.append("uploaded %r, expected %r" % (got[:300], open(tp + ".want", encoding="utf-8").read()[:300]))
+copied = open(tp + ".copied").read().split() if os.path.exists(tp + ".copied") else []
+leaked = [u for u in copied if '"uuid":"%s"' % u in got]
+if leaked:
+    bad.append("the upload holds the lines copied from the parent %r" % leaked)
+print("; ".join(bad) or "ok")
+PYLK
+}
+
+# cap_said: what the last hook printed on stdout, its lines joined by " | ".
+cap_said(){ python3 -c 'import sys; print(" | ".join(open(sys.argv[1], encoding="utf-8").read().splitlines()))' "$TMP/cout"; }
+
 # cap-took.py <payload file> -- cmd...: cmd with the payload on stdin; prints its
 # exit status and the milliseconds it took.
 cat >"$TMP/cap-took.py" <<'PYTK'
@@ -1511,7 +1615,8 @@ cap_env(){
 # hooks.json declares for the event, under HOOK_SH, the payload on stdin (with
 # $CAP_EXTRA, the event's own fields, appended when set), the
 # request log emptied first; stdout, stderr and status in $TMP (status 'missing'
-# when none is declared), and whatever it printed added to $TMP/cprinted.
+# when none is declared), and whatever it printed added to $TMP/cprinted
+# (SessionStart's stdout excepted).
 capture_hook(){
   ev=$1 sid=$2 tp=$3
   shift 3
@@ -1526,7 +1631,9 @@ capture_hook(){
     crc=$?
     [ "$crc" -eq 0 ] || cstatus=$crc
   done
-  cat "$TMP/cout" "$TMP/cerr" >>"$TMP/cprinted"
+  # SessionStart's own lines (one when capture is failing or behind, once per
+  # repository, once after a masked secret) are asserted by their own cases.
+  if [ "$ev" = SessionStart ]; then cat "$TMP/cerr" >>"$TMP/cprinted"; else cat "$TMP/cout" "$TMP/cerr" >>"$TMP/cprinted"; fi
 }
 
 # capture_send [NAME=VALUE...] -- [blueprint-send args...]
@@ -1556,7 +1663,8 @@ CAP_ALL="$CAP_ASKED $CAP_PROGRESS $CAP_SENDS"
 # (github.com/acme/shop), the conversation (the transcript's file name), the
 # thread and agent_type (the main thread's: neither field), after,
 # last = its .last, lines = its line count, branch feature/retries, the grant's
-# object_url, the sha and size of the bytes; else what differs.
+# object_url, the sha and size of the bytes, and no follows or follows_at; else
+# what differs.
 cap_sent(){
   python3 - "$TMP/creq" "$TMP/cupload" "$1" "$2" "${3:-github.com/acme/shop}" "${4:-$( basename "$1" .jsonl )}" "${5:-}" "${6:-}" <<'PYCS' 2>&1
 import hashlib, json, sys
@@ -1598,6 +1706,8 @@ else:
     for k, v in (("thread", thread), ("agent_type", agent_type)):
         if c.get(k, "") != v or not v and k in c:
             bad.append("%s = %r, expected %s" % (k, c.get(k), repr(v) if v else "none (the main thread's)"))
+    # A conversation no /clear or fork started follows none (design "The hook (plugin)").
+    bad += ["%s = %r, expected none" % (k, c[k]) for k in ("follows", "follows_at") if k in c]
 print("; ".join(bad) or "ok")
 PYCS
 }
@@ -1738,12 +1848,16 @@ else
     : >"$TMP/creq.fail"
     capture_send -- --transcript "$TMP/claude-ana.jsonl"
     rm -f "$TMP/creq.fail"
-    creqs=$( creq_paths ) cout=$( cat "$TMP/cout" )
-    if [ "$cstatus" = 1 ] && [ "$creqs" = "$CAP_PROGRESS /secret-check" ] \
+    creqs=$( creq_paths ) cout=$( head -n 1 "$TMP/cout" ) clines=$( wc -l <"$TMP/cout" | tr -d ' ' )
+    case $( sed -n 2p "$TMP/cout" ) in
+      "blueprint-send: status: capture of github.com/acme/shop is failing: the last "*" failed, the first at "*" (nothing new in claude-ana; claude-ana's thread a1b2: the secret check answered 500; nothing was sent); "*" masked in all") cstat=1 ;;
+      *) cstat=0 ;;
+    esac
+    if [ "$cstatus" = 1 ] && [ "$creqs" = "$CAP_PROGRESS /secret-check" ] && [ "$clines" = 2 ] && [ "$cstat" = 1 ] \
        && [ "$cout" = "blueprint-send: nothing new in claude-ana; claude-ana's thread a1b2: the secret check answered 500; nothing was sent" ]; then
       pass 'blueprint-send sends the threads too: with the secret check down for thread a1b2 alone it exits 1 and its line names the thread that failed'
     else
-      fail 'blueprint-send sends the threads too: with the secret check down for thread a1b2 alone it exits 1 and its line names the thread that failed' "exit $cstatus; requests [$creqs]" "stdout: [$cout]"
+      fail 'blueprint-send sends the threads too: with the secret check down for thread a1b2 alone it exits 1 and its line names the thread that failed' "exit $cstatus; requests [$creqs]" "stdout ($clines lines, expected the line and the status): [$( cat "$TMP/cout" )]"
     fi
     # A thread whose line Blueprint stands at is gone from its file fails, and the
     # thread after it is still sent.
@@ -2093,10 +2207,10 @@ PYCR
     write_transcript "$TMP/claude-send.jsonl" claude-send plain
     capture_send -- --transcript "$TMP/claude-send.jsonl"
     creqs=$( creq_paths ) cverdict=$( cap_sent "$TMP/claude-send.jsonl" '' ) clines=$( wc -l <"$TMP/cout" | tr -d ' ' )
-    if [ "$cstatus" = 0 ] && [ "$creqs" = "$CAP_ALL" ] && [ "$cverdict" = ok ] && [ "$clines" = 1 ]; then
-      pass 'blueprint-send --transcript sends what is new of that conversation now: exit 0, one line'
+    if [ "$cstatus" = 0 ] && [ "$creqs" = "$CAP_ALL" ] && [ "$cverdict" = ok ] && [ "$clines" = 2 ]; then
+      pass 'blueprint-send --transcript sends what is new of that conversation now: exit 0, its line and the status'
     else
-      fail 'blueprint-send --transcript sends what is new of that conversation now: exit 0, one line' "exit $cstatus; requests [$creqs]; $cverdict" "stdout: [$( cat "$TMP/cout" )] stderr: [$( cat "$TMP/cerr" )]"
+      fail 'blueprint-send --transcript sends what is new of that conversation now: exit 0, its line and the status' "exit $cstatus; requests [$creqs]; $cverdict" "stdout: [$( cat "$TMP/cout" )] stderr: [$( cat "$TMP/cerr" )]"
     fi
     # BLUEPRINT_CAPTURE=off stops the hook only: blueprint-send is the person
     # asking to send now, and sends.
@@ -2125,25 +2239,27 @@ PYCR
     fi
     write_transcript "$TMP/claude-refused.jsonl" claude-refused plain
     capture_send -- --transcript "$TMP/claude-refused.jsonl"
-    cout=$( cat "$TMP/cout" ) clines=$( wc -l <"$TMP/cout" | tr -d ' ' )
+    cout=$( head -n 1 "$TMP/cout" ) clines=$( wc -l <"$TMP/cout" | tr -d ' ' )
     case $cout in *"another org's prefix"*) csaid=1 ;; *) csaid=0 ;; esac
-    if [ "$cstatus" = 1 ] && [ "$clines" = 1 ] && [ "$csaid" = 1 ]; then
-      pass 'blueprint-send, the capture refused: exit 1 and one line with Blueprint'"'"'s message'
+    case $( sed -n 2p "$TMP/cout" ) in 'blueprint-send: status: capture of github.com/acme/shop is failing: the last '*) ;; *) csaid=0 ;; esac
+    if [ "$cstatus" = 1 ] && [ "$clines" = 2 ] && [ "$csaid" = 1 ]; then
+      pass 'blueprint-send, the capture refused: exit 1, its line with Blueprint'"'"'s message, then the status saying capture is failing'
     else
-      fail 'blueprint-send, the capture refused: exit 1 and one line with Blueprint'"'"'s message' "exit $cstatus; lines $clines" "stdout: [$cout]"
+      fail 'blueprint-send, the capture refused: exit 1, its line with Blueprint'"'"'s message, then the status saying capture is failing' "exit $cstatus; lines $clines" "stdout: [$( cat "$TMP/cout" )]"
     fi
     # A send refused at its second segment says the first is captured.
     crefusedout=$cout
     write_segments "$TMP/claude-halfway.jsonl" claude-halfway switch
     capture_send -- --transcript "$TMP/claude-halfway.jsonl"
-    cout=$( cat "$TMP/cout" ) ccaps=$( creq_paths | tr ' ' '\n' | grep -c capture-conversation )
+    cout=$( head -n 1 "$TMP/cout" ) ccaps=$( creq_paths | tr ' ' '\n' | grep -c capture-conversation ) clines=$( wc -l <"$TMP/cout" | tr -d ' ' )
     case $crefusedout in *"; nothing was captured") csaid=1 ;; *) csaid=0 ;; esac
     case $cout in *"from this org.); the first 1 of 2 segments are captured, the rest are not") ;; *) csaid=0 ;; esac
-    if [ "$cstatus" = 1 ] && [ "$ccaps" = 2 ] && [ "$csaid" = 1 ]; then
+    case $( sed -n 2p "$TMP/cout" ) in "blueprint-send: status: capture of github.com/acme/shop is failing: the last "*"the first 1 of 2 segments are captured, the rest are not); "*" masked in all") ;; *) csaid=0 ;; esac
+    if [ "$cstatus" = 1 ] && [ "$ccaps" = 2 ] && [ "$csaid" = 1 ] && [ "$clines" = 2 ]; then
       pass 'blueprint-send refused at its second segment: exit 1, its line says the first of two segments is captured; refused at its first, that nothing was'
     else
       fail 'blueprint-send refused at its second segment: exit 1, its line says the first of two segments is captured; refused at its first, that nothing was' \
-        "exit $cstatus; captures $ccaps" "stdout: [$cout]; at the first: [$crefusedout]"
+        "exit $cstatus; captures $ccaps" "stdout ($clines lines, expected the line and the status): [$( cat "$TMP/cout" )]; at the first: [$crefusedout]"
     fi
 
     # ── A subagent stops while the main turn is stopping (CAH-1-F6): two workers never send the same lines ──
@@ -2211,9 +2327,14 @@ try:
 except OSError:
     p = {}
 t = p.get("threads", {}).get("", {})
-raw = open(sys.argv[2], "rb").read()[t.get("at", 0):t.get("end", 0)]
+whole = open(sys.argv[2], "rb").read()
+raw = whole[t.get("at", 0):t.get("end", 0)]
+# lineage: none (no /clear or fork started it), worked out once; linked: its first capture
+# was accepted; read: the read reached the file's end with nothing left unsent.
 print("ok" if p.get("transcript") == sys.argv[2] and t.get("last") == "claude-place-u9" and raw.endswith(b"\n")
-      and json.loads(raw)["uuid"] == t["last"] and sorted(p) == ["threads", "transcript"] else "places %r, line at it %r" % (p, raw[:80]))
+      and json.loads(raw)["uuid"] == t["last"] and sorted(p) == ["lineage", "linked", "threads", "transcript"]
+      and p["lineage"] == {"follows": "", "follows_at": "", "through": "", "parent": ""} and p["linked"] is True
+      and t.get("read") == len(whole) else "places %r, line at it %r" % (p, raw[:80]))
 PYPL
 )
     rm -rf "$( cap_state )"
@@ -2662,14 +2783,16 @@ f = open(sys.argv[1], "a+b"); fcntl.flock(f.fileno(), fcntl.LOCK_EX); open(sys.a
     kill "$cbusypid" 2>/dev/null; wait "$cbusypid" 2>/dev/null
     : >"$TMP/cstatefile"
     capture_send XDG_STATE_HOME="$TMP/cstatefile" -- --transcript "$TMP/claude-busy.jsonl"
-    cnostate=$( creq_paths ) cnostatesaid=$( cat "$TMP/cout" )
+    cnostate=$( creq_paths ) cnostatesaid=$( head -n 1 "$TMP/cout" ) clines=$( wc -l <"$TMP/cout" | tr -d ' ' )
     case $cbusysaid in 'another send of claude-busy still held its lock after 1s; nothing was sent') csaid=1 ;; *) csaid=0 ;; esac
     case $cnostatesaid in 'blueprint-send: could not open the lock of claude-busy ('*'); nothing was sent') ;; *) csaid=0 ;; esac
+    # The status line: the state dir is a file, so no record of the repository can be read.
+    [ "$clines" = 2 ] && [ "$( sed -n 2p "$TMP/cout" )" = 'blueprint-send: status: no send of github.com/acme/shop has run on this laptop yet' ] || csaid=0
     if [ -z "$cbusy" ] && [ -z "$cnostate" ] && [ "$cstatus" = 1 ] && [ "$csaid" = 1 ]; then
       pass 'another send holds the lock past the worker'"'"'s lifetime, or the state dir cannot be written: nothing is sent, and the line says why'
     else
       fail 'another send holds the lock past the worker'"'"'s lifetime, or the state dir cannot be written: nothing is sent, and the line says why' \
-        "lock held: requests [$cbusy]; outcome [$cbusysaid]" "state dir a file: exit $cstatus; requests [$cnostate]; [$cnostatesaid]"
+        "lock held: requests [$cbusy]; outcome [$cbusysaid]" "state dir a file: exit $cstatus; requests [$cnostate]; $clines lines: [$( cat "$TMP/cout" )]"
     fi
     # A send killed while it holds the lock frees it (fork CAH-1-F6, option A): the system
     # releases a dead holder's lock, so the conversation's next Stop sends.
@@ -2712,6 +2835,324 @@ PYUW
       fail 'unwatched: sdk-cli, sdk-ts, sdk-py and the GitHub action are, cli and none are not, and a lane is by its cwd or its project dir' "got $cunw"
     fi
 
+    # ── After a clear, the new conversation names the one it follows (design "The hook (plugin)"; fork CAH-1-F9) ──
+    # Ana runs /clear: SessionEnd with reason clear for claude-before, then SessionStart
+    # with source clear for claude-after, a new file whose derived-from line names
+    # claude-before with via clear (D5). Its first capture carries follows
+    # (CaptureConversation's follows, blueprint-pv4 modules/conversations/module.yaml)
+    # and no follows_at: the whole of claude-before comes before it.
+    # The link comes from that derived-from line alone: the two hooks of the clear
+    # send no link. Its SessionEnd finds nothing new in claude-before, and its
+    # SessionStart, run before Claude Code writes claude-after's file (measured live:
+    # a new conversation's file appears at its first turn), sends nothing at all.
+    mkdir -p "$TMP/cclear"
+    cap_lines "$TMP/cclear/claude-before.jsonl" claude-before 1 4
+    capture_hook Stop claude-before "$TMP/cclear/claude-before.jsonl"
+    CAP_EXTRA=',"reason":"clear"'
+    capture_hook SessionEnd claude-before "$TMP/cclear/claude-before.jsonl"
+    cendreq=$( creq_paths )
+    CAP_EXTRA=',"source":"clear"'
+    capture_hook SessionStart claude-after "$TMP/cclear/claude-after.jsonl"
+    cstartreq=$( creq_paths )
+    CAP_EXTRA=''
+    if [ "$cendreq" = "$CAP_PROGRESS" ] && [ -z "$cstartreq" ]; then
+      pass 'the clear'"'"'s SessionEnd finds nothing new in claude-before (one progress question), and its SessionStart, before claude-after has a file, sends nothing'
+    else
+      fail 'the clear'"'"'s SessionEnd finds nothing new in claude-before (one progress question), and its SessionStart, before claude-after has a file, sends nothing' \
+        "SessionEnd requests [$cendreq], expected [$CAP_PROGRESS]" "SessionStart requests [$cstartreq], expected none"
+    fi
+    cap_lines "$TMP/cclear/claude-after.jsonl" claude-after 1 2
+    cap_derive "$TMP/cclear/claude-after.jsonl" claude-after clear claude-before
+    capture_hook Stop claude-after "$TMP/cclear/claude-after.jsonl"
+    cfirst=$( cap_link "$TMP/cclear/claude-after.jsonl" claude-before '' '' )
+    cap_lines "$TMP/cclear/claude-after.jsonl" claude-after 3 4
+    capture_hook Stop claude-after "$TMP/cclear/claude-after.jsonl"
+    cnext=$( cap_link "$TMP/cclear/claude-after.jsonl" '' '' claude-after-u2 claude-after-u3,claude-after-u4 )
+    if [ "$cfirst" = ok ] && [ "$cnext" = ok ]; then
+      pass 'after a clear (SessionEnd reason clear for claude-before, SessionStart source clear for claude-after), claude-after'"'"'s first capture names claude-before as the conversation it follows, with no follows_at; its next capture names none'
+    else
+      fail 'after a clear (SessionEnd reason clear for claude-before, SessionStart source clear for claude-after), claude-after'"'"'s first capture names claude-before as the conversation it follows, with no follows_at; its next capture names none' \
+        "first: $cfirst" "next: $cnext"
+    fi
+
+    # ── A forked conversation is not captured twice (owner ruling 2026-12-05, decisions.md D23) ──
+    # claude-parent is captured through its line u4; claude --resume claude-parent
+    # --fork-session starts claude-fork, whose file copies those four lines under its
+    # own sessionId, uuids kept, and whose derived-from names claude-parent with via
+    # fork (D4). The parent goes on after the fork (u5, u6): follows_at is the last
+    # line the fork copied, not the parent's last. (Claude Code 2.1.337 writes a fork's
+    # file only at its first turn, hooks/README.md; a file already there at SessionStart,
+    # holding only copies, has nothing to send.)
+    mkdir -p "$TMP/cfork"
+    cap_lines "$TMP/cfork/claude-parent.jsonl" claude-parent 1 4
+    capture_hook Stop claude-parent "$TMP/cfork/claude-parent.jsonl"
+    write_fork "$TMP/cfork/claude-fork.jsonl" claude-fork "$TMP/cfork/claude-parent.jsonl" 1 0
+    cap_lines "$TMP/cfork/claude-parent.jsonl" claude-parent 5 6
+    CAP_EXTRA=',"source":"fork"'
+    capture_hook SessionStart claude-fork "$TMP/cfork/claude-fork.jsonl"
+    CAP_EXTRA=''
+    cforkstart=$( python3 -c 'import json,sys; print(sum(1 for l in open(sys.argv[1]) if l.strip() and json.loads(l)["path"] == "/api/conversations/capture-conversation" and json.loads(l)["body"].get("conversation") == "claude-fork"))' "$TMP/creq" )
+    write_fork "$TMP/cfork/claude-fork.jsonl" claude-fork "$TMP/cfork/claude-parent.jsonl" 1 2
+    capture_hook Stop claude-fork "$TMP/cfork/claude-fork.jsonl"
+    cfirst=$( cap_link "$TMP/cfork/claude-fork.jsonl" claude-parent claude-parent-u4 '' )
+    write_fork "$TMP/cfork/claude-fork.jsonl" claude-fork "$TMP/cfork/claude-parent.jsonl" 3 4
+    capture_hook Stop claude-fork "$TMP/cfork/claude-fork.jsonl"
+    cnext=$( cap_link "$TMP/cfork/claude-fork.jsonl" '' '' claude-fork-u2 )
+    if [ "$cforkstart" = 0 ] && [ "$cfirst" = ok ] && [ "$cnext" = ok ]; then
+      pass 'a fork of claude-parent: its SessionStart, holding only the copied lines, sends nothing; its first capture holds only its own lines, none of the copied uuids, with follows claude-parent and follows_at claude-parent-u4, the last line it copied; its second wake sends only its new lines and no link'
+    else
+      fail 'a fork of claude-parent: its SessionStart, holding only the copied lines, sends nothing; its first capture holds only its own lines, none of the copied uuids, with follows claude-parent and follows_at claude-parent-u4, the last line it copied; its second wake sends only its new lines and no link' \
+        "captures of claude-fork at its SessionStart: $cforkstart, expected 0" "first: $cfirst" "second: $cnext"
+    fi
+
+    # ── A fork whose parent's transcript is not beside it (decisions.md D23) ──
+    # cfk_count <conversation>: how many CaptureConversation requests of it the last hook made.
+    cfk_count(){ python3 -c 'import json,sys; print(sum(1 for l in open(sys.argv[1]) if l.strip() and json.loads(l)["path"] == "/api/conversations/capture-conversation" and json.loads(l)["body"].get("conversation") == sys.argv[2]))' "$TMP/creq" "$1"; }
+    # claude-pelse was a session of another worktree of acme/shop, so its transcript is in
+    # Claude Code's folder for that one (~/.claude/projects/<that worktree>/); claude
+    # --resume claude-pelse --fork-session here writes claude-felse in this one. The
+    # parent is found there and the copies told by their uuids, as beside it.
+    cpelse="$chome/.claude/projects/-home-ana-shop-retries"
+    mkdir -p "$cpelse" "$TMP/cfelse"
+    cap_lines "$cpelse/claude-pelse.jsonl" claude-pelse 1 4
+    write_fork "$TMP/cfelse/claude-felse.jsonl" claude-felse "$cpelse/claude-pelse.jsonl" 1 2
+    capture_hook Stop claude-felse "$TMP/cfelse/claude-felse.jsonl"
+    celse=$( cap_link "$TMP/cfelse/claude-felse.jsonl" claude-pelse claude-pelse-u4 '' )
+    if [ "$celse" = ok ]; then
+      pass 'a fork whose parent'"'"'s transcript is in another of Claude Code'"'"'s project folders: its first capture holds only its own lines, with follows claude-pelse and follows_at claude-pelse-u4'
+    else
+      fail 'a fork whose parent'"'"'s transcript is in another of Claude Code'"'"'s project folders: its first capture holds only its own lines, with follows claude-pelse and follows_at claude-pelse-u4' "$celse"
+    fi
+    # The parent's transcript is nowhere (cleaned up, or another laptop's). The hook saw
+    # the fork's SessionStart (source fork), before Claude Code wrote the fork's file;
+    # a copy keeps its parent's timestamp, so the lines stamped before that are the copies.
+    mkdir -p "$TMP/cfgone"
+    cap_lines "$TMP/cfgone/claude-pgone.jsonl" claude-pgone 1 4
+    CAP_EXTRA=',"source":"fork"'
+    capture_hook SessionStart claude-fgone "$TMP/cfgone/claude-fgone.jsonl"
+    CAP_EXTRA=''
+    export CAP_FORK_NOW=1
+    write_fork "$TMP/cfgone/claude-fgone.jsonl" claude-fgone "$TMP/cfgone/claude-pgone.jsonl" 1 2
+    unset CAP_FORK_NOW
+    rm -f "$TMP/cfgone/claude-pgone.jsonl"
+    capture_hook Stop claude-fgone "$TMP/cfgone/claude-fgone.jsonl"
+    cgone=$( cap_link "$TMP/cfgone/claude-fgone.jsonl" claude-pgone claude-pgone-u4 '' )
+    if [ "$cgone" = ok ]; then
+      pass 'a fork whose parent'"'"'s transcript is nowhere, its SessionStart seen: its first capture holds only the lines stamped after that, with follows claude-pgone and follows_at claude-pgone-u4, the last line stamped before'
+    else
+      fail 'a fork whose parent'"'"'s transcript is nowhere, its SessionStart seen: its first capture holds only the lines stamped after that, with follows claude-pgone and follows_at claude-pgone-u4, the last line stamped before' "$cgone"
+    fi
+    # Nowhere either, and no SessionStart of it seen (capture turned on mid-session): what
+    # the file holds when the worker first reads it cannot be told from copies, so none of
+    # it is sent, never a parent's line twice; what comes after it is, with follows and
+    # no follows_at.
+    mkdir -p "$TMP/cfnone"
+    cap_lines "$TMP/cfnone/claude-pnone.jsonl" claude-pnone 1 4
+    write_fork "$TMP/cfnone/claude-fnone.jsonl" claude-fnone "$TMP/cfnone/claude-pnone.jsonl" 1 2
+    rm -f "$TMP/cfnone/claude-pnone.jsonl"
+    capture_hook Stop claude-fnone "$TMP/cfnone/claude-fnone.jsonl"
+    cnonefirst=$( cfk_count claude-fnone )
+    write_fork "$TMP/cfnone/claude-fnone.jsonl" claude-fnone "$TMP/cfnone/claude-pnone.jsonl" 3 4
+    capture_hook Stop claude-fnone "$TMP/cfnone/claude-fnone.jsonl"
+    cnonenext=$( cap_link "$TMP/cfnone/claude-fnone.jsonl" claude-pnone '' '' claude-fnone-u3,claude-fnone-u4 )
+    if [ "$cnonefirst" = 0 ] && [ "$cnonenext" = ok ]; then
+      pass 'a fork whose parent'"'"'s transcript is nowhere and whose SessionStart was not seen: nothing of what its file held at the first read is sent; its next lines go with follows claude-pnone and no follows_at'
+    else
+      fail 'a fork whose parent'"'"'s transcript is nowhere and whose SessionStart was not seen: nothing of what its file held at the first read is sent; its next lines go with follows claude-pnone and no follows_at' \
+        "captures at the first read: $cnonefirst, expected 0" "next: $cnonenext"
+    fi
+
+    # ── A fork's subagent thread copied from the parent's is not sent twice (D23) ──
+    # Claude Code 2.1.337 copies no subagent file into a fork (hooks/README.md, measured);
+    # should one copy the parent's agent-a9c8.jsonl under the fork's sessionId, the
+    # lines it shares with the parent's file of the same agent are not sent, and the
+    # thread's own line is.
+    mkdir -p "$TMP/cfsub"
+    cap_lines "$TMP/cfsub/claude-psub.jsonl" claude-psub 1 2
+    write_subagent "$TMP/cfsub/claude-psub.jsonl" a9c8 3
+    write_fork "$TMP/cfsub/claude-fsub.jsonl" claude-fsub "$TMP/cfsub/claude-psub.jsonl" 1 2
+    python3 - "$TMP/cfsub/claude-psub/subagents/agent-a9c8.jsonl" "$TMP/cfsub/claude-fsub/subagents/agent-a9c8.jsonl" <<'PYFS'
+import json, os, sys
+src, dst = sys.argv[1:3]
+os.makedirs(os.path.dirname(dst), exist_ok=True)
+out = []
+for raw in open(src, encoding="utf-8"):
+    o = json.loads(raw)
+    if o.get("sessionId") == "claude-psub":
+        o["sessionId"] = "claude-fsub"
+        out.append(o)
+own = dict(out[-1], uuid="a9c8-s9", parentUuid=out[-1]["uuid"], message={"role": "user", "content": "step 9 of the fork's own search"})
+open(dst, "w", encoding="utf-8").write("".join(json.dumps(o, separators=(",", ":")) + "\n" for o in out + [own]))
+PYFS
+    capture_hook Stop claude-fsub "$TMP/cfsub/claude-fsub.jsonl"
+    cfsub=$( python3 - "$TMP/creq" "$TMP" <<'PYFT' 2>&1
+import glob, json, sys
+log, tmp = sys.argv[1:3]
+cap = [json.loads(l)["body"] for l in open(log) if l.strip() and json.loads(l)["path"] == "/api/conversations/capture-conversation"]
+sub = [(c.get("after"), c.get("last"), c.get("lines")) for c in cap if c.get("conversation") == "claude-fsub" and c.get("thread") == "a9c8"]
+bad = [] if sub == [(None, "a9c8-s9", 1)] else ["thread a9c8 captures (after, last, lines) %r, expected [(None, 'a9c8-s9', 1)]" % sub]
+up = "".join(open(f, encoding="utf-8").read() for f in sorted(glob.glob(tmp + "/cupload.*")))
+bad += ["the upload holds the copied line %s" % u for u in ("a9c8-s1", "a9c8-s2", "a9c8-s3") if '"uuid":"%s"' % u in up]
+print("; ".join(bad) or "ok")
+PYFT
+    )
+    if [ "$cfsub" = ok ]; then
+      pass 'a fork'"'"'s subagent file copied from the parent'"'"'s (same agent, the fork'"'"'s sessionId): only its own line a9c8-s9 is sent, none of the three it shares with the parent'"'"'s'
+    else
+      fail 'a fork'"'"'s subagent file copied from the parent'"'"'s (same agent, the fork'"'"'s sessionId): only its own line a9c8-s9 is sent, none of the three it shares with the parent'"'"'s' "$cfsub"
+    fi
+
+    # ── A conversation whose first stretch was skipped still names the one it follows ──
+    # claude-cskip, started by a /clear of claude-before, opens with a line over the
+    # upload bound: its first wake sends it as a SkipCapture, which carries no follows.
+    # The first CaptureConversation, at the next wake, after that line, carries it.
+    cap_derive "$TMP/cclear/claude-cskip.jsonl" claude-cskip clear claude-before
+    python3 - "$TMP/cclear/claude-cskip.jsonl" <<'PYSK'
+import json, sys
+row = {"parentUuid": None, "isSidechain": False, "userType": "external", "cwd": "/home/ana/shop", "sessionId": "claude-cskip",
+       "version": "2.1.337", "gitBranch": "feature/retries", "type": "user",
+       "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_big", "content": list(range(400000))}]},
+       "uuid": "claude-cskip-u1", "timestamp": "2026-12-05T12:01:00.000Z"}
+open(sys.argv[1], "a", encoding="utf-8").write(json.dumps(row, separators=(",", ":")) + "\n")
+PYSK
+    capture_hook Stop claude-cskip "$TMP/cclear/claude-cskip.jsonl" BLUEPRINT_CAPTURE_UPLOAD_BYTES=2097152
+    cskipfirst=$( creq_paths | tr ' ' '\n' | grep -c -e skip-capture -e capture-conversation | tr -d ' ' )
+    cskipskip=$( creq_paths | tr ' ' '\n' | grep -c skip-capture | tr -d ' ' )
+    cap_lines "$TMP/cclear/claude-cskip.jsonl" claude-cskip 2 3
+    capture_hook Stop claude-cskip "$TMP/cclear/claude-cskip.jsonl" BLUEPRINT_CAPTURE_UPLOAD_BYTES=2097152
+    cskipnext=$( cap_link "$TMP/cclear/claude-cskip.jsonl" claude-before '' claude-cskip-u1 claude-cskip-u2,claude-cskip-u3 )
+    if [ "$cskipfirst" = 1 ] && [ "$cskipskip" = 1 ] && [ "$cskipnext" = ok ]; then
+      pass 'a cleared conversation whose first line was skipped (over the upload bound): its first CaptureConversation, after that line, still names claude-before'
+    else
+      fail 'a cleared conversation whose first line was skipped (over the upload bound): its first CaptureConversation, after that line, still names claude-before' \
+        "first wake: $cskipfirst requests that send, $cskipskip of them SkipCapture (expected 1 and 1): [$( creq_paths )]" "next: $cskipnext"
+    fi
+
+    # ── At SessionStart the worker finishes what it started, and only that (design "The hook (plugin)") ──
+    # claude-begun was captured through u2, then its session ended before a wake sent
+    # u3 and u4; claude-older, an older transcript of the project, was never started
+    # (no saved place). A new session starts in the same project.
+    mkdir -p "$TMP/cfin"
+    cap_lines "$TMP/cfin/claude-begun.jsonl" claude-begun 1 2
+    capture_hook Stop claude-begun "$TMP/cfin/claude-begun.jsonl"
+    cap_lines "$TMP/cfin/claude-begun.jsonl" claude-begun 3 4
+    cap_lines "$TMP/cfin/claude-older.jsonl" claude-older 1 2
+    capture_hook SessionStart claude-next "$TMP/cfin/claude-next.jsonl"
+    cbegun=$( cap_link "$TMP/cfin/claude-begun.jsonl" '' '' claude-begun-u2 claude-begun-u3,claude-begun-u4 )
+    colder=$( grep -c 'claude-older' "$TMP/creq" )
+    if [ "$cstatus" = 0 ] && [ "$cbegun" = ok ] && [ "$colder" = 0 ]; then
+      pass 'at SessionStart the worker finishes claude-begun, which it had started (u3 and u4 after u2), and sends nothing of claude-older, which has no saved place'
+    else
+      fail 'at SessionStart the worker finishes claude-begun, which it had started (u3 and u4 after u2), and sends nothing of claude-older, which has no saved place' \
+        "exit $cstatus; claude-begun: $cbegun" "requests naming claude-older: $colder, expected 0"
+    fi
+
+    # A conversation captured to its last line, after which Claude Code wrote lines with
+    # no uuid (a cost-state and a queue-operation, as most transcripts end), holds nothing
+    # to send: SessionStart leaves it alone. claude-more, in the same folder, got another
+    # line with a uuid after such lines: it is finished, so this SessionStart did look.
+    mkdir -p "$TMP/cdone"
+    cap_lines "$TMP/cdone/claude-done.jsonl" claude-done 1 2
+    capture_hook Stop claude-done "$TMP/cdone/claude-done.jsonl"
+    printf '{"type":"cost-state","sessionId":"claude-done"}\n{"type":"queue-operation","sessionId":"claude-done"}\n' >>"$TMP/cdone/claude-done.jsonl"
+    cap_lines "$TMP/cdone/claude-more.jsonl" claude-more 1 2
+    capture_hook Stop claude-more "$TMP/cdone/claude-more.jsonl"
+    printf '{"type":"cost-state","sessionId":"claude-more"}\n' >>"$TMP/cdone/claude-more.jsonl"
+    cap_lines "$TMP/cdone/claude-more.jsonl" claude-more 3 3
+    capture_hook SessionStart claude-later "$TMP/cdone/claude-later.jsonl"
+    cdone=$( grep -c 'claude-done' "$TMP/creq" )
+    cmore=$( cap_link "$TMP/cdone/claude-more.jsonl" '' '' claude-more-u2 claude-more-u3 )
+    if [ "$cdone" = 0 ] && [ "$cmore" = ok ]; then
+      pass 'at SessionStart a conversation captured to its last line, its file ending in lines with no uuid, is not sent again; one with a new line after such lines is finished'
+    else
+      fail 'at SessionStart a conversation captured to its last line, its file ending in lines with no uuid, is not sent again; one with a new line after such lines is finished' \
+        "requests naming claude-done: $cdone, expected 0" "claude-more: $cmore"
+    fi
+
+    # ── One line at SessionStart: capture failing or behind, the first time in a repository, a masked secret (user story 8, fork CAH-1-F1) ──
+    # A state of its own (XDG_STATE_HOME), so no earlier case's sends count. Each
+    # SessionStart names a transcript in a folder that holds none, so it neither sends
+    # nor finishes anything: what it prints is read from what the Stops left.
+    cns="$TMP/cnote" cnt="$TMP/cn"
+    rm -rf "$cns" "$cnt"; mkdir -p "$cnt"
+    cn_start(){ cnid=$1; shift; capture_hook SessionStart "$cnid" "$TMP/cn-none/$cnid.jsonl" XDG_STATE_HOME="$cns" "$@"; }
+    # cn_check <what> <n> <text>...: the last SessionStart exited 0 and printed n lines
+    # on stdout holding every text, and nothing on stderr.
+    cn_check(){
+      cwhat=$1 cn=$2; shift 2
+      cgot=$( cap_said ) clines=$( wc -l <"$TMP/cout" | tr -d ' ' ) cok=1
+      for cpat in "$@"; do case $cgot in *"$cpat"*) ;; *) cok=0 ;; esac; done
+      if [ "$cstatus" = 0 ] && [ "$clines" = "$cn" ] && [ "$cok" = 1 ] && [ ! -s "$TMP/cerr" ]; then
+        pass "$cwhat"
+      else
+        fail "$cwhat" "exit $cstatus; $clines lines, expected $cn: [$cgot]" "stderr: [$( cat "$TMP/cerr" )]"
+      fi
+    }
+    cn_start claude-n0
+    cn_check 'before any send of the repository a SessionStart prints nothing: the hook asks Blueprint nothing, and nothing says yet that acme/shop is captured' 0
+    cap_lines "$cnt/claude-n1.jsonl" claude-n1 1 2
+    capture_hook Stop claude-n1 "$cnt/claude-n1.jsonl" XDG_STATE_HOME="$cns"
+    cn_start claude-n2
+    cn_check 'the first SessionStart in acme/shop after it is captured prints one line: its Claude Code conversations go to Blueprint, and BLUEPRINT_CAPTURE=off turns that off' 1 \
+      'Claude Code conversations in github.com/acme/shop go to Blueprint' 'BLUEPRINT_CAPTURE=off'
+    cn_start claude-n3
+    cn_check 'the next session in acme/shop prints nothing' 0
+    cap_clone "$TMP/cn-dots" git@github.com:ana/dotfiles.git
+    capture_hook Stop claude-n1 "$cnt/claude-n1.jsonl" XDG_STATE_HOME="$cns" CLAUDE_PROJECT_DIR="$TMP/cn-dots"
+    cn_start claude-n4 CLAUDE_PROJECT_DIR="$TMP/cn-dots"
+    cn_check 'a SessionStart in a personal project Blueprint does not capture (github.com/ana/dotfiles) prints nothing' 0
+    : >"$TMP/creq.fail"
+    cap_lines "$cnt/claude-n1.jsonl" claude-n1 3 4
+    capture_hook Stop claude-n1 "$cnt/claude-n1.jsonl" XDG_STATE_HOME="$cns"
+    capture_hook Stop claude-n1 "$cnt/claude-n1.jsonl" XDG_STATE_HOME="$cns"
+    cn_start claude-n5
+    cn_check 'two failed sends in a row: a SessionStart prints nothing' 0
+    capture_hook Stop claude-n1 "$cnt/claude-n1.jsonl" XDG_STATE_HOME="$cns"
+    cn_start claude-n6
+    cn_check 'the last three sends of acme/shop failed: a SessionStart prints one line saying capture is failing and how to see the status' 1 \
+      'capture of github.com/acme/shop is failing: the last 3 sends failed' 'the secret check answered 500' '/blueprint-send shows the status'
+    rm -f "$TMP/creq.fail"
+    capture_hook Stop claude-n1 "$cnt/claude-n1.jsonl" XDG_STATE_HOME="$cns"
+    cn_start claude-n7
+    cn_check 'a send that works again: the next SessionStart prints nothing' 0
+    : >"$TMP/creq.fail"
+    cap_lines "$cnt/claude-n1.jsonl" claude-n1 5 6
+    capture_hook Stop claude-n1 "$cnt/claude-n1.jsonl" XDG_STATE_HOME="$cns"
+    rm -f "$TMP/creq.fail"
+    python3 - "$cns/blueprint/capture/repositories/github.com_acme_shop.json" <<'PYAGO'
+import json, sys, time
+record = json.load(open(sys.argv[1]))
+record["failing_since"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 3 * 3600 - 60))
+json.dump(record, open(sys.argv[1], "w"))
+PYAGO
+    cn_start claude-n8
+    cn_check 'one failed send, the first since a send worked three hours ago: a SessionStart prints one line saying capture is 3 hours behind' 1 \
+      'capture of github.com/acme/shop is 3 hours behind' '/blueprint-send shows the status'
+    capture_hook Stop claude-n1 "$cnt/claude-n1.jsonl" XDG_STATE_HOME="$cns"
+    write_transcript "$cnt/claude-n9.jsonl" claude-n9 stripe
+    capture_hook Stop claude-n9 "$cnt/claude-n9.jsonl" XDG_STATE_HOME="$cns"
+    cn_start claude-n10
+    cn_check 'a send masked a secret: the next SessionStart prints one line saying so' 1 \
+      'masked 1 secret in github.com/acme/shop' '/blueprint-send shows the status'
+    cn_start claude-n11
+    cn_check 'the session after it prints nothing: the masked secret is told once' 0
+
+    # ── /blueprint-send: send now, show status ──
+    # Blueprint was down at the turn's Stop; blueprint-send sends what was unsent and
+    # prints the repository's status after its own line.
+    write_transcript "$TMP/claude-unsent.jsonl" claude-unsent plain
+    : >"$TMP/creq.down"
+    capture_hook Stop claude-unsent "$TMP/claude-unsent.jsonl"
+    rm -f "$TMP/creq.down"
+    capture_send -- --transcript "$TMP/claude-unsent.jsonl"
+    cverdict=$( cap_sent "$TMP/claude-unsent.jsonl" '' ) cgot=$( cap_said ) clines=$( wc -l <"$TMP/cout" | tr -d ' ' )
+    case $cgot in 'blueprint-send: sent 5 lines of claude-unsent'*' | blueprint-send: status: capture of github.com/acme/shop works: the last send, at '*', did not fail; '*' masked in all') csaid=1 ;; *) csaid=0 ;; esac
+    if [ "$cstatus" = 0 ] && [ "$cverdict" = ok ] && [ "$clines" = 2 ] && [ "$csaid" = 1 ]; then
+      pass 'blueprint-send sends what the down Blueprint left unsent, then prints the status: two lines, exit 0'
+    else
+      fail 'blueprint-send sends what the down Blueprint left unsent, then prints the status: two lines, exit 0' "exit $cstatus; $cverdict" "stdout: [$cgot]"
+    fi
+
     # ── No path prints a question or a block decision (concern C3) ──
     case $( cat "$TMP/cprinted" ) in
       '') pass 'no capture hook run in this section printed anything: no question, no block decision' ;;
@@ -2737,12 +3178,13 @@ PYUW
   if [ -n "$CAPTURE_PORT" ]; then
     write_transcript "$TMP/claude-gone.jsonl" claude-gone plain
     capture_send -- --transcript "$TMP/claude-gone.jsonl"
-    cout=$( cat "$TMP/cout" ) clines=$( wc -l <"$TMP/cout" | tr -d ' ' )
+    cout=$( head -n 1 "$TMP/cout" ) clines=$( wc -l <"$TMP/cout" | tr -d ' ' )
     case $cout in *'unreachable'*) csaid=1 ;; *) csaid=0 ;; esac
-    if [ "$cstatus" = 1 ] && [ "$clines" = 1 ] && [ "$csaid" = 1 ]; then
-      pass 'blueprint-send with Blueprint unreachable: one line, exit 1, nothing sent'
+    case $( sed -n 2p "$TMP/cout" ) in 'blueprint-send: status: capture of github.com/acme/shop is failing: the last '*'unreachable'*) ;; *) csaid=0 ;; esac
+    if [ "$cstatus" = 1 ] && [ "$clines" = 2 ] && [ "$csaid" = 1 ]; then
+      pass 'blueprint-send with Blueprint unreachable: its line and the status, exit 1, nothing sent'
     else
-      fail 'blueprint-send with Blueprint unreachable: one line, exit 1, nothing sent' "exit $cstatus; lines $clines" "stdout: [$cout] stderr: [$( cat "$TMP/cerr" )]"
+      fail 'blueprint-send with Blueprint unreachable: its line and the status, exit 1, nothing sent' "exit $cstatus; lines $clines" "stdout: [$( cat "$TMP/cout" )] stderr: [$( cat "$TMP/cerr" )]"
     fi
   fi
 fi
@@ -2934,7 +3376,10 @@ if command -v python3 >/dev/null 2>&1 && command -v mkfifo >/dev/null 2>&1; then
 ' >"$TMP/creq.seed"
     cstate="$chome/.local/state/blueprint/capture"
     clog="$cstate/worker.log"
-    mkdir -p "$cstate"
+    mkdir -p "$cstate/notices"
+    # Ana has seen the line that says acme/shop is captured, so SessionStart, whose
+    # workers before it learn that, prints nothing here either.
+    printf '{"captured": true}\n' >"$cstate/notices/github.com_acme_shop.json"
     chooks='' cctls='' cctlbad=''
     for ev in UserPromptSubmit Stop SubagentStop SessionEnd SessionStart; do
       cscript=$( capture_args "$ev" )
@@ -3909,8 +4354,10 @@ texts["hooks/README.md"] = hr[start:hr.find("\n## ", start + 1)] if start >= 0 e
 bad = ["%s: no capture text" % k for k, t in texts.items() if len(t) < 40]
 for k, t in texts.items():
     bad += ["%s: does not say %r" % (k, w) for w in ("nobody is asked", "BLUEPRINT_CAPTURE=off", "[redacted: ", "a thread of the same conversation",
-                                                "a lock the system releases", "the Stop hook waits for its send", "SkipCapture") if w.lower() not in t.lower()]
-    bad += ["%s: still says %r" % (k, m.group(0)) for m in re.finditer(r"BLUEPRINT_CAPTURE_REPOSITORY|--consent|\balways\b|pending record|Send this conversation to Blueprint's memory\?|400 characters", t)]
+                                                "a lock the system releases", "the Stop hook waits for its send", "SkipCapture",
+                                                "the one it follows", "follows_at", "one line when capture is failing",
+                                                "once per repository", "never a transcript it had not") if w.lower() not in t.lower()]
+    bad += ["%s: still says %r" % (k, m.group(0)) for m in re.finditer(r"BLUEPRINT_CAPTURE_REPOSITORY|--consent|\balways\b|pending record|Send this conversation to Blueprint's memory\?|400 characters|prints nothing and", t)]
 print("; ".join(bad) or "ok")
 PYNB
 )
