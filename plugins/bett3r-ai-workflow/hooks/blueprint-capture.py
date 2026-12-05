@@ -582,13 +582,14 @@ def lineage(env, path, conversation):
     holds none of the conversation's lines (Claude Code 2.1.337 writes a fork's file only
     at its first turn, hooks/README.md), so nothing is decided yet.
     A fork (via fork, D4, D23) copies its parent's lines under its own sessionId, uuids
-    kept, ahead of its own: the copies are the conversation's lines through "through", and
-    follows_at is the last of them. The parent is the fork entry whose transcript
-    (parent_transcript) holds the most of this conversation's uuids (the later one on a
+    kept, mostly ahead of its own (an own line, such as a SessionStart hook's attachment,
+    may come before them): "through" and follows_at are the last copy in file order. The
+    parent is the fork entry whose transcript (parent_transcript) holds the most of this conversation's uuids (the later one on a
     tie), and the copies are those lines; "parent" is its path. With no transcript of it
     that shares a line, the parent is the last fork entry (the list names the parent's own
-    first) and the copies are the lines before the first one stamped at or after the
-    fork's SessionStart (fork_started; a copy keeps its parent's timestamp); with that not
+    first) and the copies are the lines stamped before the fork's SessionStart, wherever
+    they sit in the file (fork_started, copied_before; a copy keeps its parent's
+    timestamp, and an own line stamped later may come ahead of them); with that not
     seen either, every line the file holds now is taken as copied and follows_at is "":
     a fork's first turn may go unsent, a parent's line is never sent twice.
     Else a clear (via clear) follows the first clear entry whose transcript is here (an
@@ -624,12 +625,8 @@ def lineage(env, path, conversation):
     if best:
         return {"follows": best[0], "follows_at": best[1][-1], "through": best[1][-1], "parent": best[2]}
     if forks:
-        started, copies = fork_started(env, conversation), []
-        for u, stamp in mine:
-            at = epoch(stamp)
-            if started is not None and at is not None and at >= started:
-                break
-            copies.append(u)
+        started = fork_started(env, conversation)
+        copies = [u for u, stamp in mine if copied_before(stamp, started)]
         through = copies[-1] if copies else ""
         return {"follows": forks[-1], "follows_at": through if started is not None else "", "through": through, "parent": ""}
     clears = [s["id"] for s in froms if s["via"] == "clear"]
@@ -637,9 +634,21 @@ def lineage(env, path, conversation):
     return {"follows": (here + clears + [""])[0], "follows_at": "", "through": "", "parent": ""}
 
 
-def copied_through(path, conversation, through):
+def copied_before(stamp, started):
+    """True when a fork's line stamped stamp is taken as a copy of its parent's: the fork's
+    SessionStart time (started) was not seen, the line has no readable stamp, or it is
+    stamped before started (lineage)."""
+    at = epoch(stamp)
+    return started is None or at is None or at < started
+
+
+def copied_through(path, conversation, through, started=None, theirs=frozenset()):
     """The uuids of the conversation's lines in path up to and including the one whose
-    uuid is through, in file order: a fork's copies (lineage)."""
+    uuid is through, in file order: a fork's copies (lineage). With theirs (the uuids of
+    the parent's transcript, when it was found), only the lines it holds; else with
+    started (the fork's SessionStart time, for a fork whose parent's transcript is
+    nowhere), only the lines copied_before it; so an own line ahead of the copies is not
+    among them."""
     out = set()
     if not through:
         return frozenset()
@@ -651,7 +660,8 @@ def copied_through(path, conversation, through):
                 except ValueError:
                     continue
                 if isinstance(entry, dict) and isinstance(entry.get("uuid"), str) and entry.get("sessionId") == conversation:
-                    out.add(entry["uuid"])
+                    if entry["uuid"] in theirs if theirs else copied_before(entry.get("timestamp"), started):
+                        out.add(entry["uuid"])
                     if entry["uuid"] == through:
                         break
     except OSError:
@@ -1262,7 +1272,9 @@ def send_thread(to, thread, kind, path, after):
         elif thread:
             copied = thread_copies(lin["parent"], thread, path)
         else:
-            copied = copied_through(path, to.conversation, lin["through"])
+            theirs = uuids_of(lin["parent"]) if lin["through"] and lin["parent"] else frozenset()
+            started = fork_started(to.env, to.conversation) if lin["through"] and not lin["parent"] else None
+            copied = copied_through(path, to.conversation, lin["through"], started, theirs)
         try:
             found = new_lines(path, to.conversation, after, to.places.get("threads", {}).get(thread), copied)
         except OSError as e:

@@ -2923,6 +2923,31 @@ PYUW
     else
       fail 'a fork whose parent'"'"'s transcript is in another of Claude Code'"'"'s project folders: its first capture holds only its own lines, with follows claude-pelse and follows_at claude-pelse-u4' "$celse"
     fi
+    # The parent's transcript beside it, with a line of the fork's own (a made-up
+    # SessionStart hook_success attachment carrying a uuid) ahead of the copies: the
+    # copies are exactly the uuids the fork shares with the parent, so the own line ahead
+    # of them is sent with the rest, and follows_at is still the last copy in file order.
+    mkdir -p "$TMP/cfown"
+    cap_lines "$TMP/cfown/claude-pown.jsonl" claude-pown 1 4
+    write_fork "$TMP/cfown/claude-fown.jsonl" claude-fown "$TMP/cfown/claude-pown.jsonl" 1 2
+    python3 - "$TMP/cfown/claude-fown.jsonl" <<'PYOW'
+import json, sys
+path = sys.argv[1]
+rows = open(path, encoding="utf-8").read().splitlines(True)
+own = json.dumps({"parentUuid": None, "isSidechain": False, "userType": "external", "cwd": "/home/ana/shop",
+                  "sessionId": "claude-fown", "version": "2.1.337", "gitBranch": "feature/retries", "type": "attachment",
+                  "attachment": {"type": "hook_success", "hookName": "SessionStart:resume", "content": "made up"},
+                  "uuid": "claude-fown-a0", "timestamp": "2026-12-05T14:00:00.000Z"},
+                 separators=(",", ":")) + "\n"
+open(path, "w", encoding="utf-8").write(rows[0] + own + "".join(rows[1:]))
+PYOW
+    capture_hook Stop claude-fown "$TMP/cfown/claude-fown.jsonl"
+    cown=$( cap_link "$TMP/cfown/claude-fown.jsonl" claude-pown claude-pown-u4 '' claude-fown-a0,claude-fown-u1,claude-fown-u2 )
+    if [ "$cown" = ok ]; then
+      pass 'a fork whose parent'"'"'s transcript is beside it, with an own line ahead of the copies: its first capture holds only its own lines, that one first, none of the copied uuids, with follows claude-pown and follows_at claude-pown-u4, the last copy'
+    else
+      fail 'a fork whose parent'"'"'s transcript is beside it, with an own line ahead of the copies: its first capture holds only its own lines, that one first, none of the copied uuids, with follows claude-pown and follows_at claude-pown-u4, the last copy' "$cown"
+    fi
     # The parent's transcript is nowhere (cleaned up, or another laptop's). The hook saw
     # the fork's SessionStart (source fork), before Claude Code wrote the fork's file;
     # a copy keeps its parent's timestamp, so the lines stamped before that are the copies.
@@ -2941,6 +2966,38 @@ PYUW
       pass 'a fork whose parent'"'"'s transcript is nowhere, its SessionStart seen: its first capture holds only the lines stamped after that, with follows claude-pgone and follows_at claude-pgone-u4, the last line stamped before'
     else
       fail 'a fork whose parent'"'"'s transcript is nowhere, its SessionStart seen: its first capture holds only the lines stamped after that, with follows claude-pgone and follows_at claude-pgone-u4, the last line stamped before' "$cgone"
+    fi
+    # The same, with a line of the fork's own stamped after its SessionStart (a made-up
+    # SessionStart hook_success attachment carrying a uuid) ahead of the copies: the
+    # copies are the lines stamped before it wherever they sit, so the own line ahead of
+    # them is sent with the rest, and follows_at is still the last copy.
+    mkdir -p "$TMP/cfearly"
+    cap_lines "$TMP/cfearly/claude-pearly.jsonl" claude-pearly 1 4
+    CAP_EXTRA=',"source":"fork"'
+    capture_hook SessionStart claude-fearly "$TMP/cfearly/claude-fearly.jsonl"
+    CAP_EXTRA=''
+    export CAP_FORK_NOW=1
+    write_fork "$TMP/cfearly/claude-fearly.jsonl" claude-fearly "$TMP/cfearly/claude-pearly.jsonl" 1 2
+    unset CAP_FORK_NOW
+    python3 - "$TMP/cfearly/claude-fearly.jsonl" <<'PYEA'
+import datetime, json, sys
+path = sys.argv[1]
+rows = open(path, encoding="utf-8").read().splitlines(True)
+own = json.dumps({"parentUuid": None, "isSidechain": False, "userType": "external", "cwd": "/home/ana/shop",
+                  "sessionId": "claude-fearly", "version": "2.1.337", "gitBranch": "feature/retries", "type": "attachment",
+                  "attachment": {"type": "hook_success", "hookName": "SessionStart:resume", "content": "made up"},
+                  "uuid": "claude-fearly-a0",
+                  "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"},
+                 separators=(",", ":")) + "\n"
+open(path, "w", encoding="utf-8").write(rows[0] + own + "".join(rows[1:]))
+PYEA
+    rm -f "$TMP/cfearly/claude-pearly.jsonl"
+    capture_hook Stop claude-fearly "$TMP/cfearly/claude-fearly.jsonl"
+    cearly=$( cap_link "$TMP/cfearly/claude-fearly.jsonl" claude-pearly claude-pearly-u4 '' claude-fearly-a0,claude-fearly-u1,claude-fearly-u2 )
+    if [ "$cearly" = ok ]; then
+      pass 'a fork whose parent'"'"'s transcript is nowhere, its SessionStart seen, with an own line stamped after that ahead of the copies: its first capture holds only its own lines, that one first, with follows claude-pearly and follows_at claude-pearly-u4, the last copy'
+    else
+      fail 'a fork whose parent'"'"'s transcript is nowhere, its SessionStart seen, with an own line stamped after that ahead of the copies: its first capture holds only its own lines, that one first, with follows claude-pearly and follows_at claude-pearly-u4, the last copy' "$cearly"
     fi
     # Nowhere either, and no SessionStart of it seen (capture turned on mid-session): what
     # the file holds when the worker first reads it cannot be told from copies, so none of
