@@ -7,21 +7,23 @@
 
 On UserPromptSubmit, Stop, SubagentStop, SessionEnd and SessionStart the hook only wakes
 the worker, in a session and process group of its own with stdin, stdout and stderr
-closed, and returns: the session never waits for Blueprint. BLUEPRINT_CAPTURE_FOREGROUND=1
-runs the worker to its end before the hook returns, on the hook's stdio; that is how the
-tests wait for it. BLUEPRINT_CAPTURE=off wakes nothing. The worker gets only the payload
-keys in KEYS, the ones it logs or its SessionEnd send reads (a prompt or a last message can be
-longer than an argument may be).
+closed, and returns: the session never waits for Blueprint, and nobody is asked.
+BLUEPRINT_CAPTURE_FOREGROUND=1 runs the worker to its end before the hook returns, on the
+hook's stdio; that is how the tests wait for it. BLUEPRINT_CAPTURE=off, the one personal
+setting, wakes nothing. The worker gets only the payload keys in KEYS, the ones it logs or
+its send reads (a prompt or a last message can be longer than an argument may be).
 
-The worker appends one JSON line to <state>/blueprint/capture/worker.log ($XDG_STATE_HOME,
-else ~/.local/state): when it ended, the event that woke it, the session, transcript_path,
-agent_transcript_path, source and reason. At SessionEnd it first runs blueprint-capture.py's
-own SessionEnd hook (the send of `always`, and of a yes to the ask), so that send outlives
-the session. That file's Stop (the ask) and SessionStart (a pending secret raised) print to
-the session, so they stay in the hook, after the wake.
+The worker sends what is new of the conversation (blueprint-capture.py's capture(): the
+repository named from origin and asked about once a session, the lines after where the main
+thread stands, every value through the secret check, a match masked, then the upload and
+CaptureConversation). It then appends one JSON line to <state>/blueprint/capture/worker.log
+($XDG_STATE_HOME, else ~/.local/state): when it ended, the event that woke it, the session,
+transcript_path, agent_transcript_path, source, reason, and the outcome, the send's one line.
 """
 
 import datetime
+import importlib.machinery
+import importlib.util
 import json
 import os
 import subprocess
@@ -47,22 +49,34 @@ def payload_of(raw):
     return payload if isinstance(payload, dict) else {}
 
 
-def capture_hook(env, raw):
-    """blueprint-capture.py's hook on the same payload, where the repository opts in."""
-    if (env.get("BLUEPRINT_CAPTURE_REPOSITORY") or "").strip():
-        subprocess.run([sys.executable, os.path.join(HERE, "blueprint-capture.py"), "hook"],
-                       input=raw.encode("utf-8"), env=env, check=False)
+def text(payload, key):
+    return payload[key] if isinstance(payload.get(key), str) else ""
+
+
+def send(env, payload):
+    """The capture's one line for this wake."""
+    try:
+        sys.dont_write_bytecode = True
+        loader = importlib.machinery.SourceFileLoader("blueprint_capture", os.path.join(HERE, "blueprint-capture.py"))
+        capture = importlib.util.module_from_spec(importlib.util.spec_from_loader("blueprint_capture", loader))
+        loader.exec_module(capture)
+        cwd = text(payload, "cwd")
+        _, line = capture.capture(env, env.get("CLAUDE_PROJECT_DIR") or cwd or os.getcwd(), cwd,
+                                  text(payload, "transcript_path"), text(payload, "session_id"))
+        return line
+    except Exception as e:  # a worker has nobody to tell but its log
+        return "the capture failed (%s: %s); nothing was sent" % (type(e).__name__, e)
 
 
 def run(env, raw):
     payload = payload_of(raw)
     event = payload.get("hook_event_name")
-    if event == "SessionEnd":
-        capture_hook(env, raw)
+    outcome = send(env, payload)
     line = {"at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
             "event": event if isinstance(event, str) else ""}
     for key in LOGGED:
-        line[key] = payload[key] if isinstance(payload.get(key), str) else ""
+        line[key] = text(payload, key)
+    line["outcome"] = outcome
     os.makedirs(state_dir(env), mode=0o700, exist_ok=True)
     with open(os.path.join(state_dir(env), "worker.log"), "a", encoding="utf-8") as f:
         f.write(json.dumps(line) + "\n")
@@ -78,8 +92,6 @@ def hook(env, raw):
     else:
         subprocess.Popen([sys.executable, os.path.abspath(__file__), "run", kept], stdin=subprocess.DEVNULL,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-    if payload.get("hook_event_name") in ("Stop", "SessionStart"):
-        capture_hook(env, raw)
 
 
 def main(argv, env):

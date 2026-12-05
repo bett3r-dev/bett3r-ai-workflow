@@ -872,20 +872,24 @@ fi
 
 # ── Capturing the conversation (hooks/blueprint-capture.sh, bin/blueprint-send) ──
 #
-# ML-1 F28 (opt-in ask) and F17 (warn and choose). A repository opts in from its
-# checked-in settings (`env.BLUEPRINT_CAPTURE_REPOSITORY`, the repository's name
-# in Blueprint); each person sets BLUEPRINT_CAPTURE to off, ask (the default) or
-# always. In `ask` the Stop hook asks the agent, once a session, to ask the
-# person "Send this conversation to Blueprint's memory?" with a one-line
-# summary, and only a yes runs `blueprint-send`; in `always` the SessionEnd hook
-# sends. Every send runs Blueprint's secret check first, and a match stops it
-# with "This looks like a secret" and the three ways on. The Blueprint server,
-# its upload grant and its bucket are one python stub on an ephemeral port that
-# logs every request, so "nothing left the machine" is an empty request log.
+# CAH-1 forks F1, F2, F10 and F11: in a repository the organisation has in
+# Blueprint a turn is captured by default, nobody asked; BLUEPRINT_CAPTURE=off is
+# the one personal setting. The worker names the repository from the clone's
+# origin, asks Blueprint once a session whether it is the organisation's and,
+# every run, where the main thread stands; it takes the whole lines after that
+# one that carry a uuid and the conversation's sessionId, replaces binary
+# content by a marker, checks every string value through /secret-check, masks a
+# match as [redacted: <rule>], uploads the lines and names them to
+# CaptureConversation. The Blueprint server, its grant and its bucket are one
+# python stub on an ephemeral port that logs every request, so "nothing left
+# the machine" is an empty request log. Every transcript here is made up for
+# the test (concern C6).
 
-printf '\nblueprint-capture hook (Stop, SessionStart, SessionEnd) and blueprint-send\n'
+printf '\nblueprint-capture: a turn is captured by default (CAH-1), and bin/blueprint-send\n'
 
 SEND_BIN="$PLUGIN/bin/blueprint-send"
+CAPTURE_PY="$PLUGIN/hooks/blueprint-capture.py"
+CAP_VECTORS="$ROOT/scripts/fixtures/plain-repository/plain_repository.json"
 
 # The scripts hooks.json declares for event $1, ${CLAUDE_PLUGIN_ROOT} resolved.
 capture_args(){
@@ -901,27 +905,45 @@ PYCA
 }
 
 cat >"$TMP/capture-server.py" <<'PYSRV'
-# A Blueprint stub: /secret-check answers spans as the real route does (every
-# rule's matches, sorted by start and not merged, in UTF-16 units) for five
-# rules: GitHub tokens (the shape of gitleaks' github-pat), private-key
-# (gitleaks' pattern, which runs across lines), private-key-whole (Blueprint's
-# own, a key from its header through its END line), private-key-open (Blueprint's
-# own, a key with no END line) and a generic-api-key stand-in
-# whose match ends inside a token after `api_key=`, so two spans overlap;
-# /documents/upload-grant a presigned POST at its own /bucket with the D44
-# checksum fields, /bucket refuses bytes whose SHA-256 is not the checksum (as
-# MinIO does) and keeps them, /api/conversations/capture-conversation answers 200.
+# A Blueprint stub. Reads, served as JSON rows under /api as pv4 serves a read
+# model (blueprint-pv4 e2e/app_device_mcp_test.go:112):
+#   GET /api/conversations/captured-repositories?repository=  CapturedRepositories
+#       (blueprint-pv4 modules/conversations/module.yaml:724-730; fork F11): one
+#       row {repository} for a repository in ORG, else none.
+#   GET /api/conversations/capture-progress?repository=&conversation=  CaptureProgress
+#       (module.yaml:713-723): {repository, conversation, thread, last, erased},
+#       the main thread's row ("" thread) once a line of it is captured; <log>.seed,
+#       {conversation: last}, says where a conversation stands before any capture.
+# POST /secret-check answers spans as the real route does (every rule's matches,
+# sorted by start, in UTF-16 units, not merged) for a GitHub token and a Stripe
+# key (the shapes of gitleaks' github-pat and stripe-access-token), a private key
+# (gitleaks' private-key, which runs across lines) and a generic-api-key stand-in
+# (api_key= and the 12 characters after it, so its span and a Stripe key's after
+# it overlap), 400 for a body over 1 MiB as the route does, and 500 while
+# <log>.fail exists; it logs each POST body's size in bytes; /documents/upload-grant a presigned POST at its own /bucket with the D44
+# checksum fields; /bucket refuses bytes whose SHA-256 is not the checksum (as MinIO
+# does) and keeps them; /api/conversations/capture-conversation takes the body of
+# CaptureConversation (module.yaml:221-241) and refuses, 422, a repository not in
+# ORG (OnlyTheOrgsRepositoriesAreCaptured), an after that is not where the thread
+# stands (ACaptureFollowsItsThread) and conversation claude-refused.
 # A third argument delays every answer, and its log line, by that many seconds.
-import base64, email.parser, email.policy, hashlib, json, re, sys, time
+import base64, email.parser, email.policy, hashlib, json, os, re, sys, time, urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 log_path, upload_path = sys.argv[1], sys.argv[2]
-DELAY = float(sys.argv[3]) if len(sys.argv) > 3 else 0  # seconds before every answer
+DELAY = float(sys.argv[3]) if len(sys.argv) > 3 else 0
+ORG = {"github.com/acme/shop", "git.acme.test:2222/acme/shop"}
+LAST = {}
 RULES = [("github-pat", re.compile(r"ghp_[0-9a-zA-Z]{36}")),
-         ("generic-api-key", re.compile(r"api_key=\S{12}")),
+         ("stripe-access-token", re.compile(r"(?:sk|rk)_(?:test|live|prod)_[a-zA-Z0-9]{10,99}")),
          ("private-key", re.compile(r"(?i)-----BEGIN[ A-Z0-9_-]{0,100}PRIVATE KEY(?: BLOCK)?-----[\s\S-]{64,}?KEY(?: BLOCK)?-----")),
-         ("private-key-whole", re.compile(r"(?i)-----BEGIN[ A-Z0-9_-]{0,100}PRIVATE KEY(?: BLOCK)?-----(?:[^-]|-{1,4}[^-]){64,}?-----END[ A-Z0-9_-]{0,100}PRIVATE KEY(?: BLOCK)?-----")),
-         ("private-key-open", re.compile(r"(?i)-----BEGIN[ A-Z0-9_-]{0,100}PRIVATE KEY(?: BLOCK)?-----(?:(?:\r?\n|\\r\\n|\\n)[ \t]*(?:\d+(?:\t|→)[ \t]*)?[A-Za-z][A-Za-z0-9-]*:[^\r\n\\]*)*(?:(?:\r?\n|\\r\\n|\\n)[ \t]*(?:\d+(?:\t|→)[ \t]*)?)?(?:\r?\n|\\r\\n|\\n)[ \t]*(?:\d+(?:\t|→)[ \t]*)?[A-Za-z0-9+/=]{16,}(?:(?:\r?\n|\\r\\n|\\n)[ \t]*(?:\d+(?:\t|→)[ \t]*)?[A-Za-z0-9+/=]{16,})*(?:(?:\r?\n|\\r\\n|\\n)[ \t]*(?:\d+(?:\t|→)[ \t]*)?[A-Za-z0-9+/=]+)?"))]
-def u16(s): return len(s.encode("utf-16-le")) // 2
+         ("generic-api-key", re.compile(r"api_key=\S{12}"))]
+def u16(s): return len(s.encode("utf-16-le", "surrogatepass")) // 2
+def last_of(repository, conversation):
+    try:
+        seed = json.load(open(log_path + ".seed"))
+    except (OSError, ValueError):
+        seed = {}
+    return LAST.get((repository, conversation), seed.get(conversation, ""))
 class H(BaseHTTPRequestHandler):
     def reply(self, status, obj):
         body = json.dumps(obj).encode()
@@ -930,21 +952,34 @@ class H(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+    def do_GET(self):
+        time.sleep(DELAY)
+        url = urllib.parse.urlsplit(self.path)
+        q = dict(urllib.parse.parse_qsl(url.query))
+        open(log_path, "a").write(json.dumps({"path": url.path, "query": q, "auth": self.headers.get("Authorization", "")}) + "\n")
+        if url.path == "/api/conversations/captured-repositories":
+            self.reply(200, [{"repository": q["repository"]}] if q.get("repository") in ORG else [])
+        elif url.path == "/api/conversations/capture-progress":
+            last = last_of(q.get("repository", ""), q.get("conversation", ""))
+            self.reply(200, [{"repository": q.get("repository", ""), "conversation": q.get("conversation", ""),
+                              "thread": "", "last": last, "erased": False}] if last else [])
+        else:
+            self.reply(404, {"error": "no such route"})
     def do_POST(self):
         time.sleep(DELAY)
         raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
-        entry = {"path": self.path, "auth": self.headers.get("Authorization", "")}
+        entry = {"path": self.path, "auth": self.headers.get("Authorization", ""), "bytes": len(raw)}
         if self.path == "/bucket":
             msg = email.parser.BytesParser(policy=email.policy.HTTP).parsebytes(
                 b"Content-Type: " + self.headers["Content-Type"].encode() + b"\r\n\r\n" + raw)
-            fields, data = {}, b""
+            fields, data, kind = {}, b"", ""
             for part in msg.iter_parts():
                 name = part.get_param("name", header="content-disposition")
                 if name == "file":
-                    data = part.get_payload(decode=True)
+                    data, kind = part.get_payload(decode=True), part.get_content_type()
                 else:
                     fields[name] = part.get_payload(decode=True).decode()
-            entry["fields"] = fields
+            entry["fields"], entry["file_type"] = fields, kind
             ok = fields.get("x-amz-checksum-sha256") == base64.b64encode(hashlib.sha256(data).digest()).decode()
             entry["checksum_ok"] = ok
             open(log_path, "a").write(json.dumps(entry) + "\n")
@@ -956,6 +991,8 @@ class H(BaseHTTPRequestHandler):
         entry["body"] = body
         open(log_path, "a").write(json.dumps(entry) + "\n")
         if self.path == "/secret-check":
+            if os.path.exists(log_path + ".fail"):
+                self.reply(500, {"error": "the scanner is down"}); return
             if len(raw) > 1 << 20:  # the route's own cap: over 1 MiB is a 400
                 self.reply(400, {}); return
             t = body.get("text", "")
@@ -969,9 +1006,15 @@ class H(BaseHTTPRequestHandler):
                                         "x-amz-checksum-sha256": base64.b64encode(bytes.fromhex(sha)).decode()},
                              "object_url": "http://127.0.0.1:%d/bucket/acme/%s" % (self.server.server_port, sha)})
         elif self.path == "/api/conversations/capture-conversation":
-            if body.get("repository") == "github.com/acme/refused":
+            repo, conv = body.get("repository", ""), body.get("conversation", "")
+            if repo not in ORG:
+                self.reply(422, {"message": "Only the organisation's repositories are captured."})
+            elif conv == "claude-refused":
                 self.reply(422, {"message": "The file's URL is under another org's prefix: upload it again from this org."})
+            elif body.get("after", "") != last_of(repo, conv):
+                self.reply(422, {"message": "This thread is captured through line %s: send what follows it." % last_of(repo, conv)})
             else:
+                LAST[(repo, conv)] = body.get("last", "")
                 self.reply(200, {})
         else:
             self.reply(404, {"error": "no such route"})
@@ -986,7 +1029,7 @@ PYSRV
 capture_server_pid=''
 # start_capture_server [delay in seconds]
 start_capture_server(){
-  rm -f "$TMP/cport" "$TMP/creq" "$TMP/cupload"
+  rm -f "$TMP/cport" "$TMP/creq" "$TMP/cupload" "$TMP/creq.seed" "$TMP/creq.fail"
   : >"$TMP/creq"
   python3 "$TMP/capture-server.py" "$TMP/creq" "$TMP/cupload" "${1:-0}" >"$TMP/cport" 2>/dev/null &
   capture_server_pid=$!
@@ -1003,90 +1046,178 @@ stop_capture_server(){
   capture_server_pid=''
 }
 
-# A transcript as Claude Code writes it: a 1,500-character prompt and reply
-# (sent in full), a tool call and a 600-character tool output (cut to 400),
-# thinking and a meta line (not the conversation). $2 = 'key' puts a GitHub
-# token in the prompt, 'overlap' the token after `api_key=` (two rules' spans
-# overlap), 'big' the token after 1.5 million characters, 'pem' a private key
-# that runs across the first cut of the secret check's pieces (chunks() ends
-# the first piece at character 892,928, 109 blocks of 8,192; the key spans
-# characters 891,006 to 893,668 of the rendered text, and 12,000 characters
-# follow it so the text needs a second piece).
-CAP_KEY='ghp_0123456789abcdefghijklmnopqrstuvwxyz'
+# write_transcript <path> <session id> <kind>: a transcript as Claude Code writes
+# it, compact JSON a line, made up. Conversation lines carry uuid, sessionId,
+# gitBranch (feature/retries), parentUuid, cwd, version and timestamp;
+# bookkeeping lines (a file-history snapshot, a summary) carry no uuid; one line
+# with a uuid is another session's; a tool output holds an image (base64 "aW1n",
+# three bytes); the last reply is written with \u escapes, as a line the hook
+# changes not, and sends byte for byte. Kind 'stripe' puts $CAP_STRIPE in the
+# prompt, and half an emoji (a lone surrogate, JSON "\ud83d") after it; 'plain'
+# does neither.
+# The file ends in half a line (u6, not yet whole). It writes <path>.want, the
+# object the hook should upload (lines u1-u5 of the session, the key replaced by
+# [redacted: stripe-access-token], the image's data by [binary: 3 bytes]) and
+# <path>.last, its last uuid. Kind 'later' appends instead: the rest of u6, then
+# u7, with <path>.want and <path>.last for those two lines.
+# Uuids are <session id>-u<n>.
+CAP_STRIPE="sk_""live_0acme0FAKE0not0a0real0key0"
 write_transcript(){
-  python3 - "$1" "$2" "$CAP_KEY" <<'PYTR'
+  python3 - "$1" "$2" "$3" "$CAP_STRIPE" <<'PYTR'
 import json, sys
-path, kind, key = sys.argv[1:4]
-prompt = "Why do retries stop at three? " + "p" * 1500 + " END-OF-PROMPT"
-if kind == "key":
-    prompt = "my token \U0001F600 is " + key + " — " + prompt
-if kind == "big":
-    prompt = "q" * 1_500_000 + " then \U0001F600 " + key + " at the end"
-if kind == "overlap":
-    prompt = "set api_key=" + key + " in the env — " + prompt
-if kind == "pem":
-    pem = "-----BEGIN RSA PRIVATE KEY-----\n" + ("K" * 64 + "\n") * 40 + "-----END RSA PRIVATE KEY-----\n"
-    prompt = ("f" * 999 + "\n") * 891 + pem + "is this key still valid? " + "g" * 12000
+path, sid, kind, key = sys.argv[1:5]
+def dump(o, escaped=False):
+    return json.dumps(o, ensure_ascii=escaped, separators=(",", ":")).replace("HALF-AN-EMOJI", "\\ud83d")
+def line(n, kind_, content, parent, session=None):
+    return {"parentUuid": parent, "isSidechain": False, "userType": "external", "cwd": "/home/ana/shop",
+            "sessionId": session or sid, "version": "2.1.337", "gitBranch": "feature/retries", "type": kind_,
+            "message": {"role": kind_, "content": content}, "uuid": "%s-u%d" % (sid, n),
+            "timestamp": "2026-12-05T10:%02d:00.000Z" % n}
+u = lambda n: "%s-u%d" % (sid, n)
+u6 = line(6, "assistant", [{"type": "text", "text": "Then the fourth retry waits for the next minute."}], u(5))
+if kind == "later":
+    u7 = line(7, "user", "and the 40 turns after that one", u(6))
+    whole = dump(u6)
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(whole[len(whole) // 2:] + "\n" + dump(u7) + "\n")
+    open(path + ".want", "w", encoding="utf-8").write(dump(u6) + "\n" + dump(u7) + "\n")
+    open(path + ".last", "w").write(u(7))
+    sys.exit()
+prompt = "Why do the payment retries stop at three?"
+said = prompt
+if kind == "stripe":
+    prompt = "The .env line is STRIPE_KEY=" + key + " and HALF-AN-EMOJI " + prompt
+    said = "The .env line is STRIPE_KEY=[redacted: stripe-access-token] and HALF-AN-EMOJI " + prompt[len("The .env line is STRIPE_KEY=" + key + " and HALF-AN-EMOJI "):]
+image = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aW1n"}}
 lines = [
-    {"type": "user", "message": {"role": "user", "content": prompt}},
-    {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "thinking", "thinking": "PRIVATE-THINKING"}]}},
-    {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Because the broker " + "r" * 1500 + " END-OF-REPLY"}]}},
-    {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "cat retries.log " + "c" * 400 + "TOOLIN-TAIL"}}]}},
-    {"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "o" * 400 + "TAIL-BEYOND-400" + "x" * 185}]}},
-    {"type": "user", "isMeta": True, "message": {"role": "user", "content": [{"type": "text", "text": "META-LINE"}]}},
-    {"type": "system", "content": "SYSTEM-LINE"},
+    ({"type": "file-history-snapshot", "messageId": "m0", "snapshot": {"trackedFileBackups": {}}, "isSnapshotUpdate": False}, None),
+    (line(1, "user", prompt, None), line(1, "user", said, None)),
+    (line(2, "assistant", [{"type": "thinking", "thinking": "the gateway limit", "signature": "c2ln"},
+                           {"type": "text", "text": "The gateway rate-limits a card after three calls a minute."}], u(1)), "same"),
+    (line(3, "assistant", [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "cat retries.log"}}], u(2)), "same"),
+    (line(4, "user", [{"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "text", "text": "retry 3: 429"}, image]}], u(3)),
+     line(4, "user", [{"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "text", "text": "retry 3: 429"},
+       {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "[binary: 3 bytes]"}}]}], u(3))),
+    (line(9, "user", "a line another session wrote", None, session="claude-elsewhere"), None),
+    ({"type": "summary", "summary": "Payment retries", "leafUuid": u(4)}, None),
+    (line(5, "assistant", [{"type": "text", "text": "Café \U0001F600: three is the gateway's limit."}], u(4)), "escaped"),
 ]
-with open(path, "w", encoding="utf-8") as f:
-    for l in lines:
-        f.write(json.dumps(l) + "\n")
+with open(path, "w", encoding="utf-8") as f, open(path + ".want", "w", encoding="utf-8") as w:
+    for got, want in lines:
+        f.write(dump(got, want == "escaped") + "\n")
+        if want is not None:
+            w.write(dump(want if isinstance(want, dict) else got, want == "escaped") + "\n")
+    whole = dump(u6)
+    f.write(whole[:len(whole) // 2])
+open(path + ".last", "w").write(u(5))
 PYTR
 }
 
-# The person's machine: a home with a Blueprint sign-in for the stub, and a
-# checkout connected to session s-42 on it, in an interactive Claude Code
-# (CLAUDE_CODE_ENTRYPOINT=cli; `claude -p` runs hooks with sdk-cli). Ambient
-# Blueprint and Claude state is scrubbed so the verdict is not a property of
-# who runs the suite, or of whether a headless lane runs it.
+# write_large <path> <session id> <kind>: a made-up transcript for the secret
+# check's pieces (concern C4), two conversation lines of the shape
+# write_transcript writes, with <path>.want (the key masked) and <path>.last.
+# /secret-check reads at most 1 MiB, so the hook checks the string values, joined
+# by newlines, in pieces: the first ends at character 892,928 of that text (109
+# blocks of 8,192 characters, the most under 900,000 JSON bytes) and the next
+# repeats the two blocks before that cut.
+#   big      1.5 million characters, then a Stripe key in the second line: it
+#            lies only in a later piece.
+#   pem      a 2,700-character private key (body lines PEMBODY001..) from 1,300
+#            characters before the first cut to past it, 12,000 characters
+#            after: no piece holds the whole key unless the pieces overlap.
+#   overlap  "set api_key=<Stripe key> in the env": generic-api-key's span ends
+#            inside the Stripe key's, so only the furthest end masks the whole
+#            key.
+write_large(){
+  python3 - "$1" "$2" "$3" "$CAP_STRIPE" <<'PYLG'
+import json, sys
+path, sid, kind, key = sys.argv[1:5]
+CUT = 109 * 8192
+def dump(o):
+    return json.dumps(o, ensure_ascii=False, separators=(",", ":"))
+def line(n, kind_, content, parent):
+    return {"parentUuid": parent, "isSidechain": False, "userType": "external", "cwd": "/home/ana/shop",
+            "sessionId": sid, "version": "2.1.337", "gitBranch": "feature/retries", "type": kind_,
+            "message": {"role": kind_, "content": content}, "uuid": "%s-u%d" % (sid, n),
+            "timestamp": "2026-12-05T10:%02d:00.000Z" % n}
+def walk(node, out):
+    for v in (node.values() if isinstance(node, dict) else node):
+        if isinstance(v, str):
+            out.append(v)
+        elif isinstance(v, (dict, list)):
+            walk(v, out)
+    return out
+reply = lambda text: line(2, "assistant", [{"type": "text", "text": text}], "%s-u1" % sid)
+if kind == "big":
+    lines = [line(1, "user", "x" * 1500000, None), reply("the key is " + key + " at the end")]
+    want = [lines[0], reply("the key is [redacted: stripe-access-token] at the end")]
+elif kind == "pem":
+    pem = "-----BEGIN PRIVATE KEY-----\n" + "".join("PEMBODY%03d" % i + "A" * 54 + "\n" for i in range(1, 41)) + "-----END PRIVATE KEY-----"
+    probe = line(1, "user", "@@HERE@@", None)
+    at = "\n".join(walk(probe, [])).index("@@HERE@@")
+    pad = "q" * (CUT - 1300 - at)
+    lines = [line(1, "user", pad + pem + "r" * 12000, None), reply("that key is the deploy key")]
+    text = "\n".join(s for l in lines for s in walk(l, []))
+    start = text.index(pem)
+    assert start < CUT < start + len(pem), (start, CUT, len(pem))
+    want = [line(1, "user", pad + "[redacted: private-key]" + "r" * 12000, None), lines[1]]
+else:
+    lines = [line(1, "user", "set api_key=" + key + " in the env", None), reply("done")]
+    want = [line(1, "user", "set [redacted: generic-api-key] in the env", None), lines[1]]
+open(path, "w", encoding="utf-8").write("".join(dump(l) + "\n" for l in lines))
+open(path + ".want", "w", encoding="utf-8").write("".join(dump(l) + "\n" for l in want))
+open(path + ".last", "w").write("%s-u2" % sid)
+PYLG
+}
+
+# cap_clone <dir> <origin url>: a git clone's worktree with that origin.
+cap_clone(){
+  rm -rf "$1"
+  mkdir -p "$1"
+  env -u GIT_DIR -u GIT_WORK_TREE git -C "$1" init -q
+  env -u GIT_DIR -u GIT_WORK_TREE git -C "$1" remote add origin "$2"
+}
+
+# The person's machine: a home where \`blueprint-pv4 login\` signed in to the stub
+# (its one host), and a clone of acme/shop whose origin is
+# git@github.com:acme/shop.git, in an interactive Claude Code
+# (CLAUDE_CODE_ENTRYPOINT=cli; \`claude -p\` runs hooks with sdk-cli), with no
+# capture setting of her own. Ambient Blueprint, Claude and git state is scrubbed
+# so the verdict is not a property of who runs the suite.
 capture_setup(){
   chome="$TMP/chome"; cwork="$TMP/cwork"
-  rm -rf "$chome" "$cwork"
-  mkdir -p "$chome/.config/blueprint" "$cwork/.git"
-  python3 - "$chome/.config/blueprint/credentials.json" "http://127.0.0.1:$CAPTURE_PORT" <<'PYCR'
-import json, sys
-rec = {"v": 1, "host": sys.argv[2], "token": "pv4k_test", "userId": "u1", "email": "a@b.c", "displayName": "A",
-       "expiresAt": "2099-01-01T00:00:00Z", "createdAt": "2026-10-26T00:00:00Z", "store": "file"}
-json.dump({"v": 1, "accounts": {sys.argv[2]: json.dumps(rec)}}, open(sys.argv[1], "w"))
-PYCR
-  printf '{"host":"http://127.0.0.1:%s","sessionId":"s-42","branchAtConnect":"main","connectedAt":"2026-10-26T00:00:00Z"}\n' \
-    "$CAPTURE_PORT" >"$cwork/.git/blueprint-connection.json"
-  write_transcript "$TMP/claude-7f3a.jsonl" plain
-  write_transcript "$TMP/claude-key.jsonl" key
+  rm -rf "$chome"
+  mkdir -p "$chome/.config/blueprint-pv4"
+  printf '{"hosts": {"http://127.0.0.1:%s": {"token": "pv4s_ana"}}}\n' "$CAPTURE_PORT" >"$chome/.config/blueprint-pv4/credentials.json"
+  cap_clone "$cwork" git@github.com:acme/shop.git
 }
 
 # cap_env NAME=VALUE... -- command...: the command in the person's environment.
 cap_env(){
-  set -- HOME="$chome" CLAUDE_PROJECT_DIR="$cwork" BLUEPRINT_CAPTURE_REPOSITORY=github.com/acme/shop \
-    CLAUDE_CODE_ENTRYPOINT=cli BLUEPRINT_CAPTURE_FOREGROUND=1 "$@"
-  env -u BLUEPRINT_ACCESS_TOKEN -u BLUEPRINT_HOST_URL -u BLUEPRINT_CAPTURE -u XDG_STATE_HOME \
-      -u CLAUDE_CONFIG_DIR -u GIT_DIR -u CLAUDE_CODE_ENTRYPOINT "$@"
+  set -- HOME="$chome" CLAUDE_PROJECT_DIR="$cwork" CLAUDE_CODE_ENTRYPOINT=cli BLUEPRINT_CAPTURE_FOREGROUND=1 "$@"
+  env -u BLUEPRINT_ACCESS_TOKEN -u BLUEPRINT_HOST_URL -u BLUEPRINT_CAPTURE -u BLUEPRINT_CAPTURE_REPOSITORY -u XDG_STATE_HOME \
+      -u CLAUDE_CONFIG_DIR -u GIT_DIR -u GIT_WORK_TREE -u CLAUDE_CODE_ENTRYPOINT "$@"
 }
 
-# capture_hook <event> <session id> <transcript> <stop_hook_active> [NAME=VALUE...]:
-# every script hooks.json declares for the event, under HOOK_SH, the payload on
-# stdin; stdout, stderr and status in $TMP (status 'missing' when none is declared).
+# capture_hook <event> <session id> <transcript> [NAME=VALUE...]: every script
+# hooks.json declares for the event, under HOOK_SH, the payload on stdin, the
+# request log emptied first; stdout, stderr and status in $TMP (status 'missing'
+# when none is declared), and whatever it printed added to $TMP/cprinted.
 capture_hook(){
-  ev=$1 sid=$2 tp=$3 active=$4
-  shift 4
+  ev=$1 sid=$2 tp=$3
+  shift 3
+  : >"$TMP/creq"; rm -f "$TMP/cupload"
   : >"$TMP/cout"; : >"$TMP/cerr"; cstatus=0
   cscripts=$( capture_args "$ev" )
   if [ -z "$cscripts" ]; then cstatus=missing; return; fi
   for cscript in $cscripts; do
-    printf '{"session_id":"%s","transcript_path":"%s","cwd":"%s","hook_event_name":"%s","stop_hook_active":%s,"reason":"prompt_input_exit"}' \
-      "$sid" "$tp" "$cwork" "$ev" "$active" |
+    printf '{"session_id":"%s","transcript_path":"%s","cwd":"%s","hook_event_name":"%s","stop_hook_active":false}' \
+      "$sid" "$tp" "$cwork" "$ev" |
       cap_env "$@" "$HOOK_SH" "$cscript" >>"$TMP/cout" 2>>"$TMP/cerr"
     crc=$?
     [ "$crc" -eq 0 ] || cstatus=$crc
   done
+  cat "$TMP/cout" "$TMP/cerr" >>"$TMP/cprinted"
 }
 
 # capture_send [NAME=VALUE...] -- [blueprint-send args...]
@@ -1094,923 +1225,413 @@ capture_send(){
   cenv=''
   while [ $# -gt 0 ] && [ "$1" != -- ]; do cenv="$cenv $1"; shift; done
   [ $# -gt 0 ] && shift
+  : >"$TMP/creq"; rm -f "$TMP/cupload"
   # shellcheck disable=SC2086
   cap_env $cenv "$HOOK_SH" "$SEND_BIN" "$@" >"$TMP/cout" 2>"$TMP/cerr" </dev/null
   cstatus=$?
 }
 
 creq_paths(){ python3 -c 'import json,sys; print(" ".join(json.loads(l)["path"] for l in open(sys.argv[1]) if l.strip()))' "$TMP/creq"; }
+# cap_outcome: the outcome the worker's last line in worker.log records.
+cap_outcome(){ python3 -c 'import json,sys; print(json.loads(open(sys.argv[1]).read().splitlines()[-1]).get("outcome", ""))' "$chome/.local/state/blueprint/capture/worker.log" 2>/dev/null; }
 
-if ! command -v python3 >/dev/null 2>&1; then
-  fail 'the capture cases need python3' 'python3 is missing on this machine'
+CAP_ASKED='/api/conversations/captured-repositories'
+CAP_PROGRESS='/api/conversations/capture-progress'
+CAP_SENDS='/secret-check /documents/upload-grant /bucket /api/conversations/capture-conversation'
+CAP_ALL="$CAP_ASKED $CAP_PROGRESS $CAP_SENDS"
+
+# cap_sent <transcript> <after> [repository] [conversation]: "ok" when the request
+# log holds one capture of the transcript's .want: every request as Bearer
+# pv4s_ana, the bucket given its .want byte for byte as text/plain, and a
+# CaptureConversation body naming the repository (github.com/acme/shop), the
+# conversation (the transcript's file name), the main thread (no thread), after,
+# last = its .last, lines = its line count, branch feature/retries, the grant's
+# object_url, the sha and size of the bytes; else what differs.
+cap_sent(){
+  python3 - "$TMP/creq" "$TMP/cupload" "$1" "$2" "${3:-github.com/acme/shop}" "${4:-$( basename "$1" .jsonl )}" <<'PYCS' 2>&1
+import hashlib, json, sys
+log, upload, tp, after, repository, conversation = sys.argv[1:7]
+reqs = [json.loads(l) for l in open(log) if l.strip()]
+want = open(tp + ".want", "rb").read()
+last = open(tp + ".last").read()
+bad = []
+try:
+    got = open(upload, "rb").read()
+except OSError:
+    got = None
+if got != want:
+    bad.append("uploaded %r, expected %r" % (got, want))
+auth = sorted({r["auth"] for r in reqs if r["path"] != "/bucket"})
+if auth != ["Bearer pv4s_ana"]:
+    bad.append("auth %r, expected ['Bearer pv4s_ana']" % auth)
+grant = [r["body"] for r in reqs if r["path"] == "/documents/upload-grant"]
+sha = hashlib.sha256(want).hexdigest()
+if grant != [{"sha": sha, "size": len(want), "type": "text/plain"}]:
+    bad.append("grant %r" % grant)
+bucket = [r for r in reqs if r["path"] == "/bucket"]
+if [(b["file_type"], b["checksum_ok"]) for b in bucket] != [("text/plain", True)]:
+    bad.append("bucket %r" % bucket)
+cap = [r["body"] for r in reqs if r["path"] == "/api/conversations/capture-conversation"]
+expect = {"repository": repository, "conversation": conversation, "last": last, "lines": want.count(b"\n"),
+          "branch": "feature/retries", "sha": sha, "size": len(want)}
+if len(cap) != 1:
+    bad.append("captures %r, expected one" % cap)
+else:
+    c = cap[0]
+    for k, v in expect.items():
+        if c.get(k) != v:
+            bad.append("%s = %r, expected %r" % (k, c.get(k), v))
+    if not str(c.get("url", "")).endswith("/bucket/acme/" + sha):
+        bad.append("url %r is not the grant's object_url" % c.get("url"))
+    if c.get("after", "") != after:
+        bad.append("after = %r, expected %r" % (c.get("after"), after))
+    if c.get("thread", "") != "":
+        bad.append("thread = %r, expected the main thread's (none)" % c.get("thread"))
+print("; ".join(bad) or "ok")
+PYCS
+}
+
+# cap_query <path>: the query of the first request to path, as JSON.
+cap_query(){ python3 -c 'import json,sys; print(json.dumps(next((json.loads(l).get("query") for l in open(sys.argv[1]) if l.strip() and json.loads(l)["path"] == sys.argv[2]), None), sort_keys=True))' "$TMP/creq" "$1"; }
+
+if ! command -v python3 >/dev/null 2>&1 || ! command -v git >/dev/null 2>&1; then
+  fail 'the capture cases need python3 and git' 'one is missing on this machine'
 else
   start_capture_server
   if [ -z "$CAPTURE_PORT" ]; then
     fail 'the capture stub server starts' 'no port'
   else
     capture_setup
+    : >"$TMP/cprinted"
 
-    # ── on no nothing leaves the machine (F28, the opt-in ask) ──
-    capture_hook Stop claude-7f3a "$TMP/claude-7f3a.jsonl" false
-    cout=$( cat "$TMP/cout" )
-    creason=$( printf '%s' "$cout" | python3 -c 'import json,sys
-try:
-    d = json.load(sys.stdin)
-    print(d.get("decision", ""), "|", d.get("reason", ""))
-except Exception:
-    print("NOT-JSON")' )
-    if [ "$cstatus" != 0 ]; then
-      fail 'ask (the default): the Stop hook blocks once to have the agent ask "Send this conversation to Blueprint'"'"'s memory?"' "exit status $cstatus, expected 0" "stderr: $( cat "$TMP/cerr" )"
-    else
-      cmiss=''
-      for w in 'block |' "Send this conversation to Blueprint's memory?" 'one-line summary' 'blueprint-send --consent --session-id claude-7f3a' 'when this session ends' 'If they say no, send nothing'; do
-        case $creason in *"$w"*) ;; *) cmiss="$cmiss [$w]" ;; esac
-      done
-      if [ -z "$cmiss" ]; then
-        pass 'ask (the default): the Stop hook blocks once to have the agent ask "Send this conversation to Blueprint'"'"'s memory?"'
-      else
-        fail 'ask (the default): the Stop hook blocks once to have the agent ask "Send this conversation to Blueprint'"'"'s memory?"' "missing:$cmiss" "stdout: [$cout]"
-      fi
-    fi
-    capture_hook Stop claude-7f3a "$TMP/claude-7f3a.jsonl" false
-    if [ "$cstatus" = 0 ] && [ ! -s "$TMP/cout" ]; then
-      pass 'ask: the next Stop of the same session asks nothing again'
-    else
-      fail 'ask: the next Stop of the same session asks nothing again' "exit $cstatus" "stdout: [$( cat "$TMP/cout" )]"
-    fi
-    # The person answered no: the agent runs nothing, and the session ends.
-    capture_hook SessionEnd claude-7f3a "$TMP/claude-7f3a.jsonl" false
+    # ── Ana joins acme/shop, a repository Blueprint captures. She has set nothing. (F1, F2, F11) ──
+    # At 10:02 she pastes a line of her .env file with a live Stripe key into a prompt.
+    write_transcript "$TMP/claude-ana.jsonl" claude-ana stripe
+    capture_hook Stop claude-ana "$TMP/claude-ana.jsonl"
     creqs=$( creq_paths )
-    if [ "$cstatus" = 0 ] && [ -z "$creqs" ] && [ ! -s "$TMP/cupload" ] && [ ! -s "$TMP/cout" ]; then
-      pass 'on no nothing leaves the machine: after the ask and the session end, Blueprint received no request'
+    if [ "$cstatus" = 0 ] && [ "$creqs" = "$CAP_ALL" ] && [ ! -s "$TMP/cout" ] && [ ! -s "$TMP/cerr" ]; then
+      pass 'Ana joins acme/shop, set nothing: her first Stop asks whether the repository is the organisation'"'"'s, where the thread stands, checks, takes the grant, uploads and captures, in that order, nobody asked'
     else
-      fail 'on no nothing leaves the machine: after the ask and the session end, Blueprint received no request' \
-        "exit $cstatus; expected requests: none; actual: [$creqs]" "stdout: [$( cat "$TMP/cout" )]"
+      fail 'Ana joins acme/shop, set nothing: her first Stop asks whether the repository is the organisation'"'"'s, where the thread stands, checks, takes the grant, uploads and captures, in that order, nobody asked' \
+        "exit $cstatus; requests [$creqs]" "expected [$CAP_ALL]" "stdout: [$( cat "$TMP/cout" )] stderr: [$( cat "$TMP/cerr" )]"
     fi
-
-    # ── on yes the whole conversation lands, at the session's end (F28, D64) ──
-    # The yes comes at the first Stop; the session goes on, and SessionEnd sends
-    # the transcript as it is then, every later turn included.
-    cp "$TMP/claude-7f3a.jsonl" "$TMP/claude-yes.jsonl"
-    : >"$TMP/creq"; rm -f "$TMP/cupload"
-    capture_hook Stop claude-yes "$TMP/claude-yes.jsonl" false
-    case $( cat "$TMP/cout" ) in *'"decision": "block"'*) cyask=asked ;; *) cyask=silent ;; esac
-    capture_send -- --consent --session-id claude-yes
-    cyes="$cstatus:$( creq_paths )"
-    printf '%s\n' '{"type": "user", "message": {"role": "user", "content": "LATER-TURN after the yes"}}' >>"$TMP/claude-yes.jsonl"
-    capture_hook Stop claude-yes "$TMP/claude-yes.jsonl" false
-    cyagain="$cstatus:$( cat "$TMP/cout" )"
-    capture_hook SessionEnd claude-yes "$TMP/claude-yes.jsonl" false
+    cq=$( cap_query "$CAP_ASKED" ) cp=$( cap_query "$CAP_PROGRESS" )
+    if [ "$cq" = '{"repository": "github.com/acme/shop"}' ] && [ "$cp" = '{"conversation": "claude-ana", "repository": "github.com/acme/shop"}' ]; then
+      pass 'Ana works in the company'"'"'s repository (origin git@github.com:acme/shop.git): Blueprint is asked about github.com/acme/shop, and where conversation claude-ana stands'
+    else
+      fail 'Ana works in the company'"'"'s repository (origin git@github.com:acme/shop.git): Blueprint is asked about github.com/acme/shop, and where conversation claude-ana stands' \
+        "repository question $cq" "progress $cp"
+    fi
+    cverdict=$( cap_sent "$TMP/claude-ana.jsonl" '' )
+    if [ "$cverdict" = ok ] && ! grep -q "$CAP_STRIPE" "$TMP/cupload" && grep -q '\[redacted: stripe-access-token\]' "$TMP/cupload"; then
+      pass 'the uploaded object is the session'"'"'s whole uuid lines as written, the Stripe key masked as [redacted: stripe-access-token] and the image a marker; the capture is the main thread of github.com/acme/shop, after blank, last its last line'"'"'s uuid'
+    else
+      fail 'the uploaded object is the session'"'"'s whole uuid lines as written, the Stripe key masked as [redacted: stripe-access-token] and the image a marker; the capture is the main thread of github.com/acme/shop, after blank, last its last line'"'"'s uuid' \
+        "$cverdict" "the key in the upload: $( grep -c "$CAP_STRIPE" "$TMP/cupload" 2>/dev/null )"
+    fi
+    ctext=$( python3 -c 'import json,sys; sys.stdout.buffer.write("".join(json.loads(l)["body"]["text"] for l in open(sys.argv[1]) if l.strip() and json.loads(l)["path"] == "/secret-check").encode("utf-8", "backslashreplace"))' "$TMP/creq" )
+    case $ctext in
+      *"$CAP_STRIPE"*'retry 3: 429'*'three is the gateway'*) cchecked=1 ;;
+      *) cchecked=0 ;;
+    esac
+    case $ctext in *aW1n*|*'a line another session wrote'*) cchecked=0 ;; esac
+    if [ "$cchecked" = 1 ]; then
+      pass 'the secret check is given every string value of the lines it sends, and neither the image'"'"'s bytes nor another session'"'"'s line'
+    else
+      fail 'the secret check is given every string value of the lines it sends, and neither the image'"'"'s bytes nor another session'"'"'s line' "text: [$( printf '%.600s' "$ctext" )]"
+    fi
+    coutcome=$( cap_outcome )
+    case $coutcome in
+      'sent 5 lines'*'1 secret masked'*) pass 'the worker'"'"'s status line says what it sent and that a secret was masked' ;;
+      *) fail 'the worker'"'"'s status line says what it sent and that a secret was masked' "outcome: [$coutcome]" ;;
+    esac
+    # She keeps working: every later turn is captured, from where the thread stands.
+    write_transcript "$TMP/claude-ana.jsonl" claude-ana later
+    capture_hook Stop claude-ana "$TMP/claude-ana.jsonl"
     creqs=$( creq_paths )
-    cexpect='/secret-check /documents/upload-grant /bucket /api/conversations/capture-conversation'
-    if [ "$cyask" = asked ] && [ "$cyes" = '0:' ] && [ "$cyagain" = '0:' ] && [ "$cstatus" = 0 ] && [ "$creqs" = "$cexpect" ] \
-       && grep -q 'END-OF-PROMPT' "$TMP/cupload" 2>/dev/null && grep -q 'LATER-TURN after the yes' "$TMP/cupload" 2>/dev/null; then
-      pass 'on yes the conversation lands: the yes is remembered (nothing sent yet), and the session end sends the whole transcript, later turns included'
+    cverdict=$( cap_sent "$TMP/claude-ana.jsonl" claude-ana-u5 )
+    if [ "$cstatus" = 0 ] && [ "$creqs" = "$CAP_PROGRESS $CAP_SENDS" ] && [ "$cverdict" = ok ]; then
+      pass 'Ana keeps working: her next turn is captured after line claude-ana-u5, the half line now whole, and Blueprint is not asked about the repository again this session'
     else
-      fail 'on yes the conversation lands: the yes is remembered (nothing sent yet), and the session end sends the whole transcript, later turns included' \
-        "ask [$cyask]; consent exit:requests [$cyes] (expected 0:); next Stop [$cyagain]; end exit $cstatus; requests [$creqs] (expected [$cexpect]); later turn sent: $( grep -c 'LATER-TURN' "$TMP/cupload" 2>/dev/null )" \
-        "stdout: [$( cat "$TMP/cout" )] stderr: [$( cat "$TMP/cerr" )]"
+      fail 'Ana keeps working: her next turn is captured after line claude-ana-u5, the half line now whole, and Blueprint is not asked about the repository again this session' \
+        "requests [$creqs], expected [$CAP_PROGRESS $CAP_SENDS]" "$cverdict"
     fi
-
-    # ── headless and unattended runs are never asked (F2): the ask would replace
-    # the run's final answer. `claude -p` and the SDKs run hooks with
-    # CLAUDE_CODE_ENTRYPOINT sdk-*; a lane holds .work/lane.yaml; a Steward
-    # design run is a <repo>.blueprint-worktrees/<id> checkout. Each is followed
-    # by the same session, interactive, which is asked: the skip is the only
-    # reason it was silent. ──
-    : >"$TMP/creq"
-    chead=''
-    for cep in sdk-cli sdk-ts sdk-py claude-code-github-action; do
-      capture_hook Stop "claude-$cep" "$TMP/claude-7f3a.jsonl" false CLAUDE_CODE_ENTRYPOINT=$cep
-      chead="$chead $cep=$cstatus:$( wc -c <"$TMP/cout" | tr -d ' ' )"
-      capture_hook Stop "claude-$cep" "$TMP/claude-7f3a.jsonl" false
-      case $( cat "$TMP/cout" ) in *'"decision": "block"'*) chead="$chead/then-asked" ;; *) chead="$chead/then-silent" ;; esac
-    done
-    mkdir -p "$cwork/.work"; : >"$cwork/.work/lane.yaml"
-    capture_hook Stop claude-lane "$TMP/claude-7f3a.jsonl" false
-    chead="$chead lane=$cstatus:$( wc -c <"$TMP/cout" | tr -d ' ' )"
-    rm -rf "$cwork/.work"
-    capture_hook Stop claude-lane "$TMP/claude-7f3a.jsonl" false
-    case $( cat "$TMP/cout" ) in *'"decision": "block"'*) chead="$chead/then-asked" ;; *) chead="$chead/then-silent" ;; esac
-    cstew="$TMP/shop.blueprint-worktrees/s-9"
-    mkdir -p "$cstew/.git"; cp "$cwork/.git/blueprint-connection.json" "$cstew/.git/"
-    capture_hook Stop claude-steward "$TMP/claude-7f3a.jsonl" false CLAUDE_PROJECT_DIR="$cstew"
-    chead="$chead steward=$cstatus:$( wc -c <"$TMP/cout" | tr -d ' ' )"
-    mv "$cstew" "$TMP/shop-s-9"
-    capture_hook Stop claude-steward "$TMP/claude-7f3a.jsonl" false CLAUDE_PROJECT_DIR="$TMP/shop-s-9"
-    case $( cat "$TMP/cout" ) in *'"decision": "block"'*) chead="$chead/then-asked" ;; *) chead="$chead/then-silent" ;; esac
-    cwant=' sdk-cli=0:0/then-asked sdk-ts=0:0/then-asked sdk-py=0:0/then-asked claude-code-github-action=0:0/then-asked lane=0:0/then-asked steward=0:0/then-asked'
-    if [ "$chead" = "$cwant" ] && [ -z "$( creq_paths )" ]; then
-      pass 'ask: claude -p and the SDKs, a lane and a Steward design run are not asked (the ask would replace their answer); the same session interactive is'
-    else
-      fail 'ask: claude -p and the SDKs, a lane and a Steward design run are not asked (the ask would replace their answer); the same session interactive is' \
-        "expected [$cwant]" "actual   [$chead]; requests [$( creq_paths )]"
-    fi
-
-    capture_hook Stop claude-other "$TMP/claude-7f3a.jsonl" true
-    if [ "$cstatus" = 0 ] && [ ! -s "$TMP/cout" ]; then
-      pass 'ask: a Stop already continuing from a Stop hook asks nothing (no loop)'
-    else
-      fail 'ask: a Stop already continuing from a Stop hook asks nothing (no loop)' "exit $cstatus" "stdout: [$( cat "$TMP/cout" )]"
-    fi
-
-    # ── off, and a repository that has not opted in ──
-    capture_hook Stop claude-off "$TMP/claude-7f3a.jsonl" false BLUEPRINT_CAPTURE=off
-    coff1="$cstatus:$( cat "$TMP/cout" )"
-    capture_hook SessionEnd claude-off "$TMP/claude-7f3a.jsonl" false BLUEPRINT_CAPTURE=off
-    coff2="$cstatus:$( cat "$TMP/cout" )"
-    capture_hook SessionEnd claude-noopt "$TMP/claude-7f3a.jsonl" false BLUEPRINT_CAPTURE=always BLUEPRINT_CAPTURE_REPOSITORY=
-    coff3="$cstatus:$( cat "$TMP/cout" )"
+    capture_hook Stop claude-ana "$TMP/claude-ana.jsonl"
     creqs=$( creq_paths )
-    if [ "$coff1|$coff2|$coff3" = '0:|0:|0:' ] && [ -z "$creqs" ]; then
-      pass 'off, or a repository whose settings do not opt in: silent, exit 0, no request'
+    if [ "$cstatus" = 0 ] && [ "$creqs" = "$CAP_PROGRESS" ]; then
+      pass 'a Stop with nothing new asks where the thread stands and sends nothing'
     else
-      fail 'off, or a repository whose settings do not opt in: silent, exit 0, no request' "got [$coff1|$coff2|$coff3], requests [$creqs]"
+      fail 'a Stop with nothing new asks where the thread stands and sends nothing' "requests [$creqs], expected [$CAP_PROGRESS]"
     fi
 
-    # ── always: the session's end sends it, the secret check first ──
-    capture_hook SessionEnd claude-7f3a "$TMP/claude-7f3a.jsonl" false BLUEPRINT_CAPTURE=always
-    creqs=$( creq_paths )
-    cexpect='/secret-check /documents/upload-grant /bucket /api/conversations/capture-conversation'
-    if [ "$cstatus" = 0 ] && [ "$creqs" = "$cexpect" ]; then
-      pass 'always: at the session end the hook checks for secrets, takes the grant, uploads, then captures, in that order'
-    else
-      fail 'always: at the session end the hook checks for secrets, takes the grant, uploads, then captures, in that order' \
-        "exit $cstatus; expected [$cexpect]; actual [$creqs]" "stderr: $( cat "$TMP/cerr" )"
-    fi
-    cverdict=$( python3 - "$TMP/creq" "$TMP/cupload" <<'PYCV'
-import base64, hashlib, json, sys
-reqs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
-by = {r["path"]: r for r in reqs}
-bad = []
-try:
-    data = open(sys.argv[2], "rb").read()
-except OSError:
-    data = b""
-sha = hashlib.sha256(data).hexdigest()
-g = by.get("/documents/upload-grant", {}).get("body", {})
-if g != {"sha": sha, "size": len(data), "type": "text/plain"}:
-    bad.append("grant body %r, expected sha/size/type of the upload and no session" % g)
-b = by.get("/bucket", {})
-if not b.get("checksum_ok"):
-    bad.append("upload checksum not the bytes' SHA-256: %r" % b.get("fields"))
-c = by.get("/api/conversations/capture-conversation", {}).get("body", {})
-want = {"repository": "github.com/acme/shop", "conversation": "claude-7f3a", "sha": sha, "size": len(data),
-        "session": "s-42"}
-for k, v in want.items():
-    if c.get(k) != v:
-        bad.append("capture %s = %r, expected %r" % (k, c.get(k), v))
-if not str(c.get("url", "")).endswith("/bucket/acme/" + sha):
-    bad.append("capture url %r is not the grant's object_url" % c.get("url"))
-for r in reqs:
-    if r["path"] != "/bucket" and r["auth"] != "Bearer pv4k_test":
-        bad.append("%s sent Authorization %r" % (r["path"], r["auth"]))
-print("; ".join(bad) or "ok")
-PYCV
-)
-    if [ "$cverdict" = ok ]; then
-      pass 'always: the grant names the sha, size and text/plain; the bucket gets its checksum; the capture names repository, conversation, url, sha, size and the connected session'
-    else
-      fail 'always: the grant names the sha, size and text/plain; the bucket gets its checksum; the capture names repository, conversation, url, sha, size and the connected session' "$cverdict"
-    fi
-    cbody=$( python3 - "$TMP/cupload" <<'PYCB'
-import sys
-try:
-    t = open(sys.argv[1], encoding="utf-8").read()
-except OSError:
-    print("nothing was uploaded")
-    sys.exit()
-bad = []
-prompt = "Why do retries stop at three? " + "p" * 1500 + " END-OF-PROMPT"
-reply = "Because the broker " + "r" * 1500 + " END-OF-REPLY"
-if prompt not in t: bad.append("the prompt is not there in full")
-if reply not in t: bad.append("the reply is not there in full")
-if "o" * 400 not in t: bad.append("the tool output's first 400 characters are not there")
-if "TAIL-BEYOND-400" in t: bad.append("the tool output past 400 characters was sent")
-if "tool call Bash: " not in t: bad.append("the tool call is not there")
-if "TOOLIN-TAIL" in t: bad.append("the tool call's input past 400 characters was sent")
-for w in ("PRIVATE-THINKING", "META-LINE", "SYSTEM-LINE"):
-    if w in t: bad.append(w + " was sent")
-print("; ".join(bad) or "ok")
-PYCB
-)
-    if [ "$cbody" = ok ]; then
-      pass 'what is sent: prompts and replies in full, tool output cut to 400 characters, no thinking, meta or system lines'
-    else
-      fail 'what is sent: prompts and replies in full, tool output cut to 400 characters, no thinking, meta or system lines' "$cbody"
-    fi
-
-    # ── a pasted key (F17): the hook blocks with 'This looks like a secret' ──
-    : >"$TMP/creq"; rm -f "$TMP/cupload"
-    capture_hook SessionEnd claude-key "$TMP/claude-key.jsonl" false BLUEPRINT_CAPTURE=always
-    creqs=$( creq_paths ); cerr=$( cat "$TMP/cerr" )
-    clines=$( printf '%s\n' "$cerr" | grep -c . )
-    case $cerr in *'This looks like a secret'*'The next session in this repository raises it.'*) csaid=1 ;; *) csaid=0 ;; esac
-    if [ "$cstatus" = 0 ] && [ "$creqs" = /secret-check ] && [ "$csaid" = 1 ] && [ "$clines" = 1 ]; then
-      pass 'a pasted key, always: nothing but the secret check is sent, and one line says "This looks like a secret"'
-    else
-      fail 'a pasted key, always: nothing but the secret check is sent, and one line says "This looks like a secret"' \
-        "exit $cstatus; expected requests [/secret-check]; actual [$creqs]; stderr lines $clines" "stderr: [$cerr]"
-    fi
-
-    # The person is not there at SessionEnd: the next session in this
-    # repository raises the found secret, once, so they can redact, edit or send
-    # anyway (F17, D64). A headless run or a person with capture off keeps it
-    # for later; another repository's session is not told.
-    cpend=''
-    capture_hook SessionStart claude-next "$TMP/claude-key.jsonl" false CLAUDE_CODE_ENTRYPOINT=sdk-cli
-    cpend="$cpend headless=$cstatus:$( wc -c <"$TMP/cout" | tr -d ' ' )"
-    capture_hook SessionStart claude-next "$TMP/claude-key.jsonl" false BLUEPRINT_CAPTURE=off
-    cpend="$cpend off=$cstatus:$( wc -c <"$TMP/cout" | tr -d ' ' )"
-    capture_hook SessionStart claude-next "$TMP/claude-key.jsonl" false BLUEPRINT_CAPTURE_REPOSITORY=github.com/acme/other
-    cpend="$cpend other=$cstatus:$( wc -c <"$TMP/cout" | tr -d ' ' )"
-    capture_hook SessionStart claude-next "$TMP/claude-key.jsonl" false
-    cout=$( cat "$TMP/cout" )
-    cmiss=''
-    for w in 'This looks like a secret' 'claude-key' 'github-pat' "blueprint-send --transcript $TMP/claude-key.jsonl --redact" '--text' '--anyway'; do
-      case $cout in *"$w"*) ;; *) cmiss="$cmiss [$w]" ;; esac
-    done
-    case $cout in *"$CAP_KEY"*) cmiss="$cmiss [it prints the key itself]" ;; esac
-    capture_hook SessionStart claude-after "$TMP/claude-key.jsonl" false
-    cpend="$cpend again=$cstatus:$( wc -c <"$TMP/cout" | tr -d ' ' )"
-    if [ "$cpend" = ' headless=0:0 off=0:0 other=0:0 again=0:0' ] && [ -z "$cmiss" ] && [ "$( creq_paths )" = /secret-check ]; then
-      pass 'a pasted key, always: the next session in the repository raises it once, with redact, edit or send anyway (not headless, not off, not another repository)'
-    else
-      fail 'a pasted key, always: the next session in the repository raises it once, with redact, edit or send anyway (not headless, not off, not another repository)' \
-        "silent runs [$cpend] (expected [ headless=0:0 off=0:0 other=0:0 again=0:0]); missing in the raise:$cmiss; requests [$( creq_paths )]" "stdout: [$cout]"
-    fi
-
-    : >"$TMP/creq"; rm -f "$TMP/cupload"
-    capture_send -- --transcript "$TMP/claude-key.jsonl"
-    creqs=$( creq_paths ); cout=$( cat "$TMP/cout" )
-    cmiss=''
-    for w in 'This looks like a secret' 'Redact and send' '--redact' 'Edit' '--text' 'Send anyway' '--anyway' 'cannot be erased'; do
-      case $cout in *"$w"*) ;; *) cmiss="$cmiss [$w]" ;; esac
-    done
-    case $cout in *"$CAP_KEY"*) cmiss="$cmiss [the warning prints the key itself]" ;; esac
-    if [ "$cstatus" = 3 ] && [ "$creqs" = /secret-check ] && [ -z "$cmiss" ]; then
-      pass 'a pasted key, blueprint-send: it blocks (exit 3) with "This looks like a secret" and offers redact, edit or send anyway'
-    else
-      fail 'a pasted key, blueprint-send: it blocks (exit 3) with "This looks like a secret" and offers redact, edit or send anyway' \
-        "exit $cstatus (expected 3); requests [$creqs] (expected [/secret-check]); missing:$cmiss" "stdout: [$cout]"
-    fi
-
-    : >"$TMP/creq"; rm -f "$TMP/cupload"
-    capture_send -- --transcript "$TMP/claude-key.jsonl" --redact
-    # The route counts in UTF-16 units, so the emoji before the key moves the
-    # span one unit past a code-point count: the marker lands exactly on the key.
-    if [ "$cstatus" = 0 ] && [ -s "$TMP/cupload" ] && ! grep -q "$CAP_KEY" "$TMP/cupload" \
-       && grep -q 'my token 😀 is \[redacted: github-pat\] — Why' "$TMP/cupload" && grep -q 'END-OF-PROMPT' "$TMP/cupload"; then
-      pass 'redact and send: the key is replaced by a marker and the rest is sent'
-    else
-      fail 'redact and send: the key is replaced by a marker and the rest is sent' "exit $cstatus" "stdout: [$( cat "$TMP/cout" )] stderr: [$( cat "$TMP/cerr" )]"
-    fi
-
-    # Its own conversation: the one above was redacted, a choice a later one
-    # never re-decides.
-    cp "$TMP/claude-key.jsonl" "$TMP/claude-key-anyway.jsonl"
-    : >"$TMP/creq"; rm -f "$TMP/cupload"
-    capture_send -- --transcript "$TMP/claude-key-anyway.jsonl" --anyway
-    if [ "$cstatus" = 0 ] && grep -q "$CAP_KEY" "$TMP/cupload" 2>/dev/null; then
-      pass 'send anyway: the text goes as it is'
-    else
-      fail 'send anyway: the text goes as it is' "exit $cstatus" "stdout: [$( cat "$TMP/cout" )] stderr: [$( cat "$TMP/cerr" )]"
-    fi
-
-    # A tool output is never cut inside a private key. `cat ~/.ssh/id_ed25519`
-    # prints a 432-character file: cut at 400 it would keep the whole body and
-    # drop the END line the private-key rule closes on, so nothing would match
-    # and the key would go. A synthetic PEM of that shape (never a real key),
-    # nothing after it; its body lines are KEYBODY1..KEYBODY5 and KEYB6.
-    python3 - "$TMP/claude-sshkey.jsonl" <<'PYSSH'
-import json, sys
-body = ["KEYBODY%d" % i + "A" * 62 for i in range(1, 6)] + ["KEYB6A"]
-pem = "-----BEGIN OPENSSH PRIVATE KEY-----\n" + "".join(l + "\n" for l in body) + "-----END OPENSSH PRIVATE KEY-----\n"
-assert len(pem) == 432, len(pem)
-lines = [
-    {"type": "user", "message": {"role": "user", "content": "which key does this box use?"}},
-    {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "t9", "name": "Bash", "input": {"command": "cat ~/.ssh/id_ed25519"}}]}},
-    {"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t9", "content": pem}]}},
-]
-with open(sys.argv[1], "w", encoding="utf-8") as f:
-    for l in lines:
-        f.write(json.dumps(l) + "\n")
-PYSSH
-    : >"$TMP/creq"; rm -f "$TMP/cupload"
-    capture_send -- --transcript "$TMP/claude-sshkey.jsonl"
-    creqs=$( creq_paths ); cout=$( cat "$TMP/cout" )
-    case $cout in *'This looks like a secret: 3 matches of private-key, private-key-open, private-key-whole, '*) csaid=1 ;; *) csaid=0 ;; esac
-    if [ "$cstatus" = 3 ] && [ "$creqs" = /secret-check ] && [ ! -e "$TMP/cupload" ] && [ "$csaid" = 1 ]; then
-      pass 'a tool output that is a whole private key file (432 characters) is not cut inside the key: the send blocks'
-    else
-      fail 'a tool output that is a whole private key file (432 characters) is not cut inside the key: the send blocks' \
-        "exit $cstatus (expected 3); requests [$creqs] (expected [/secret-check]); uploaded: $( [ -e "$TMP/cupload" ] && echo "yes, key body lines $( grep -c 'KEYBODY\|KEYB6' "$TMP/cupload" )" || echo no ) (expected no)" \
-        "stdout: [$cout]"
-    fi
-    : >"$TMP/creq"; rm -f "$TMP/cupload"
-    capture_send -- --transcript "$TMP/claude-sshkey.jsonl" --redact
-    if [ "$cstatus" = 0 ] && grep -q 'tool output: \[redacted: private-key-open\]' "$TMP/cupload" 2>/dev/null \
-       && ! grep -q 'KEYBODY\|KEYB6' "$TMP/cupload" && grep -q 'which key does this box use?' "$TMP/cupload"; then
-      pass 'redact and send: the private key a tool printed is replaced by a marker, no line of its body sent'
-    else
-      fail 'redact and send: the private key a tool printed is replaced by a marker, no line of its body sent' \
-        "exit $cstatus (expected 0); private-key-open marker: $( grep -c 'redacted: private-key-open' "$TMP/cupload" 2>/dev/null ) (expected 1); key body lines sent: $( grep -c 'KEYBODY\|KEYB6' "$TMP/cupload" 2>/dev/null ) (expected 0)" \
-        "stdout: [$( cat "$TMP/cout" )]"
-    fi
-
-    # Only a private key's header keeps the rest: a public PEM block (a
-    # certificate) in a 600-character tool output is cut at 400 as any other.
-    python3 - "$TMP/claude-cert.jsonl" <<'PYCERT'
-import json, sys
-out = "-----BEGIN CERTIFICATE-----\n" + "M" * 372 + "CERT-BEYOND-400" + "N" * 185 + "\n-----END CERTIFICATE-----\n"
-with open(sys.argv[1], "w", encoding="utf-8") as f:
-    f.write(json.dumps({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t8", "content": out}]}}) + "\n")
-PYCERT
-    : >"$TMP/creq"; rm -f "$TMP/cupload"
-    capture_send -- --transcript "$TMP/claude-cert.jsonl"
-    if [ "$cstatus" = 0 ] && grep -q "tool output: -----BEGIN CERTIFICATE-----" "$TMP/cupload" 2>/dev/null \
-       && grep -qx "M* \[cut: 227 more characters\]" "$TMP/cupload" && ! grep -q 'CERT-BEYOND-400' "$TMP/cupload"; then
-      pass 'a tool output with no private key header is still cut at 400 characters'
-    else
-      fail 'a tool output with no private key header is still cut at 400 characters' \
-        "exit $cstatus (expected 0); past 400 sent: $( grep -c 'CERT-BEYOND-400' "$TMP/cupload" 2>/dev/null ) (expected 0)" \
-        "upload: [$( cat "$TMP/cupload" 2>/dev/null )]"
-    fi
-
-    # Where the cut falls around keys, read from the text the secret check
-    # gets: a short key inside the first 400 characters leaves the cut at 400
-    # (WITHIN-400 kept, PAST-400 not), and a key whose header lies past the cut
-    # is cut away (LATEKEY); a key with no END line moves the cut back to its
-    # header's start, so nothing of it is kept (NOEND-TAIL, 543 characters
-    # cut), nor of an EC key's scalar whose header starts at 360 with 10
-    # characters left before 400 (ECSCALAR, 226 characters cut); of two keys
-    # back to back, the
-    # first crossing the cut is kept through its END line (FIRSTKEY5) and the
-    # second, whose header then lies past the cut, is cut away whole (SECONDKEY)
-    # with the 532 characters after; a header named in prose, without its
-    # closing dashes, leaves the cut at 400 though an END line follows
-    # (PROSE-TAIL); a lowercase key is kept through its END line (lckey5) and
-    # nothing after it (LC-AFTER); a header with no END line of its own,
-    # another key's header before the next END line, moves the cut back to
-    # its start though a public key block (KEY----- markers) and that later
-    # key follow: nothing of it (PARTIAL01), of the text between (MIDDLE-TEXT)
-    # nor of the later key (UNCLOSEDK) is kept, 3246 characters cut; and an
-    # unclosed header at 100 before a complete key whose header starts at 300
-    # moves the cut back to 100: the complete key goes with it, whole
-    # (UNCLOSEDHEAD, SECONDCOMPLETE, 644 characters cut); a 150-character
-    # output, under 400, whose header at 50 has no END line is cut there too
-    # (SHORTBODY, 100 characters cut).
-    python3 - "$TMP/claude-keycuts.jsonl" <<'PYKC'
-import json, sys
-def key(word):
-    return ("-----BEGIN OPENSSH PRIVATE KEY-----\n" + "".join(word + "%d" % i + "A" * (70 - len(word) - 1) + "\n" for i in range(1, 6))
-            + "KEYB6A\n-----END OPENSSH PRIVATE KEY-----\n")
-small = "-----BEGIN EC PRIVATE KEY-----\n" + "E" * 64 + "\n-----END EC PRIVATE KEY-----\n"
-a = small + "w" * (400 - len(small) - len("WITHIN-400")) + "WITHIN-400" + "PAST-400 " + "v" * 50 + "\n" + key("LATEKEY")
-b = "-----BEGIN OPENSSH PRIVATE KEY-----\n" + ("N" * 70 + "\n") * 7 + "NOEND-TAIL"
-c = key("FIRSTKEY") + key("SECONDKEY") + "AFTER-KEYS" + "z" * 89
-d = "docs/keys.md:3: keys start with -----BEGIN OPENSSH PRIVATE KEY\n" + "p" * 400 + "PROSE-TAIL\n-----END OPENSSH PRIVATE KEY-----\n"
-e = key("lckey").lower() + "LC-AFTER" + "y" * 40
-partial = "-----BEGIN RSA PRIVATE KEY-----\n" + "".join("PARTIAL%02d" % i + "Q" * 55 + "\n" for i in range(1, 6))
-g = partial + "-----BEGIN PUBLIC KEY-----\nMFkw\n-----END PUBLIC KEY-----\n" + "MIDDLE-TEXT " * 200 + key("UNCLOSEDK")
-h = "j" * 360 + "-----BEGIN EC PRIVATE KEY-----\n" + "".join("ECSCALAR%d" % i + "Z" * 55 + "\n" for i in range(1, 4))
-i2 = "u" * 100 + "-----BEGIN RSA PRIVATE KEY-----\n" + "UNCLOSEDHEAD" + "Q" * 55 + "\n" + "s" * 100 + key("SECONDCOMPLETE") + "AFTER-SECOND"
-k = "k" * 50 + "-----BEGIN DSA PRIVATE KEY-----\n" + "SHORTBODY" + "D" * 59
-assert len(key("X")) == 432 and len(b) == 543 and len(k) == 150 and e.startswith("-----begin openssh private key-----")
-assert g.index("MIDDLE-TEXT") > 400 and len(g) == 3246
-assert h.index("-----BEGIN EC") == 360 and len(h) == 586
-assert i2.index("-----BEGIN RSA") == 100 and i2.index("-----BEGIN OPENSSH") == 300 and i2.index("-----END OPENSSH") > 400 and len(i2) == 744
-with open(sys.argv[1], "w", encoding="utf-8") as f:
-    for i, out in enumerate((a, b, c, d, e, g, h, i2, k)):
-        f.write(json.dumps({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "k%d" % i, "content": out}]}}) + "\n")
-PYKC
-    : >"$TMP/creq"; rm -f "$TMP/cupload"
-    capture_send -- --transcript "$TMP/claude-keycuts.jsonl"
-    ccuts=$( python3 - "$TMP/creq" <<'PYKV'
-import json, sys
-t = "".join(json.loads(l)["body"]["text"] for l in open(sys.argv[1]) if l.strip() and json.loads(l)["path"] == "/secret-check")
-if not t: print("the secret check got no text"); sys.exit()
-bad = []
-if "WITHIN-400" not in t: bad.append("a short key inside the first 400 characters moved the cut before 400")
-if "PAST-400" in t: bad.append("text past 400 after a short key was kept")
-if "LATEKEY" in t: bad.append("a key whose header lies past the cut was kept")
-if "NOEND-TAIL" in t or "NNNN" in t or "tool output:  [cut: 543 more characters]" not in t: bad.append("a key with no END line was not cut at its header's start")
-if "ECSCALAR" in t or "jjj [cut: 226 more characters]" not in t: bad.append("an EC key with no END line, its header at 360, was not cut at the header's start (%d ECSCALAR)" % t.count("ECSCALAR"))
-if "FIRSTKEY5" not in t: bad.append("the first of two back-to-back keys was cut inside")
-if "SECONDKEY" in t or "-----END OPENSSH PRIVATE KEY----- [cut: 532 more characters]" not in t:
-    bad.append("two back-to-back keys were not cut at the first's END line")
-if "PROSE-TAIL" in t: bad.append("a header named in prose, without its closing dashes, moved the cut")
-if "lckey5" not in t or "LC-AFTER" in t or "-----end openssh private key----- [cut: 49 more characters]" not in t:
-    bad.append("a lowercase key was not cut at its END line")
-if "PARTIAL01" in t or "MIDDLE-TEXT" in t or "UNCLOSEDK" in t or "tool output:  [cut: 3246 more characters]" not in t:
-    bad.append("a header with no END line of its own, another key's header before the next END line, was not cut at its start (PARTIAL01 %d, MIDDLE-TEXT %d, UNCLOSEDK %d)" % (t.count("PARTIAL01"), t.count("MIDDLE-TEXT"), t.count("UNCLOSEDK")))
-if "UNCLOSEDHEAD" in t or "SECONDCOMPLETE" in t or "uuu [cut: 644 more characters]" not in t:
-    bad.append("an unclosed header at 100 before a complete key at 300 was not cut at 100 (UNCLOSEDHEAD %d, SECONDCOMPLETE %d)" % (t.count("UNCLOSEDHEAD"), t.count("SECONDCOMPLETE")))
-if "SHORTBODY" in t or "kkk [cut: 100 more characters]" not in t:
-    bad.append("a 150-character output with an unclosed header at 50 was not cut at the header (%d SHORTBODY)" % t.count("SHORTBODY"))
-print("; ".join(bad) or "ok")
-PYKV
-)
-    if [ "$ccuts" = ok ]; then
-      pass 'the cut around keys: a short key leaves it at 400, a key past it is cut away, a key with no END line is cut at its header, back-to-back keys are cut between them, a prose header leaves it at 400, a lowercase key is kept to its END line, an unclosed header before another key is cut at its start, an output under 400 is cut at its unclosed header'
-    else
-      fail 'the cut around keys: a short key leaves it at 400, a key past it is cut away, a key with no END line is cut at its header, back-to-back keys are cut between them, a prose header leaves it at 400, a lowercase key is kept to its END line, an unclosed header before another key is cut at its start, an output under 400 is cut at its unclosed header' "$ccuts"
-    fi
-
-    # A tool call's input is one line of JSON (its newlines escaped), so the
-    # cut after a key ends at the key's END marker, not at a newline: a Write
-    # of a key followed by 14 KB of other content keeps nothing past the
-    # marker (TRAILING-CONTENT), so --redact never sends that content whole.
-    python3 - "$TMP/claude-writekey.jsonl" <<'PYWK'
-import json, sys
-pem = "-----BEGIN OPENSSH PRIVATE KEY-----\n" + "".join("WKEYBODY%d" % i + "A" * 61 + "\n" for i in range(1, 6)) + "-----END OPENSSH PRIVATE KEY-----\n"
-inp = {"file_path": "/repo/fixtures/deploy_key", "content": pem + "TRAILING-CONTENT " * 840}
-with open(sys.argv[1], "w", encoding="utf-8") as f:
-    f.write(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "w1", "name": "Write", "input": inp}]}}) + "\n")
-PYWK
-    : >"$TMP/creq"; rm -f "$TMP/cupload"
-    capture_send -- --transcript "$TMP/claude-writekey.jsonl"
-    cwk=$( python3 - "$TMP/creq" <<'PYWV'
-import json, re, sys
-t = "".join(json.loads(l)["body"]["text"] for l in open(sys.argv[1]) if l.strip() and json.loads(l)["path"] == "/secret-check")
-if not t: print("the secret check got no text"); sys.exit()
-bad = []
-if "WKEYBODY5" not in t: bad.append("the key was cut inside")
-if not re.search(r"-----END OPENSSH PRIVATE KEY----- \[cut: \d+ more characters\]", t): bad.append("the cut is not at the key's END marker")
-n = t.count("TRAILING-CONTENT")
-if n: bad.append("%d characters past the END marker kept (%d TRAILING-CONTENT)" % (len(t.split("PRIVATE KEY-----")[-1].split(" [cut:")[0]), n))
-print("; ".join(bad) or "ok")
-PYWV
-)
-    if [ "$cwk" = ok ] && [ "$cstatus" = 3 ]; then
-      pass 'a tool call that writes a key and more is cut at the key'"'"'s END marker: nothing past it goes to the secret check'
-    else
-      fail 'a tool call that writes a key and more is cut at the key'"'"'s END marker: nothing past it goes to the secret check' "$cwk; exit $cstatus (expected 3)"
-    fi
-
-    printf 'user: my token is %s\n' "$CAP_KEY" >"$TMP/cedit-still.txt"
-    printf 'user: my token is [removed by hand]\n' >"$TMP/cedit.txt"
-    : >"$TMP/creq"; rm -f "$TMP/cupload"
-    capture_send -- --transcript "$TMP/claude-key.jsonl" --text "$TMP/cedit-still.txt"
-    cstill="$cstatus:$( creq_paths )"
-    : >"$TMP/creq"; rm -f "$TMP/cupload"
-    capture_send -- --transcript "$TMP/claude-key.jsonl" --text "$TMP/cedit.txt"
-    if [ "$cstill" = '3:/secret-check' ] && [ "$cstatus" = 0 ] && cmp -s "$TMP/cedit.txt" "$TMP/cupload"; then
-      pass 'edit: the edited text is checked again, and sent as edited once it holds no secret'
-    else
-      fail 'edit: the edited text is checked again, and sent as edited once it holds no secret' \
-        "edited-but-still-a-key: [$cstill] (expected 3:/secret-check); clean edit: exit $cstatus" "stdout: [$( cat "$TMP/cout" )]"
-    fi
-
-    # An edit is new text the person was shown no warning about: --anyway or
-    # --redact beside --text covers none of it, so a key left in it blocks.
-    cedits=''
-    for cway in anyway redact; do
-      : >"$TMP/creq"; rm -f "$TMP/cupload"
-      capture_send -- --transcript "$TMP/claude-key.jsonl" --text "$TMP/cedit-still.txt" --$cway
-      cedits="$cedits $cway=$cstatus:$( creq_paths ):$( [ -e "$TMP/cupload" ] && echo uploaded || echo none )"
-    done
-    if [ "$cedits" = ' anyway=3:/secret-check:none redact=3:/secret-check:none' ]; then
-      pass 'edit: a choice beside --text covers none of the edit, so a key left in it blocks'
-    else
-      fail 'edit: a choice beside --text covers none of the edit, so a key left in it blocks' \
-        "[$cedits] (expected [ anyway=3:/secret-check:none redact=3:/secret-check:none])" "stdout: [$( cat "$TMP/cout" )]"
-    fi
-
-    # The person's choice covers the messages they were shown (F17, F9, F10):
-    # the session's end sends those messages the way they chose (redacted, or as
-    # they are) and checks every later message again, a secret there blocking
-    # and leaving a pending record as with no choice (a later --consent keeps the
-    # choice); an edited send is final, and the session's end sends nothing again.
-    cpending="$chome/.local/state/blueprint/capture/pending/github.com_acme_shop"
-    cexpect='/secret-check /documents/upload-grant /bucket /api/conversations/capture-conversation'
-    cp "$TMP/claude-key.jsonl" "$TMP/claude-redact.jsonl"
-    capture_send -- --transcript "$TMP/claude-redact.jsonl" --redact
-    csent=$cstatus
-    capture_send -- --consent --session-id claude-redact
-    csent="$csent$cstatus"
-    printf '%s\n' '{"type": "user", "message": {"role": "user", "content": "LATER-TURN after the redact"}}' >>"$TMP/claude-redact.jsonl"
-    : >"$TMP/creq"; rm -f "$TMP/cupload"
-    capture_hook SessionEnd claude-redact "$TMP/claude-redact.jsonl" false
-    creqs=$( creq_paths )
-    if [ "$csent" = 00 ] && [ "$cstatus" = 0 ] && [ ! -e "$cpending/claude-redact.json" ] && [ "$creqs" = "$cexpect" ] \
-       && ! grep -q "$CAP_KEY" "$TMP/cupload" 2>/dev/null && grep -q '\[redacted: github-pat\]' "$TMP/cupload" 2>/dev/null \
-       && grep -q 'LATER-TURN after the redact' "$TMP/cupload" 2>/dev/null; then
-      pass 'redact sticks: the session end sends the conversation redacted, later turns included, and leaves nothing pending'
-    else
-      fail 'redact sticks: the session end sends the conversation redacted, later turns included, and leaves nothing pending' \
-        "send exit $csent; end exit $cstatus; pending record: $( [ -e "$cpending/claude-redact.json" ] && echo yes || echo no ) (expected no); requests [$creqs] (expected [$cexpect]); key sent: $( grep -c "$CAP_KEY" "$TMP/cupload" 2>/dev/null ); later turn sent: $( grep -c 'LATER-TURN' "$TMP/cupload" 2>/dev/null )" \
-        "stderr: [$( cat "$TMP/cerr" )]"
-    fi
-
-    cp "$TMP/claude-key.jsonl" "$TMP/claude-anyway.jsonl"
-    capture_send -- --transcript "$TMP/claude-anyway.jsonl" --anyway
-    csent=$cstatus
-    printf '%s\n' '{"type": "user", "message": {"role": "user", "content": "LATER-TURN after the anyway"}}' >>"$TMP/claude-anyway.jsonl"
-    : >"$TMP/creq"; rm -f "$TMP/cupload"
-    capture_hook SessionEnd claude-anyway "$TMP/claude-anyway.jsonl" false
-    creqs=$( creq_paths )
-    if [ "$csent" = 0 ] && [ "$cstatus" = 0 ] && [ ! -e "$cpending/claude-anyway.json" ] && [ "$creqs" = "$cexpect" ] \
-       && grep -q "$CAP_KEY" "$TMP/cupload" 2>/dev/null && grep -q 'LATER-TURN after the anyway' "$TMP/cupload" 2>/dev/null; then
-      pass 'send anyway sticks for the messages shown: the session end checks again and sends them as they are, later turns included, nothing pending'
-    else
-      fail 'send anyway sticks for the messages shown: the session end checks again and sends them as they are, later turns included, nothing pending' \
-        "send exit $csent; end exit $cstatus; pending record: $( [ -e "$cpending/claude-anyway.json" ] && echo yes || echo no ) (expected no); requests [$creqs] (expected [$cexpect]); approved key sent: $( grep -c "$CAP_KEY" "$TMP/cupload" 2>/dev/null ); later turn sent: $( grep -c 'LATER-TURN' "$TMP/cupload" 2>/dev/null )" \
-        "stderr: [$( cat "$TMP/cerr" )]"
-    fi
-
-    # A key pasted after the choice is not covered by it (F10): sent anyway or
-    # redacted, a later message holding a second token makes the session's end
-    # send nothing but the check, and leave a pending record whose warning names
-    # only the new match (one match, on the new message's line of the text).
-    CAP_KEY2='ghp_ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ'
-    cstate="$chome/.local/state/blueprint/capture"
-    for cway in anyway redact; do
-      cp "$TMP/claude-key.jsonl" "$TMP/claude-later-$cway.jsonl"
-      capture_send -- --transcript "$TMP/claude-later-$cway.jsonl" --$cway
-      csent=$cstatus
-      printf '{"type": "user", "message": {"role": "user", "content": "LATER-TURN %s"}}\n' "$CAP_KEY2" >>"$TMP/claude-later-$cway.jsonl"
-      : >"$TMP/creq"; rm -f "$TMP/cupload"
-      capture_hook SessionEnd "claude-later-$cway" "$TMP/claude-later-$cway.jsonl" false
+    # ── Bruno set BLUEPRINT_CAPTURE to off (F1): his own switch stops it ──
+    write_transcript "$TMP/claude-bruno.jsonl" claude-bruno stripe
+    cbad=''
+    for ev in UserPromptSubmit Stop SubagentStop SessionEnd SessionStart; do
+      capture_hook "$ev" claude-bruno "$TMP/claude-bruno.jsonl" BLUEPRINT_CAPTURE=off
       creqs=$( creq_paths )
-      cline=$( grep -n "$CAP_KEY2" "$cstate/claude-later-$cway.txt" 2>/dev/null | cut -d: -f1 )
-      cwarn=$( python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["lines"][0])' "$cpending/claude-later-$cway.json" 2>/dev/null )
-      case $cwarn in *"This looks like a secret: 1 match of github-pat, the first on line $cline of the conversation."*) csaid=1 ;; *) csaid=0 ;; esac
-      if [ "$csent" = 0 ] && [ "$cstatus" = 0 ] && [ "$creqs" = /secret-check ] && [ ! -e "$TMP/cupload" ] \
-         && [ -n "$cline" ] && [ "$cline" != 1 ] && [ "$csaid" = 1 ]; then
-        pass "a key after --$cway: the session end checks the later message, sends nothing and leaves a pending record naming only the new match"
-      else
-        fail "a key after --$cway: the session end checks the later message, sends nothing and leaves a pending record naming only the new match" \
-          "send exit $csent; end exit $cstatus; requests [$creqs] (expected [/secret-check]); uploaded: $( [ -e "$TMP/cupload" ] && echo yes || echo no ) (expected no); new key on line [$cline]; pending warning: [$cwarn]" \
-          "stderr: [$( cat "$TMP/cerr" )]"
-      fi
+      [ "$cstatus" = 0 ] && [ -z "$creqs" ] && [ ! -s "$TMP/cout" ] && [ ! -s "$TMP/cerr" ] || cbad="$cbad $ev:[$cstatus;$creqs]"
     done
-
-    # The choice covers what the warning showed: a key pasted between the
-    # warning and the --anyway is checked by that send, which blocks again.
-    cp "$TMP/claude-key.jsonl" "$TMP/claude-shown.jsonl"
-    capture_send -- --transcript "$TMP/claude-shown.jsonl"
-    csent=$cstatus
-    printf '{"type": "user", "message": {"role": "user", "content": "LATER-TURN %s"}}\n' "$CAP_KEY2" >>"$TMP/claude-shown.jsonl"
-    : >"$TMP/creq"; rm -f "$TMP/cupload"
-    capture_send -- --transcript "$TMP/claude-shown.jsonl" --anyway
-    creqs=$( creq_paths ); cout=$( cat "$TMP/cout" )
-    cline=$( grep -n "$CAP_KEY2" "$cstate/claude-shown.txt" 2>/dev/null | cut -d: -f1 )
-    case $cout in *"This looks like a secret: 1 match of github-pat, the first on line $cline of the conversation."*) csaid=1 ;; *) csaid=0 ;; esac
-    if [ "$csent" = 3 ] && [ "$cstatus" = 3 ] && [ "$creqs" = /secret-check ] && [ ! -e "$TMP/cupload" ] \
-       && [ -n "$cline" ] && [ "$cline" != 1 ] && [ "$csaid" = 1 ]; then
-      pass 'send anyway covers the messages the warning showed: a key pasted after the warning blocks the --anyway, naming only the new match'
+    if [ -z "$cbad" ]; then
+      pass 'Bruno set BLUEPRINT_CAPTURE=off: on every event nothing is sent, no secret check, no upload, no capture, and nothing is printed'
     else
-      fail 'send anyway covers the messages the warning showed: a key pasted after the warning blocks the --anyway, naming only the new match' \
-        "warning exit $csent (expected 3); anyway exit $cstatus (expected 3); requests [$creqs] (expected [/secret-check]); uploaded: $( [ -e "$TMP/cupload" ] && echo yes || echo no ) (expected no); new key on line [$cline]" \
-        "stdout: [$cout]"
+      fail 'Bruno set BLUEPRINT_CAPTURE=off: on every event nothing is sent, no secret check, no upload, no capture, and nothing is printed' "$cbad"
+    fi
+    cbad=''
+
+    # ── Ana opens a personal project in the same Claude Code (F11): nothing leaves the laptop ──
+    cdots="$TMP/cdots"
+    cap_clone "$cdots" git@github.com:ana/dotfiles.git
+    write_transcript "$TMP/claude-dots.jsonl" claude-dots stripe
+    capture_hook Stop claude-dots "$TMP/claude-dots.jsonl" CLAUDE_PROJECT_DIR="$cdots"
+    creqs=$( creq_paths ) cq=$( cap_query "$CAP_ASKED" )
+    capture_hook Stop claude-dots "$TMP/claude-dots.jsonl" CLAUDE_PROJECT_DIR="$cdots"
+    creqs2=$( creq_paths )
+    if [ "$creqs" = "$CAP_ASKED" ] && [ "$cq" = '{"repository": "github.com/ana/dotfiles"}' ] && [ -z "$creqs2" ] && [ ! -e "$TMP/cupload" ]; then
+      pass 'Ana'"'"'s personal project (github.com/ana/dotfiles): the request log holds the repository question only, no secret check, no upload, no capture; the next Stop of the session asks nothing'
+    else
+      fail 'Ana'"'"'s personal project (github.com/ana/dotfiles): the request log holds the repository question only, no secret check, no upload, no capture; the next Stop of the session asks nothing' \
+        "first Stop: [$creqs] about $cq, expected [$CAP_ASKED] about github.com/ana/dotfiles" "second Stop: [$creqs2], expected none"
+    fi
+    # The answer kept for the session is the repository's: the same session in acme/shop is asked again.
+    capture_hook Stop claude-dots "$TMP/claude-dots.jsonl"
+    creqs=$( creq_paths ) cq=$( cap_query "$CAP_ASKED" )
+    if [ "$creqs" = "$CAP_ALL" ] && [ "$cq" = '{"repository": "github.com/acme/shop"}' ]; then
+      pass 'the same session in a clone of acme/shop asks about github.com/acme/shop and is captured'
+    else
+      fail 'the same session in a clone of acme/shop asks about github.com/acme/shop and is captured' "requests [$creqs] about $cq"
     fi
 
-    # A match covered by a choice lies wholly inside the messages it covers
-    # (F11). A message sent anyway that only mentions a private key's header is
-    # harmless alone; a key pasted later makes the private-key rule (which runs
-    # across lines to the first KEY-----) match from that mention into the new
-    # message. That match is not the old choice's: the session's end blocks, and
-    # its warning counts it beside private-key-whole's match of the new key.
-    CAP_PEM_LINE='b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW'
-    printf '{"type": "user", "message": {"role": "user", "content": "my token is %s and my deploy keys are PEM files; they start with -----BEGIN OPENSSH PRIVATE KEY----- and I keep them in ~/.ssh. Why do retries stop at three?"}}\n' "$CAP_KEY" >"$TMP/claude-mention.jsonl"
-    printf '%s\n' '{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Because the broker caps them."}]}}' >>"$TMP/claude-mention.jsonl"
-    capture_send -- --transcript "$TMP/claude-mention.jsonl"
-    csent=$cstatus
-    capture_send -- --transcript "$TMP/claude-mention.jsonl" --anyway
-    csent="$csent$cstatus"
-    printf '{"type": "user", "message": {"role": "user", "content": "here is the one that fails:\\n-----BEGIN OPENSSH PRIVATE KEY-----\\n%s\\n%s\\n%s\\n-----END OPENSSH PRIVATE KEY-----"}}\n' \
-      "$CAP_PEM_LINE" "$CAP_PEM_LINE" "$CAP_PEM_LINE" >>"$TMP/claude-mention.jsonl"
-    : >"$TMP/creq"; rm -f "$TMP/cupload"
-    capture_hook SessionEnd claude-mention "$TMP/claude-mention.jsonl" false
-    creqs=$( creq_paths )
-    cwarn=$( python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["lines"][0])' "$cpending/claude-mention.json" 2>/dev/null )
-    case $cwarn in *'This looks like a secret: 3 matches of private-key, private-key-open, private-key-whole, '*) csaid=1 ;; *) csaid=0 ;; esac
-    if [ "$csent" = 30 ] && [ "$cstatus" = 0 ] && [ "$creqs" = /secret-check ] && [ ! -e "$TMP/cupload" ] && [ "$csaid" = 1 ]; then
-      pass 'a match that runs from a message sent anyway into a later one is not covered: the session end blocks on the pasted key'
+    # ── The repository is named from origin, as Blueprint's PlainRepository names it ──
+    cssh="$TMP/cssh"
+    cap_clone "$cssh" ssh://git@git.acme.test:2222/acme/shop.git
+    write_transcript "$TMP/claude-ssh.jsonl" claude-ssh plain
+    capture_hook Stop claude-ssh "$TMP/claude-ssh.jsonl" CLAUDE_PROJECT_DIR="$cssh"
+    cq=$( cap_query "$CAP_ASKED" )
+    cverdict=$( cap_sent "$TMP/claude-ssh.jsonl" '' git.acme.test:2222/acme/shop )
+    if [ "$cq" = '{"repository": "git.acme.test:2222/acme/shop"}' ] && [ "$cverdict" = ok ]; then
+      pass 'origin ssh://git@git.acme.test:2222/acme/shop.git: Blueprint is asked about git.acme.test:2222/acme/shop, and the turn is captured under it'
     else
-      fail 'a match that runs from a message sent anyway into a later one is not covered: the session end blocks on the pasted key' \
-        "warning, anyway exits $csent (expected 30); end exit $cstatus; requests [$creqs] (expected [/secret-check]); uploaded: $( [ -e "$TMP/cupload" ] && echo "yes, key body lines $( grep -c "$CAP_PEM_LINE" "$TMP/cupload" )" || echo no ) (expected no); pending warning: [$cwarn]" \
-        "stderr: [$( cat "$TMP/cerr" )]"
+      fail 'origin ssh://git@git.acme.test:2222/acme/shop.git: Blueprint is asked about git.acme.test:2222/acme/shop, and the turn is captured under it' "asked about $cq" "$cverdict"
     fi
-
-    # The same shape redacted first: the person answers the session end's
-    # warning with --anyway, which covers only the pasted key's message. The
-    # match runs through text chosen to be redacted (the mention), the "\n\n"
-    # between messages included, so it is redacted, not sent as it is.
-    sed -n 1,2p "$TMP/claude-mention.jsonl" >"$TMP/claude-mention-r.jsonl"
-    capture_send -- --transcript "$TMP/claude-mention-r.jsonl"
-    csent=$cstatus
-    capture_send -- --transcript "$TMP/claude-mention-r.jsonl" --redact
-    csent="$csent$cstatus"
-    sed -n 3p "$TMP/claude-mention.jsonl" >>"$TMP/claude-mention-r.jsonl"
-    capture_hook SessionEnd claude-mention-r "$TMP/claude-mention-r.jsonl" false
-    [ -e "$cpending/claude-mention-r.json" ] && csent="${csent}p" || csent="${csent}-"
-    rm -f "$TMP/cupload"
-    capture_send -- --transcript "$TMP/claude-mention-r.jsonl" --anyway
-    csent="$csent$cstatus"
-    if [ "$csent" = 30p0 ] && grep -q '\[redacted: private-key\]' "$TMP/cupload" 2>/dev/null \
-       && ! grep -q 'they start with -----BEGIN' "$TMP/cupload" && ! grep -q "$CAP_KEY" "$TMP/cupload"; then
-      pass 'a match that runs from a redacted message into one sent anyway is redacted'
-    else
-      fail 'a match that runs from a redacted message into one sent anyway is redacted' \
-        "warning, redact, pending, anyway: [$csent] (expected [30p0]); private-key marker: $( grep -c '\[redacted: private-key\]' "$TMP/cupload" 2>/dev/null ) (expected 1); mention sent: $( grep -c 'they start with -----BEGIN' "$TMP/cupload" 2>/dev/null ) (expected 0)" \
-        "stdout: [$( cat "$TMP/cout" )]"
-    fi
-
-    # A choice is by message (F12): a later choice applies only to the messages
-    # no earlier choice covers, and never re-decides one. Redact a key, paste a
-    # second, answer the session end's warning with --anyway: the first stays
-    # redacted, the second goes as it is; and the other way round. The session's
-    # end after that sends each message the way its own choice says.
-    for cways in redact:anyway anyway:redact; do
-      cfirst=${cways%%:*} csecond=${cways#*:}
-      ct="$TMP/claude-two-$cfirst.jsonl"
-      printf '{"type": "user", "message": {"role": "user", "content": "FIRST %s"}}\n' "$CAP_KEY" >"$ct"
-      capture_send -- --transcript "$ct"
-      csent=$cstatus
-      capture_send -- --transcript "$ct" --$cfirst
-      csent="$csent$cstatus"
-      printf '{"type": "user", "message": {"role": "user", "content": "SECOND %s"}}\n' "$CAP_KEY2" >>"$ct"
-      capture_hook SessionEnd "claude-two-$cfirst" "$ct" false
-      [ -e "$cpending/claude-two-$cfirst.json" ] && csent="${csent}p" || csent="${csent}-"
-      rm -f "$TMP/cupload"
-      capture_send -- --transcript "$ct" --$csecond
-      csent="$csent$cstatus"
-      cgot=$( python3 - "$TMP/cupload" "$CAP_KEY" "$CAP_KEY2" <<'PYTWO'
-import sys
-try:
-    t = open(sys.argv[1], encoding="utf-8").read()
-except OSError:
-    print("nothing"); sys.exit()
-def shown(word, key):
-    line = [l for l in t.split("\n") if word in l]
-    return "%s=%s" % (word, "raw" if line and key in line[0] else "redacted" if line and "[redacted: github-pat]" in line[0] else "?")
-print(shown("FIRST", sys.argv[2]), shown("SECOND", sys.argv[3]))
-PYTWO
+    cvec=$( python3 - "$CAPTURE_PY" "$CAP_VECTORS" <<'PYVEC' 2>&1
+import hashlib, importlib.machinery, importlib.util, json, sys
+sys.dont_write_bytecode = True
+raw = open(sys.argv[2], "rb").read()
+if hashlib.sha256(raw).hexdigest() != "c0261421c989fa89694e0dc28cbbaa34a60dc7bdbea4d91ac672462ba003d557":
+    print("the vectors' sha256 is %s, not the server's: copy blueprint-pv4 modules/branch_overrides/domain/testdata/plain_repository.json again" % hashlib.sha256(raw).hexdigest()); sys.exit()
+loader = importlib.machinery.SourceFileLoader("blueprint_capture", sys.argv[1])
+mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("blueprint_capture", loader))
+loader.exec_module(mod)
+plain = json.loads(raw)["plain"]
+bad = ["%r -> %r, expected %r" % (v["remote"], mod.repository_of(v["remote"]), v["repository"]) for v in plain if mod.repository_of(v["remote"]) != v["repository"]]
+print("; ".join(bad) or "ok %d" % len(plain))
+PYVEC
 )
-      rm -f "$TMP/cupload"
-      capture_hook SessionEnd "claude-two-$cfirst" "$ct" false
-      cend=$cstatus
-      cgot2=$( python3 -c 'import sys; t=open(sys.argv[1]).read(); print(("K1" if sys.argv[2] in t else "-") + ("K2" if sys.argv[3] in t else "-"))' "$TMP/cupload" "$CAP_KEY" "$CAP_KEY2" 2>/dev/null )
-      if [ "$cfirst" = redact ]; then cwant='FIRST=redacted SECOND=raw' cwant2=-K2; else cwant='FIRST=raw SECOND=redacted' cwant2=K1-; fi
-      if [ "$csent" = 30p0 ] && [ "$cgot" = "$cwant" ] && [ "$cend" = 0 ] && [ "$cgot2" = "$cwant2" ]; then
-        pass "--$csecond after --$cfirst covers only the new message: the first key stays as --$cfirst left it, at the send and at the session end"
-      else
-        fail "--$csecond after --$cfirst covers only the new message: the first key stays as --$cfirst left it, at the send and at the session end" \
-          "warning, $cfirst, pending, $csecond: [$csent] (expected [30p0]); sent [$cgot] (expected [$cwant]); session end exit $cend, keys sent [$cgot2] (expected [$cwant2])" \
-          "stdout: [$( cat "$TMP/cout" )] stderr: [$( cat "$TMP/cerr" )]"
-      fi
-    done
-
-    cp "$TMP/claude-key.jsonl" "$TMP/claude-edited.jsonl"
-    capture_send -- --transcript "$TMP/claude-edited.jsonl" --text "$TMP/cedit.txt"
-    csent=$cstatus
-    printf '%s\n' '{"type": "user", "message": {"role": "user", "content": "LATER-TURN after the edit"}}' >>"$TMP/claude-edited.jsonl"
-    : >"$TMP/creq"; rm -f "$TMP/cupload"
-    capture_hook SessionEnd claude-edited "$TMP/claude-edited.jsonl" false BLUEPRINT_CAPTURE=always
-    creqs=$( creq_paths )
-    if [ "$csent" = 0 ] && [ "$cstatus" = 0 ] && [ ! -e "$cpending/claude-edited.json" ] && [ -z "$creqs" ]; then
-      pass 'edit is final: the session end, even in always, sends an edited conversation nothing again and leaves nothing pending'
+    if [ "$cvec" = 'ok 6' ]; then
+      pass 'the capture names a repository as the server'"'"'s shared PlainRepository vectors say (a byte-identical copy, sha256 c0261421)'
     else
-      fail 'edit is final: the session end, even in always, sends an edited conversation nothing again and leaves nothing pending' \
-        "send exit $csent; end exit $cstatus; pending record: $( [ -e "$cpending/claude-edited.json" ] && echo yes || echo no ) (expected no); requests [$creqs] (expected none)" \
-        "stderr: [$( cat "$TMP/cerr" )]"
+      fail 'the capture names a repository as the server'"'"'s shared PlainRepository vectors say (a byte-identical copy, sha256 c0261421)' "$cvec"
     fi
 
-    # A conversation over the route's 1 MiB is checked in pieces, and a key in
-    # the second piece is still found where it is.
-    write_transcript "$TMP/claude-big.jsonl" big
-    : >"$TMP/creq"; rm -f "$TMP/cupload"
-    capture_send -- --transcript "$TMP/claude-big.jsonl" --redact
-    cchecks=$( creq_paths | tr ' ' '\n' | grep -c '^/secret-check$' )
-    if [ "$cstatus" = 0 ] && [ "$cchecks" -ge 2 ] && ! grep -q "$CAP_KEY" "$TMP/cupload" && grep -q 'then 😀 \[redacted: github-pat\] at the end' "$TMP/cupload"; then
-      pass 'a conversation over 1 MiB is checked in pieces, and a key in a later piece is redacted where it is'
+    # A clone with no origin remote names no repository: nothing is sent.
+    cnoorigin="$TMP/cnoorigin"
+    rm -rf "$cnoorigin"; mkdir -p "$cnoorigin"; env -u GIT_DIR -u GIT_WORK_TREE git -C "$cnoorigin" init -q
+    write_transcript "$TMP/claude-noorigin.jsonl" claude-noorigin plain
+    capture_hook Stop claude-noorigin "$TMP/claude-noorigin.jsonl" CLAUDE_PROJECT_DIR="$cnoorigin"
+    creqs=$( creq_paths ) coutcome=$( cap_outcome )
+    if [ "$cstatus" = 0 ] && [ -z "$creqs" ] && [ "$coutcome" = 'this clone has no origin remote; nothing was sent' ]; then
+      pass 'a clone with no origin remote: nothing is sent, and the status says so'
     else
-      fail 'a conversation over 1 MiB is checked in pieces, and a key in a later piece is redacted where it is' "exit $cstatus; secret checks $cchecks (expected >= 2)" "stdout: [$( cat "$TMP/cout" )]"
+      fail 'a clone with no origin remote: nothing is sent, and the status says so' "requests [$creqs]; outcome: [$coutcome]"
     fi
 
-    # Two rules' spans overlap (the route returns every rule's matches, sorted
-    # by start, not merged): the redaction runs to the furthest end, so no tail
-    # of the key goes out (F5).
-    write_transcript "$TMP/claude-overlap.jsonl" overlap
-    : >"$TMP/creq"; rm -f "$TMP/cupload"
-    capture_send -- --transcript "$TMP/claude-overlap.jsonl" --redact
-    if [ "$cstatus" = 0 ] && [ -s "$TMP/cupload" ] && ! grep -q 'klmnopqrstuvwxyz' "$TMP/cupload" \
-       && grep -q 'set \[redacted: generic-api-key\] in the env' "$TMP/cupload"; then
-      pass 'redact: overlapping spans of two rules are redacted to the furthest end, no tail of the key sent'
+    # ── Nothing is uploaded unchecked (concern C4) ──
+    write_transcript "$TMP/claude-down.jsonl" claude-down stripe
+    : >"$TMP/creq.fail"
+    capture_hook Stop claude-down "$TMP/claude-down.jsonl"
+    rm -f "$TMP/creq.fail"
+    creqs=$( creq_paths ) coutcome=$( cap_outcome )
+    case $coutcome in *'secret check answered 500'*) csaid=1 ;; *) csaid=0 ;; esac
+    if [ "$cstatus" = 0 ] && [ "$creqs" = "$CAP_ASKED $CAP_PROGRESS /secret-check" ] && [ "$csaid" = 1 ] && [ ! -s "$TMP/cout" ] && [ ! -s "$TMP/cerr" ]; then
+      pass 'the secret check answers 500: no grant, upload or capture is requested, and the status says the check failed'
     else
-      fail 'redact: overlapping spans of two rules are redacted to the furthest end, no tail of the key sent' \
-        "exit $cstatus; sent: [$( grep -o 'set .\{0,80\}in the env' "$TMP/cupload" 2>/dev/null )] (expected [set [redacted: generic-api-key] in the env])"
+      fail 'the secret check answers 500: no grant, upload or capture is requested, and the status says the check failed' \
+        "requests [$creqs], expected [$CAP_ASKED $CAP_PROGRESS /secret-check]" "outcome: [$coutcome]"
     fi
 
-    # A private key that runs across the first piece's end (character 892,928)
-    # is still found: the second piece starts OVERLAP blocks before that cut,
-    # so it holds the whole key (F6). With no overlap neither piece holds it.
-    write_transcript "$TMP/claude-pem.jsonl" pem
-    : >"$TMP/creq"; rm -f "$TMP/cupload"
-    capture_send -- --transcript "$TMP/claude-pem.jsonl"
-    cchecks=$( creq_paths | tr ' ' '\n' | grep -c '^/secret-check$' )
-    case $( cat "$TMP/cout" ) in *'This looks like a secret'*private-key*) csaid=1 ;; *) csaid=0 ;; esac
-    if [ "$cstatus" = 3 ] && [ "$cchecks" -ge 2 ] && [ "$csaid" = 1 ] && [ ! -s "$TMP/cupload" ]; then
-      pass 'a private key across the boundary between two pieces of the secret check is found (the pieces overlap)'
+    # ── Values over 1 MiB are checked in pieces, spans mapped back (concern C4) ──
+    # cap_checks: "<n> <largest body in bytes>" of the /secret-check requests logged.
+    cap_checks(){ python3 -c 'import json,sys; b=[json.loads(l)["bytes"] for l in open(sys.argv[1]) if l.strip() and json.loads(l)["path"] == "/secret-check"]; print(len(b), max(b or [0]))' "$TMP/creq"; }
+    write_large "$TMP/claude-big.jsonl" claude-big big
+    capture_hook Stop claude-big "$TMP/claude-big.jsonl"
+    cchecks=$( cap_checks ) cverdict=$( cap_sent "$TMP/claude-big.jsonl" '' )
+    if [ "$cstatus" = 0 ] && [ "${cchecks%% *}" -ge 2 ] && [ "${cchecks#* }" -lt 1048576 ] && [ "$cverdict" = ok ] && ! grep -q "$CAP_STRIPE" "$TMP/cupload"; then
+      pass 'string values over 900 KB are checked in pieces, each request under 1 MiB, and a key in a later piece is masked in the upload'
     else
-      fail 'a private key across the boundary between two pieces of the secret check is found (the pieces overlap)' \
-        "exit $cstatus (expected 3); secret checks $cchecks (expected >= 2); private-key named: $csaid; uploaded: $( [ -s "$TMP/cupload" ] && echo yes || echo no )" "stdout: [$( cat "$TMP/cout" )]"
+      fail 'string values over 900 KB are checked in pieces, each request under 1 MiB, and a key in a later piece is masked in the upload' \
+        "secret checks, largest body: [$cchecks] (expected >= 2, < 1048576)" "$( printf '%.600s' "$cverdict" )"
+    fi
+    write_large "$TMP/claude-pem.jsonl" claude-pem pem
+    capture_hook Stop claude-pem "$TMP/claude-pem.jsonl"
+    cchecks=$( cap_checks ) cverdict=$( cap_sent "$TMP/claude-pem.jsonl" '' )
+    if [ "$cstatus" = 0 ] && [ "${cchecks%% *}" -ge 2 ] && [ "$cverdict" = ok ] && ! grep -q PEMBODY "$TMP/cupload"; then
+      pass 'a private key across the first piece'"'"'s cut is masked: the pieces overlap'
+    else
+      fail 'a private key across the first piece'"'"'s cut is masked: the pieces overlap' \
+        "secret checks [$cchecks]; key body lines uploaded: $( grep -o 'PEMBODY[0-9]*' "$TMP/cupload" 2>/dev/null | wc -l | tr -d ' ' ) (expected 0)" "$( printf '%.300s' "$cverdict" )"
+    fi
+    write_large "$TMP/claude-overlap.jsonl" claude-overlap overlap
+    capture_hook Stop claude-overlap "$TMP/claude-overlap.jsonl"
+    cverdict=$( cap_sent "$TMP/claude-overlap.jsonl" '' )
+    if [ "$cstatus" = 0 ] && [ "$cverdict" = ok ] && ! grep -q 'real0key0' "$TMP/cupload"; then
+      pass 'two rules'"'"' overlapping spans are masked to the furthest end: no tail of the key is uploaded'
+    else
+      fail 'two rules'"'"' overlapping spans are masked to the furthest end: no tail of the key is uploaded' \
+        "uploaded: [$( grep -o 'set .\{0,80\} in the env' "$TMP/cupload" 2>/dev/null )] (expected [set [redacted: generic-api-key] in the env])" "$cverdict"
     fi
 
-    # Sent once by blueprint-send, the session is not asked again at its Stop;
-    # the send was its person's yes, so its end sends it again, whole.
-    : >"$TMP/creq"
-    capture_send -- --transcript "$TMP/claude-7f3a.jsonl" --session-id claude-sent
-    csent=$cstatus
-    capture_hook Stop claude-sent "$TMP/claude-7f3a.jsonl" false
-    csentstop="$cstatus:$( cat "$TMP/cout" )"
-    : >"$TMP/creq"
-    capture_hook SessionEnd claude-sent "$TMP/claude-7f3a.jsonl" false
-    creqs=$( creq_paths )
-    cexpect='/secret-check /documents/upload-grant /bucket /api/conversations/capture-conversation'
-    if [ "$csent" = 0 ] && [ "$csentstop" = '0:' ] && [ "$creqs" = "$cexpect" ]; then
-      pass 'ask: a session already sent with blueprint-send is not asked at its Stop, and its end sends it again, whole'
+    # ── Where Blueprint's last line is not in the transcript, nothing is sent ──
+    write_transcript "$TMP/claude-lost.jsonl" claude-lost plain
+    printf '{"claude-lost": "claude-lost-u99"}\n' >"$TMP/creq.seed"
+    capture_hook Stop claude-lost "$TMP/claude-lost.jsonl"
+    rm -f "$TMP/creq.seed"
+    creqs=$( creq_paths ) coutcome=$( cap_outcome )
+    case $coutcome in *claude-lost-u99*) csaid=1 ;; *) csaid=0 ;; esac
+    if [ "$creqs" = "$CAP_ASKED $CAP_PROGRESS" ] && [ "$csaid" = 1 ]; then
+      pass 'Blueprint stands at a line the transcript does not hold: nothing is checked or sent, and the status names the line'
     else
-      fail 'ask: a session already sent with blueprint-send is not asked at its Stop, and its end sends it again, whole' \
-        "send exit $csent; Stop [$csentstop] (expected 0:); session end requests [$creqs] (expected [$cexpect])"
+      fail 'Blueprint stands at a line the transcript does not hold: nothing is checked or sent, and the status names the line' "requests [$creqs]; outcome: [$coutcome]"
     fi
 
-    # Any value but off, ask and always reads as ask, which sends nothing unasked.
-    : >"$TMP/creq"
-    capture_hook Stop claude-bogus "$TMP/claude-7f3a.jsonl" false BLUEPRINT_CAPTURE=yes-please
-    case $( cat "$TMP/cout" ) in *'"decision": "block"'*"Send this conversation to Blueprint's memory?"*) cbog=asks ;; *) cbog=silent ;; esac
-    if [ "$cstatus" = 0 ] && [ "$cbog" = asks ] && [ -z "$( creq_paths )" ]; then
-      pass 'an unknown BLUEPRINT_CAPTURE value reads as ask: it asks and sends nothing'
+    # ── Who is captured: lanes and claude -p are; Blueprint's own worktrees are not ──
+    write_transcript "$TMP/claude-lane.jsonl" claude-lane plain
+    mkdir -p "$cwork/.work"; : >"$cwork/.work/lane.yaml"
+    capture_hook Stop claude-lane "$TMP/claude-lane.jsonl"
+    clane=$( creq_paths ) clanev=$( cap_sent "$TMP/claude-lane.jsonl" '' )
+    rm -rf "$cwork/.work"
+    write_transcript "$TMP/claude-headless.jsonl" claude-headless plain
+    capture_hook Stop claude-headless "$TMP/claude-headless.jsonl" CLAUDE_CODE_ENTRYPOINT=sdk-cli
+    cheadless=$( creq_paths )
+    cstew="$TMP/shop.blueprint-worktrees/s-9"
+    cap_clone "$cstew" git@github.com:acme/shop.git
+    write_transcript "$TMP/claude-steward.jsonl" claude-steward plain
+    capture_hook Stop claude-steward "$TMP/claude-steward.jsonl" CLAUDE_PROJECT_DIR="$cstew"
+    csteward=$( creq_paths )
+    if [ "$clane" = "$CAP_ALL" ] && [ "$clanev" = ok ] && [ "$cheadless" = "$CAP_ALL" ] && [ -z "$csteward" ]; then
+      pass 'a lane (.work/lane.yaml) and claude -p (sdk-cli) are captured; a Steward design run (*.blueprint-worktrees/*) sends nothing'
     else
-      fail 'an unknown BLUEPRINT_CAPTURE value reads as ask: it asks and sends nothing' "exit $cstatus; $cbog; requests [$( creq_paths )]"
+      fail 'a lane (.work/lane.yaml) and claude -p (sdk-cli) are captured; a Steward design run (*.blueprint-worktrees/*) sends nothing' \
+        "lane [$clane] $clanev" "claude -p [$cheadless]" "design run [$csteward], expected none"
     fi
 
-    # No Blueprint host, or no token the hook can read (the blueprint CLI keeps
-    # a sign-in in the OS keychain unless `--store file`): no ask (F3, D64).
-    # Without a token it says once a session, in one line, how to give it one,
-    # and blueprint-send says the same.
-    mv "$cwork/.git/blueprint-connection.json" "$TMP/conn.keep"
-    capture_hook Stop claude-nohost "$TMP/claude-7f3a.jsonl" false
-    cnohost="$cstatus:$( cat "$TMP/cout" )"
-    mv "$TMP/conn.keep" "$cwork/.git/blueprint-connection.json"
-    mv "$chome/.config/blueprint/credentials.json" "$TMP/cred.keep"
-    capture_hook Stop claude-nosign "$TMP/claude-7f3a.jsonl" false
-    cnosign="$cstatus:$( cat "$TMP/cout" )"
-    cnosignerr=$( cat "$TMP/cerr" )
-    capture_hook Stop claude-nosign "$TMP/claude-7f3a.jsonl" false
-    cnosign2="$cstatus:$( cat "$TMP/cout" )$( cat "$TMP/cerr" )"
-    capture_send -- --transcript "$TMP/claude-7f3a.jsonl"
-    cnosendout="$cstatus:$( cat "$TMP/cout" )"
-    cmiss=''
-    for w in 'blueprint login --host' '--store file' 'BLUEPRINT_ACCESS_TOKEN'; do
-      case $cnosignerr in *"$w"*) ;; *) cmiss="$cmiss [hook: $w]" ;; esac
-      case $cnosendout in *"$w"*) ;; *) cmiss="$cmiss [send: $w]" ;; esac
-    done
-    [ "$( printf '%s\n' "$cnosignerr" | grep -c . )" = 1 ] || cmiss="$cmiss [hook: not one line]"
-    case $cnosendout in 1:*) ;; *) cmiss="$cmiss [send: exit not 1]" ;; esac
-    if [ "$cnosign|$cnosign2" = '0:|0:' ] && [ -z "$cmiss" ]; then
-      pass 'no readable token: ask stays silent and says once, in one line, to sign in with --store file or set BLUEPRINT_ACCESS_TOKEN; blueprint-send says the same'
+    # ── The login: the host and token blueprint-pv4 login keeps, else the records, else none ──
+    write_transcript "$TMP/claude-nosign.jsonl" claude-nosign plain
+    capture_hook Stop claude-nosign "$TMP/claude-nosign.jsonl" HOME="$TMP/chome-none" BLUEPRINT_HOST_URL="http://127.0.0.1:$CAPTURE_PORT"
+    cnotoken=$( creq_paths ) cnotokenout=$( tail -n 1 "$TMP/chome-none/.local/state/blueprint/capture/worker.log" 2>/dev/null )
+    capture_hook Stop claude-nosign "$TMP/claude-nosign.jsonl" HOME="$TMP/chome-none"
+    cnohost=$( creq_paths ) cnohostout=$( tail -n 1 "$TMP/chome-none/.local/state/blueprint/capture/worker.log" 2>/dev/null )
+    case "$cnotokenout|$cnohostout" in *'blueprint-pv4 login --host http://127.0.0.1:'*'|'*'blueprint-pv4 login'*) csaid=1 ;; *) csaid=0 ;; esac
+    if [ -z "$cnotoken" ] && [ -z "$cnohost" ] && [ "$csaid" = 1 ] && [ "$cstatus" = 0 ] && [ ! -s "$TMP/cout" ] && [ ! -s "$TMP/cerr" ]; then
+      pass 'no token, and no login at all: silent, nothing sent, and the status is one line naming blueprint-pv4 login'
     else
-      fail 'no readable token: ask stays silent and says once, in one line, to sign in with --store file or set BLUEPRINT_ACCESS_TOKEN; blueprint-send says the same' \
-        "first Stop [$cnosign] (expected 0:), second Stop [$cnosign2] (expected 0:); missing:$cmiss" "hook stderr: [$cnosignerr] send: [$cnosendout]"
+      fail 'no token, and no login at all: silent, nothing sent, and the status is one line naming blueprint-pv4 login' \
+        "requests [$cnotoken] [$cnohost]" "status: [$cnotokenout] [$cnohostout]"
     fi
-    # BLUEPRINT_HOST_URL and BLUEPRINT_ACCESS_TOKEN stand in for the record and
-    # the credentials file, and the env host attaches no connected session.
-    : >"$TMP/creq"; rm -f "$TMP/cupload"
-    capture_send BLUEPRINT_HOST_URL="http://127.0.0.1:$CAPTURE_PORT" BLUEPRINT_ACCESS_TOKEN=pv4k_env -- --transcript "$TMP/claude-7f3a.jsonl"
-    cenv=$( python3 -c 'import json,sys
-r = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
-c = [x for x in r if x["path"].endswith("capture-conversation")]
-print(sorted({x["auth"] for x in r if x["path"] != "/bucket"}), c and ("session" in c[0]["body"]))' "$TMP/creq" )
-    mv "$TMP/cred.keep" "$chome/.config/blueprint/credentials.json"
-    if [ "$cnohost|$cnosign" = '0:|0:' ] && [ "$cstatus" = 0 ] && [ "$cenv" = "['Bearer pv4k_env'] False" ]; then
-      pass 'no host or no sign-in: no ask; BLUEPRINT_HOST_URL and BLUEPRINT_ACCESS_TOKEN stand in, with no connected session attached'
-    else
-      fail 'no host or no sign-in: no ask; BLUEPRINT_HOST_URL and BLUEPRINT_ACCESS_TOKEN stand in, with no connected session attached' \
-        "no host [$cnohost]; no sign-in [$cnosign]; env send exit $cstatus, auth and session [$cenv]"
-    fi
-
-    # Blueprint refuses the capture: one line carrying its message.
-    capture_send BLUEPRINT_CAPTURE_REPOSITORY=github.com/acme/refused -- --transcript "$TMP/claude-7f3a.jsonl"
-    cout=$( cat "$TMP/cout" ); clines=$( printf '%s\n' "$cout" | grep -c . )
-    case $cout in *"under another org's prefix"*) csaid=1 ;; *) csaid=0 ;; esac
-    if [ "$cstatus" = 1 ] && [ "$clines" = 1 ] && [ "$csaid" = 1 ]; then
-      pass 'a refused capture: exit 1 and one line with Blueprint'"'"'s message'
-    else
-      fail 'a refused capture: exit 1 and one line with Blueprint'"'"'s message' "exit $cstatus; lines $clines" "stdout: [$cout]"
-    fi
-
-    # ── /blueprint-send any time: this session's transcript, found by its project ──
-    cconf="$TMP/cconfig"
-    # Claude Code names a project's folder by its resolved path, each other
-    # character a dash (/tmp is /private/tmp on macOS).
-    cslug=$( python3 -c 'import os,re,sys; print(re.sub(r"[^A-Za-z0-9]", "-", os.path.realpath(sys.argv[1])))' "$cwork" )
-    rm -rf "$cconf"; mkdir -p "$cconf/projects/$cslug"
-    cp "$TMP/claude-7f3a.jsonl" "$cconf/projects/$cslug/claude-old.jsonl"
-    touch -t 202601010000 "$cconf/projects/$cslug/claude-old.jsonl"
-    cp "$TMP/claude-7f3a.jsonl" "$cconf/projects/$cslug/claude-now.jsonl"
-    : >"$TMP/creq"; rm -f "$TMP/cupload"
-    capture_send CLAUDE_CONFIG_DIR="$cconf" --
-    cconv=$( python3 -c 'import json,sys
-for l in open(sys.argv[1]):
-    r = json.loads(l)
-    if r["path"].endswith("capture-conversation"): print(r["body"]["conversation"])' "$TMP/creq" )
-    if [ "$cstatus" = 0 ] && [ "$cconv" = claude-now ]; then
-      pass 'blueprint-send with no arguments sends this session: the newest transcript of this project'
-    else
-      fail 'blueprint-send with no arguments sends this session: the newest transcript of this project' \
-        "exit $cstatus; expected conversation claude-now; actual [$cconv]" "stderr: [$( cat "$TMP/cerr" )]"
-    fi
-    : >"$TMP/creq"
-    capture_send CLAUDE_CONFIG_DIR="$cconf" -- --session-id claude-old
-    cconv=$( python3 -c 'import json,sys
-for l in open(sys.argv[1]):
-    r = json.loads(l)
-    if r["path"].endswith("capture-conversation"): print(r["body"]["conversation"])' "$TMP/creq" )
-    if [ "$cstatus" = 0 ] && [ "$cconv" = claude-old ]; then
-      pass 'blueprint-send --session-id sends that conversation of this project'
-    else
-      fail 'blueprint-send --session-id sends that conversation of this project' "exit $cstatus; expected claude-old; actual [$cconv]" "stdout: [$( cat "$TMP/cout" )]"
-    fi
-
-    # ── a checkout connected by blueprint-pv4 (1.12): its record and its token ──
-    # No TS record and no blueprint CLI sign-in; the pv4 record names the stub and
-    # session s-pv4-9, and ~/.config/blueprint-pv4/credentials.json holds the
-    # device sign-in's pv4s_ token for it, as `blueprint-pv4 login` writes it.
-    cmain_home=$chome cmain_work=$cwork
-    chome="$TMP/chome-pv4"; cwork="$TMP/cwork-pv4"
-    rm -rf "$chome" "$cwork"
-    mkdir -p "$chome/.config/blueprint-pv4" "$cwork/.git"
-    printf '{"hosts": {"http://127.0.0.1:%s": {"token": "pv4s_laptop"}}}\n' "$CAPTURE_PORT" \
+    # A blueprint-pv4 connect record names the host and the Blueprint session, even
+    # where this laptop is signed in to two hosts; a /blueprint connect record (the
+    # blueprint CLI's token) is read before it; BLUEPRINT_HOST_URL and
+    # BLUEPRINT_ACCESS_TOKEN before both.
+    cgd="$cwork/.git"
+    printf '{"hosts": {"http://127.0.0.1:%s": {"token": "pv4s_ana"}, "https://other.example": {"token": "pv4s_other"}}}\n' "$CAPTURE_PORT" \
       >"$chome/.config/blueprint-pv4/credentials.json"
-    printf '{"host":"http://127.0.0.1:%s","sessionId":"s-pv4-9","branchAtConnect":"main","connectedAt":"2026-11-09T00:00:00+00:00","repository":"github.com/acme/shop"}\n' \
-      "$CAPTURE_PORT" >"$cwork/.git/blueprint-pv4-connection.json"
-    : >"$TMP/creq"
-    capture_hook SessionEnd claude-pv4 "$TMP/claude-7f3a.jsonl" false BLUEPRINT_CAPTURE=always
-    cpv4=$( python3 -c 'import json,sys
-reqs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
-print(" ".join(r["path"] for r in reqs))
-print(" ".join(sorted(set(r["auth"] for r in reqs if r["path"] != "/bucket"))))
-print(" ".join(r["body"].get("session", "-") for r in reqs if r["path"].endswith("capture-conversation")))' "$TMP/creq" )
-    cexpect='/secret-check /documents/upload-grant /bucket /api/conversations/capture-conversation
-Bearer pv4s_laptop
-s-pv4-9'
-    if [ "$cstatus" = 0 ] && [ "$cpv4" = "$cexpect" ]; then
-      pass 'a pv4 record and a blueprint-pv4 sign-in: capture posts to the record'"'"'s host as Bearer pv4s_, attached to its session'
-    else
-      fail 'a pv4 record and a blueprint-pv4 sign-in: capture posts to the record'"'"'s host as Bearer pv4s_, attached to its session' \
-        "exit $cstatus; expected [$cexpect]" "actual [$cpv4] stderr: [$( cat "$TMP/cerr" )]"
-    fi
-    # Both records and both sign-ins, for the same host: the TS record and the
-    # blueprint CLI's token keep their place (design R3), the pv4 ones are the
-    # fallback only.
+    printf '{"host":"http://127.0.0.1:%s","sessionId":"s-7","branchAtConnect":"feature/retries","connectedAt":"2026-12-05T00:00:00Z","repository":"github.com/acme/shop"}\n' \
+      "$CAPTURE_PORT" >"$cgd/blueprint-pv4-connection.json"
+    write_transcript "$TMP/claude-pv4.jsonl" claude-pv4 plain
+    capture_hook Stop claude-pv4 "$TMP/claude-pv4.jsonl"
+    cpv4=$( cap_sent "$TMP/claude-pv4.jsonl" '' ) cpv4s=$( python3 -c 'import json,sys; print(" ".join(json.loads(l)["body"].get("session", "-") for l in open(sys.argv[1]) if l.strip() and json.loads(l)["path"].endswith("capture-conversation")))' "$TMP/creq" )
     mkdir -p "$chome/.config/blueprint"
-    cp "$cmain_home/.config/blueprint/credentials.json" "$chome/.config/blueprint/credentials.json"
-    cp "$cmain_work/.git/blueprint-connection.json" "$cwork/.git/blueprint-connection.json"
-    : >"$TMP/creq"
-    capture_hook SessionEnd claude-both "$TMP/claude-7f3a.jsonl" false BLUEPRINT_CAPTURE=always
-    cboth=$( python3 -c 'import json,sys
-reqs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
-print(" ".join(sorted(set(r["auth"] for r in reqs if r["path"] != "/bucket"))))
-print(" ".join(r["body"].get("session", "-") for r in reqs if r["path"].endswith("capture-conversation")))' "$TMP/creq" )
-    cexpect='Bearer pv4k_test
-s-42'
-    if [ "$cstatus" = 0 ] && [ "$cboth" = "$cexpect" ]; then
-      pass 'a TS record beside a pv4 one: capture keeps the TS record and the blueprint CLI token'
+    python3 - "$chome/.config/blueprint/credentials.json" "http://127.0.0.1:$CAPTURE_PORT" <<'PYCR'
+import json, sys
+rec = {"v": 1, "host": sys.argv[2], "token": "pv4k_test", "userId": "u1", "email": "a@b.c", "displayName": "A",
+       "expiresAt": "2099-01-01T00:00:00Z", "createdAt": "2026-10-26T00:00:00Z", "store": "file"}
+json.dump({"v": 1, "accounts": {sys.argv[2]: json.dumps(rec)}}, open(sys.argv[1], "w"))
+PYCR
+    printf '{"host":"http://127.0.0.1:%s","sessionId":"s-42","branchAtConnect":"main","connectedAt":"2026-10-26T00:00:00Z"}\n' \
+      "$CAPTURE_PORT" >"$cgd/blueprint-connection.json"
+    write_transcript "$TMP/claude-ts.jsonl" claude-ts plain
+    capture_hook Stop claude-ts "$TMP/claude-ts.jsonl"
+    cts=$( python3 -c 'import json,sys; r=[json.loads(l) for l in open(sys.argv[1]) if l.strip()]; print(" ".join(sorted({x["auth"] for x in r if x["path"] != "/bucket"})), " ".join(x["body"].get("session", "-") for x in r if x["path"].endswith("capture-conversation")))' "$TMP/creq" )
+    write_transcript "$TMP/claude-env.jsonl" claude-env plain
+    capture_hook Stop claude-env "$TMP/claude-env.jsonl" BLUEPRINT_HOST_URL="http://127.0.0.1:$CAPTURE_PORT" BLUEPRINT_ACCESS_TOKEN=pv4k_env
+    cenvt=$( python3 -c 'import json,sys; r=[json.loads(l) for l in open(sys.argv[1]) if l.strip()]; print(" ".join(sorted({x["auth"] for x in r if x["path"] != "/bucket"})), " ".join(x["body"].get("session", "-") for x in r if x["path"].endswith("capture-conversation")))' "$TMP/creq" )
+    rm -f "$cgd/blueprint-connection.json" "$cgd/blueprint-pv4-connection.json"
+    printf '{"hosts": {"http://127.0.0.1:%s": {"token": "pv4s_ana"}}}\n' "$CAPTURE_PORT" >"$chome/.config/blueprint-pv4/credentials.json"
+    rm -rf "$chome/.config/blueprint"
+    if [ "$cpv4" = ok ] && [ "$cpv4s" = s-7 ] && [ "$cts" = 'Bearer pv4k_test s-42' ] && [ "$cenvt" = 'Bearer pv4k_env -' ]; then
+      pass 'a blueprint-pv4 connect record names the host and the session (s-7) beside two sign-ins; a /blueprint record and the blueprint CLI token come first (s-42); BLUEPRINT_HOST_URL and BLUEPRINT_ACCESS_TOKEN before both, attached to no session'
     else
-      fail 'a TS record beside a pv4 one: capture keeps the TS record and the blueprint CLI token' \
-        "exit $cstatus; expected [$cexpect]" "actual [$cboth] stderr: [$( cat "$TMP/cerr" )]"
+      fail 'a blueprint-pv4 connect record names the host and the session (s-7) beside two sign-ins; a /blueprint record and the blueprint CLI token come first (s-42); BLUEPRINT_HOST_URL and BLUEPRINT_ACCESS_TOKEN before both, attached to no session' \
+        "pv4 record: $cpv4, session [$cpv4s]" "TS record: [$cts], expected [Bearer pv4k_test s-42]" "env: [$cenvt], expected [Bearer pv4k_env -]"
     fi
-    chome=$cmain_home cwork=$cmain_work
 
-    # ── Blueprint unreachable: fail open, one line ──
-    stop_capture_server
-    capture_hook SessionEnd claude-7f3a "$TMP/claude-7f3a.jsonl" false BLUEPRINT_CAPTURE=always
-    cerr=$( cat "$TMP/cerr" ); clines=$( printf '%s\n' "$cerr" | grep -c . )
-    case $cerr in *unreachable*) csaid=1 ;; *) csaid=0 ;; esac
-    if [ "$cstatus" = 0 ] && [ "$clines" = 1 ] && [ "$csaid" = 1 ] && [ ! -s "$TMP/cout" ]; then
-      pass 'Blueprint unreachable at the session end: exit 0 and one line saying so'
+    # ── /blueprint-send: send now ──
+    write_transcript "$TMP/claude-send.jsonl" claude-send plain
+    capture_send -- --transcript "$TMP/claude-send.jsonl"
+    creqs=$( creq_paths ) cverdict=$( cap_sent "$TMP/claude-send.jsonl" '' ) clines=$( wc -l <"$TMP/cout" | tr -d ' ' )
+    if [ "$cstatus" = 0 ] && [ "$creqs" = "$CAP_ALL" ] && [ "$cverdict" = ok ] && [ "$clines" = 1 ]; then
+      pass 'blueprint-send --transcript sends what is new of that conversation now: exit 0, one line'
     else
-      fail 'Blueprint unreachable at the session end: exit 0 and one line saying so' "exit $cstatus; stderr lines $clines" "stderr: [$cerr]"
+      fail 'blueprint-send --transcript sends what is new of that conversation now: exit 0, one line' "exit $cstatus; requests [$creqs]; $cverdict" "stdout: [$( cat "$TMP/cout" )] stderr: [$( cat "$TMP/cerr" )]"
     fi
-    capture_send -- --transcript "$TMP/claude-7f3a.jsonl"
-    cout=$( cat "$TMP/cout" ); clines=$( printf '%s\n' "$cout" | grep -c . )
-    case $cout in *unreachable*) csaid=1 ;; *) csaid=0 ;; esac
+    # BLUEPRINT_CAPTURE=off stops the hook only: blueprint-send is the person
+    # asking to send now, and sends.
+    write_transcript "$TMP/claude-sendoff.jsonl" claude-sendoff plain
+    capture_send BLUEPRINT_CAPTURE=off -- --transcript "$TMP/claude-sendoff.jsonl"
+    creqs=$( creq_paths ) cverdict=$( cap_sent "$TMP/claude-sendoff.jsonl" '' )
+    if [ "$cstatus" = 0 ] && [ "$creqs" = "$CAP_ALL" ] && [ "$cverdict" = ok ]; then
+      pass 'blueprint-send with BLUEPRINT_CAPTURE=off still sends: the setting stops the hook, not send now'
+    else
+      fail 'blueprint-send with BLUEPRINT_CAPTURE=off still sends: the setting stops the hook, not send now' "exit $cstatus; requests [$creqs]; $cverdict"
+    fi
+    cconf="$TMP/cconf"
+    cproj="$cconf/projects/$( python3 -c 'import os,re,sys; print(re.sub(r"[^A-Za-z0-9]", "-", os.path.realpath(sys.argv[1])))' "$cwork" )"
+    mkdir -p "$cproj"
+    write_transcript "$cproj/claude-old.jsonl" claude-old plain
+    write_transcript "$cproj/claude-new.jsonl" claude-new plain
+    touch -t 202601010000 "$cproj/claude-old.jsonl"
+    capture_send CLAUDE_CONFIG_DIR="$cconf" --
+    cnewest=$( cap_sent "$cproj/claude-new.jsonl" '' )
+    capture_send CLAUDE_CONFIG_DIR="$cconf" -- --session-id claude-old
+    cnamed=$( cap_sent "$cproj/claude-old.jsonl" '' )
+    if [ "$cnewest" = ok ] && [ "$cnamed" = ok ]; then
+      pass 'blueprint-send with no arguments sends this project'"'"'s newest conversation, and --session-id the one it names'
+    else
+      fail 'blueprint-send with no arguments sends this project'"'"'s newest conversation, and --session-id the one it names' "newest: $cnewest" "--session-id claude-old: $cnamed"
+    fi
+    write_transcript "$TMP/claude-refused.jsonl" claude-refused plain
+    capture_send -- --transcript "$TMP/claude-refused.jsonl"
+    cout=$( cat "$TMP/cout" ) clines=$( wc -l <"$TMP/cout" | tr -d ' ' )
+    case $cout in *"another org's prefix"*) csaid=1 ;; *) csaid=0 ;; esac
     if [ "$cstatus" = 1 ] && [ "$clines" = 1 ] && [ "$csaid" = 1 ]; then
-      pass 'blueprint-send with Blueprint unreachable: one line, exit 1, nothing sent'
+      pass 'blueprint-send, the capture refused: exit 1 and one line with Blueprint'"'"'s message'
     else
-      fail 'blueprint-send with Blueprint unreachable: one line, exit 1, nothing sent' "exit $cstatus; lines $clines" "stdout: [$cout] stderr: [$( cat "$TMP/cerr" )]"
+      fail 'blueprint-send, the capture refused: exit 1 and one line with Blueprint'"'"'s message' "exit $cstatus; lines $clines" "stdout: [$cout]"
     fi
+
+    # ── No path prints a question or a block decision (concern C3) ──
+    case $( cat "$TMP/cprinted" ) in
+      '') pass 'no capture hook run in this section printed anything: no question, no block decision' ;;
+      *) fail 'no capture hook run in this section printed anything: no question, no block decision' "printed: [$( cat "$TMP/cprinted" )]" ;;
+    esac
 
     # Never blocks, whatever arrives: no payload, garbage, no project dir.
     cbad=''
     for ev in UserPromptSubmit Stop SubagentStop SessionEnd SessionStart; do
       for cscript in $( capture_args "$ev" ); do
-        cap_env BLUEPRINT_CAPTURE=always "$HOOK_SH" "$cscript" >/dev/null 2>&1 </dev/null || cbad="$cbad $ev-empty"
+        cap_env "$HOOK_SH" "$cscript" >/dev/null 2>&1 </dev/null || cbad="$cbad $ev-empty"
         printf 'not json' | cap_env "$HOOK_SH" "$cscript" >/dev/null 2>&1 || cbad="$cbad $ev-garbage"
-        env -u CLAUDE_PROJECT_DIR -u XDG_STATE_HOME HOME="$chome" BLUEPRINT_CAPTURE_FOREGROUND=1 BLUEPRINT_CAPTURE_REPOSITORY=x "$HOOK_SH" "$cscript" >/dev/null 2>&1 </dev/null || cbad="$cbad $ev-no-project"
+        env -u CLAUDE_PROJECT_DIR -u XDG_STATE_HOME HOME="$chome" BLUEPRINT_CAPTURE_FOREGROUND=1 "$HOOK_SH" "$cscript" >/dev/null 2>&1 </dev/null || cbad="$cbad $ev-no-project"
       done
     done
     if [ -z "$cbad" ] && [ -n "$( capture_args Stop )" ]; then
@@ -2020,6 +1641,17 @@ s-42'
     fi
   fi
   stop_capture_server
+  if [ -n "$CAPTURE_PORT" ]; then
+    write_transcript "$TMP/claude-gone.jsonl" claude-gone plain
+    capture_send -- --transcript "$TMP/claude-gone.jsonl"
+    cout=$( cat "$TMP/cout" ) clines=$( wc -l <"$TMP/cout" | tr -d ' ' )
+    case $cout in *'unreachable'*) csaid=1 ;; *) csaid=0 ;; esac
+    if [ "$cstatus" = 1 ] && [ "$clines" = 1 ] && [ "$csaid" = 1 ]; then
+      pass 'blueprint-send with Blueprint unreachable: one line, exit 1, nothing sent'
+    else
+      fail 'blueprint-send with Blueprint unreachable: one line, exit 1, nothing sent' "exit $cstatus; lines $clines" "stdout: [$cout] stderr: [$( cat "$TMP/cerr" )]"
+    fi
+  fi
 fi
 
 # ── The hook wakes a detached worker and returns at once (CAH-1 F6, concern C3) ──
@@ -2029,7 +1661,7 @@ fi
 # its own, stdio closed, and exits; the worker appends one line to
 # <state>/blueprint/capture/worker.log naming the event, the session, the
 # transcript, agent_transcript_path, source and reason. Two things prove the
-# order, not a clock: the stub answers every request after 3 s, and the log is a
+# order, not a clock: the stub answers every request after 1 s, and the log is a
 # FIFO nobody reads while the hook runs, so a worker writing in the foreground
 # blocks the hook, and a line read afterwards was written after it returned.
 # Every other capture case sets BLUEPRINT_CAPTURE_FOREGROUND=1 (cap_env), which
@@ -2164,11 +1796,16 @@ PYLN
 }
 
 if command -v python3 >/dev/null 2>&1 && command -v mkfifo >/dev/null 2>&1; then
-  start_capture_server 3
+  start_capture_server 1
   if [ -z "$CAPTURE_PORT" ]; then
     fail 'the delayed capture stub server starts' 'no port'
   else
     capture_setup
+    # Conversation claude-wake stands at its line u5 in Blueprint, so a wake finds
+    # nothing new until the turn SessionEnd closes is appended (its u6 and u7).
+    write_transcript "$TMP/claude-7f3a.jsonl" claude-wake plain
+    printf '{"claude-wake": "claude-wake-u5"}
+' >"$TMP/creq.seed"
     cstate="$chome/.local/state/blueprint/capture"
     clog="$cstate/worker.log"
     mkdir -p "$cstate"
@@ -2180,8 +1817,9 @@ if command -v python3 >/dev/null 2>&1 && command -v mkfifo >/dev/null 2>&1; then
       fi
       rm -f "$clog"; mkfifo "$clog"
       : >"$TMP/creq"
+      [ "$ev" = SessionEnd ] && write_transcript "$TMP/claude-7f3a.jsonl" claude-wake later
       cap_payload "$ev" claude-wake >"$TMP/cpay"
-      ctimed=$( cap_env BLUEPRINT_CAPTURE=always BLUEPRINT_CAPTURE_FOREGROUND= \
+      ctimed=$( cap_env BLUEPRINT_CAPTURE_FOREGROUND= \
         python3 "$TMP/cap-timed.py" "$TMP/cpay" "$TMP/ctimed" -- "$HOOK_SH" "$cscript" )
       crc=${ctimed%% *} crest=${ctimed#* }
       cms=${crest%% *} cpid=${crest#* }
@@ -2190,9 +1828,9 @@ if command -v python3 >/dev/null 2>&1 && command -v mkfifo >/dev/null 2>&1; then
       cline=$( python3 "$TMP/cap-fifo.py" "$clog" 30 )
       cverdict=$( cap_line_ok "$ev" claude-wake "$cline" )
       if [ "$crc" = 0 ] && [ "$cms" -lt 500 ] && [ ! -s "$TMP/ctimed.out" ] && [ ! -s "$TMP/ctimed.err" ] && [ "$cverdict" = ok ]; then
-        pass "$ev, Blueprint answering after 3 s: the hook exits 0 in under 500 ms printing nothing, and the worker writes its line naming $ev after it returned"
+        pass "$ev, Blueprint answering after 1 s: the hook exits 0 in under 500 ms printing nothing, and the worker writes its line naming $ev after it returned"
       else
-        fail "$ev, Blueprint answering after 3 s: the hook exits 0 in under 500 ms printing nothing, and the worker writes its line naming $ev after it returned" \
+        fail "$ev, Blueprint answering after 1 s: the hook exits 0 in under 500 ms printing nothing, and the worker writes its line naming $ev after it returned" \
           "exit $crc in $cms ms (expected 0 in under 500)" "stdout: [$( cat "$TMP/ctimed.out" )] stderr: [$( cat "$TMP/ctimed.err" )]" "line: [$cline] $cverdict"
       fi
       cdetv=$( printf '%s' "$cdet" | cut -f1 ) ckeys=$( printf '%s' "$cdet" | cut -f2 )
@@ -2211,7 +1849,7 @@ if command -v python3 >/dev/null 2>&1 && command -v mkfifo >/dev/null 2>&1; then
       fi
       if [ "$ev" = SessionEnd ]; then
         # Ana ends the session right after a turn (CAH-1-F6): the send outlives the hook.
-        cexpect='/secret-check /documents/upload-grant /bucket /api/conversations/capture-conversation'
+        cexpect="$CAP_PROGRESS $CAP_SENDS"
         cafter=$( creq_paths )
         if [ "$crc" = 0 ] && [ "$cms" -lt 500 ] && [ -z "$cat_return" ] && [ "$cafter" = "$cexpect" ]; then
           pass 'Ana ends the session right after a turn: the SessionEnd hook returns before Blueprint gets a request, and the worker it woke sends the turn after it'
@@ -2225,7 +1863,7 @@ if command -v python3 >/dev/null 2>&1 && command -v mkfifo >/dev/null 2>&1; then
 
     # Foreground (BLUEPRINT_CAPTURE_FOREGROUND=1): the line is there when the hook returns.
     cscript=$( capture_args Stop )
-    cap_payload Stop claude-fg | cap_env BLUEPRINT_CAPTURE=always "$HOOK_SH" "$cscript" >"$TMP/cout" 2>"$TMP/cerr"
+    cap_payload Stop claude-fg | cap_env "$HOOK_SH" "$cscript" >"$TMP/cout" 2>"$TMP/cerr"
     cstatus=$?
     cline=$( cat "$clog" 2>/dev/null )
     cverdict=$( cap_line_ok Stop claude-fg "$cline" )
@@ -2257,20 +1895,15 @@ if command -v python3 >/dev/null 2>&1 && command -v mkfifo >/dev/null 2>&1; then
       fail 'a 2 MiB prompt: the hook exits 0 and the worker still writes its line' "status and ms: $ctimed" "line: [$( printf '%.200s' "$cline" )] $cverdict"
     fi
     rm -f "$clog"
-    # No python3 on PATH: silent, except one line where the repository opted in to
-    # the capture beside the worker.
+    # No python3 on PATH: silent, exit 0.
     cshabs=$( command -v "$HOOK_SH" )
     cscript=$( capture_args Stop )
     cap_payload Stop claude-nopy | cap_env PATH=/nonexistent "$cshabs" "$cscript" >"$TMP/cout" 2>"$TMP/cerr"
     cstatus=$?
-    cerr=$( cat "$TMP/cerr" )
-    cap_payload Stop claude-nopy | cap_env PATH=/nonexistent BLUEPRINT_CAPTURE_REPOSITORY= "$cshabs" "$cscript" >"$TMP/cout2" 2>"$TMP/cerr2"
-    cstatus2=$?
-    if [ "$cstatus" = 0 ] && [ "$cerr" = 'blueprint-send: python3 is not on PATH; nothing was sent' ] && [ ! -s "$TMP/cout" ] \
-      && [ "$cstatus2" = 0 ] && [ ! -s "$TMP/cerr2" ] && [ ! -s "$TMP/cout2" ]; then
-      pass 'no python3 on PATH: exit 0, one line where the repository opted in, nothing elsewhere'
+    if [ "$cstatus" = 0 ] && [ ! -s "$TMP/cout" ] && [ ! -s "$TMP/cerr" ]; then
+      pass 'no python3 on PATH: exit 0, nothing printed'
     else
-      fail 'no python3 on PATH: exit 0, one line where the repository opted in, nothing elsewhere' "opted in: exit $cstatus, stderr [$cerr]" "not: exit $cstatus2, stderr [$( cat "$TMP/cerr2" )]"
+      fail 'no python3 on PATH: exit 0, nothing printed' "exit $cstatus" "stdout: [$( cat "$TMP/cout" )] stderr: [$( cat "$TMP/cerr" )]"
     fi
   fi
   stop_capture_server
@@ -3088,9 +2721,9 @@ PYW
   else
     fail 'blueprint-precompact-note.sh is registered once, under PreCompact, with no matcher and a 5s timeout' "got: $pc_wiring"
   fi
-  # The capture hook: the ask is a Stop hook (the only one that gives the agent
-  # a turn), the always send a SessionEnd hook; once each, no matcher, and a
-  # timeout that covers the send's four requests (SessionEnd only).
+  # The capture hook wakes the worker on each of its five events and returns at
+  # once (CAH-1 F6): once each, no matcher, 5 s each, since the hook waits for
+  # nothing.
   cap_wiring=$( python3 - "$HOOKS_JSON" <<'PYCW' 2>&1
 import json, sys
 h = json.load(open(sys.argv[1], encoding="utf-8"))["hooks"]
@@ -3103,8 +2736,9 @@ PYCW
   else
     fail 'blueprint-capture.sh is registered once under UserPromptSubmit, Stop, SubagentStop, SessionEnd and SessionStart, 5s each, with no matcher' "got: $cap_wiring"
   fi
-  # The capture's Stop hook does block once (the ask), so its docs say what is
-  # true: it never blocks work. A bare "never blocks" about it is false (F7).
+  # The capture asks nobody (CAH-1 F1): its docs say so, name BLUEPRINT_CAPTURE=off
+  # as the switch and the mask, and keep nothing of the ask, the always mode, the
+  # consent, the pending record or BLUEPRINT_CAPTURE_REPOSITORY.
   cap_words=$( python3 - "$HOOKS_JSON" "$PLUGIN/README.md" "$PLUGIN/hooks/README.md" <<'PYNB' 2>&1
 import json, re, sys
 desc = json.load(open(sys.argv[1], encoding="utf-8"))["description"]
@@ -3114,14 +2748,16 @@ hr = open(sys.argv[3], encoding="utf-8").read()
 start = hr.find("## blueprint-capture.sh")
 texts["hooks/README.md"] = hr[start:hr.find("\n## ", start + 1)] if start >= 0 else ""
 bad = ["%s: no capture text" % k for k, t in texts.items() if len(t) < 40]
-bad += ["%s: %r" % (k, m.group(0)) for k, t in texts.items() for m in re.finditer(r"(?i)never blocks(?! work)\W{0,2}\w*", t)]
+for k, t in texts.items():
+    bad += ["%s: does not say %r" % (k, w) for w in ("nobody is asked", "BLUEPRINT_CAPTURE=off", "[redacted: ") if w.lower() not in t.lower()]
+    bad += ["%s: still says %r" % (k, m.group(0)) for m in re.finditer(r"BLUEPRINT_CAPTURE_REPOSITORY|--consent|\balways\b|pending record|Send this conversation to Blueprint's memory\?|400 characters", t)]
 print("; ".join(bad) or "ok")
 PYNB
 )
   if [ "$cap_words" = ok ]; then
-    pass 'the capture'"'"'s docs say it never blocks work, not that it never blocks'
+    pass 'the capture'"'"'s docs say nobody is asked, BLUEPRINT_CAPTURE=off is the switch and a match is masked, and keep nothing of the ask'
   else
-    fail 'the capture'"'"'s docs say it never blocks work, not that it never blocks' "$cap_words"
+    fail 'the capture'"'"'s docs say nobody is asked, BLUEPRINT_CAPTURE=off is the switch and a match is masked, and keep nothing of the ask' "$cap_words"
   fi
   if python3 -c "import json,sys; json.load(open(sys.argv[1]))" "$HOOKS_JSON" 2>/dev/null; then
     pass 'hooks.json is valid JSON'

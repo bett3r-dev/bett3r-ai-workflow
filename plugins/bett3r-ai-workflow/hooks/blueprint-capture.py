@@ -1,59 +1,52 @@
 #!/usr/bin/env python3
-"""Capture this Claude conversation into Blueprint's memory (ML-1 F28, F17).
+"""Send what is new of a Claude Code conversation to Blueprint (CAH-1).
 
-Two entry points, one send:
+  blueprint-capture.py send [--transcript PATH | --session-id ID]   bin/blueprint-send: send now
 
-  blueprint-capture.py hook   the Stop and SessionEnd hooks (hooks/blueprint-capture.sh)
-  blueprint-capture.py send   bin/blueprint-send, which /blueprint-send and the ask run
+The capture worker (blueprint-capture-worker.py run) calls capture() each time a hook wakes
+it; bin/blueprint-send calls it for the conversation it names, or this project's newest.
+Nobody is asked: BLUEPRINT_CAPTURE=off, the one personal setting, keeps the hook from waking
+the worker at all (blueprint-capture-worker.py).
 
-The repository opts in from its checked-in settings (`env.BLUEPRINT_CAPTURE_REPOSITORY`,
-its name in Blueprint); each person sets BLUEPRINT_CAPTURE to off, ask (the default) or
-always. In `ask`, the first Stop of a session blocks once with an instruction for the
-agent to ask the person; a yes runs `blueprint-send --consent`, which records it, and
-SessionEnd then sends the whole conversation (Blueprint replaces a conversation sent
-again). In `always`, SessionEnd sends unasked. A choice is by message: --redact or
---anyway covers the messages the person was shown when they chose (those of the last
-warning, else of the send) that no earlier choice covers, and an earlier choice is never
-re-decided. Every send keeps each message's choice (a match there redacted, or sent as it
-is); a match not wholly inside chosen messages blocks with the warning, as with no choice.
-After --text (an edit) SessionEnd sends nothing again. A run nobody watches (`claude -p` and the
-SDKs, a lane, a Steward design run) is never asked: the ask would replace its answer.
-A secret SessionEnd finds is left as a pending record of the repository, which the next
-SessionStart in it raises so the person can redact, edit or send anyway.
+One capture, in this order, every failure one line and nothing captured:
 
-A send renders the transcript (prompts and replies in full, tool calls and tool output
-cut to 400 characters, a private key that starts before the cut kept through its END
-marker or, with no END marker of its own, cut at its header; no thinking, meta or
-system lines), runs Blueprint's secret check (POST /secret-check) and stops on a match
-with "This looks like a secret"; otherwise it takes an upload grant (POST
-/documents/upload-grant), posts the bytes to the bucket with the grant's fields and
-their SHA-256 checksum (D44), and names the object to CaptureConversation (D59). Every failure is one line; a hook always exits 0.
-
-Host: BLUEPRINT_HOST_URL, else the /blueprint connect record in the git dir, else, with
-none, the `blueprint-pv4 connect` record there (blueprint-pv4-connection.json); the
-record's sessionId is what the capture is attached to. Token: BLUEPRINT_ACCESS_TOKEN,
-else the blueprint CLI's credentials file (~/.config/blueprint/credentials.json), else
-blueprint-pv4 login's (~/.config/blueprint-pv4/credentials.json), each for the host's origin.
+1. Not in Blueprint's own worktrees (a path holding .blueprint-worktrees/).
+2. The repository is named from the clone's origin remote by blueprint-pv4's repository_of
+   (Blueprint's PlainRepository rules; scripts/fixtures/plain-repository holds the server's
+   vectors, byte for byte).
+3. Host: BLUEPRINT_HOST_URL, else the /blueprint connect record in the git dir, else the
+   blueprint-pv4 connect record, else the one host blueprint-pv4 login signed this laptop in
+   to. The record's sessionId is the Blueprint session the capture is about. Token:
+   BLUEPRINT_ACCESS_TOKEN, else the blueprint CLI's credentials file, else blueprint-pv4
+   login's, for the host's origin.
+4. Once a session it asks Blueprint whether the repository is the organisation's
+   (CapturedRepositories); the answer is kept in <state>/sessions/<session>.json, and a
+   repository that is not sends nothing more.
+5. It asks where the main thread stands (CaptureProgress) and takes the whole lines after
+   that one (ending in a newline) that carry a uuid and the conversation's sessionId.
+6. Binary content (a {"type": "base64", "data": ...} source) becomes "[binary: <n> bytes]";
+   every string value goes to POST /secret-check, the values joined by newlines into pieces
+   under 1 MiB, and a match is masked as [redacted: <rule>] in the values it covers. A line
+   neither changed is sent byte for byte; a changed one is written again as compact JSON.
+7. An upload grant, the bytes to the bucket as text/plain with their SHA-256 checksum, then
+   CaptureConversation names them.
 """
 
 import base64
 import hashlib
+import importlib.machinery
+import importlib.util
 import json
 import os
 import re
-import shlex
+import subprocess
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 
-CUT = 400
-# Only where a cut may fall, never a secret check: that is Blueprint's (POST /secret-check).
-PEM_HEADER = re.compile(r"(?i)-----BEGIN[ A-Z0-9_-]{0,100}PRIVATE KEY(?: BLOCK)?-----")
-PEM_END = re.compile(r"(?i)-----END[ A-Z0-9_-]{0,100}PRIVATE KEY(?: BLOCK)?-----")
-QUESTION = "Send this conversation to Blueprint's memory?"
-SECRET = "This looks like a secret"
+HERE = os.path.dirname(os.path.abspath(__file__))
 TIMEOUT = 5
 # /secret-check reads at most 1 MiB of JSON; each request carries less. The text goes in
 # blocks of BLOCK characters, and each piece repeats the last OVERLAP blocks of the one
@@ -61,22 +54,48 @@ TIMEOUT = 5
 CHECK_BYTES = 900_000
 BLOCK = 8_192
 OVERLAP = 2
-# The entry points `claude -p` and the Agent SDKs run under (CLAUDE_CODE_ENTRYPOINT).
-UNWATCHED = ("sdk-cli", "sdk-ts", "sdk-py", "claude-code-github-action")
+# blueprint-pv4's routes (modules/conversations/module.yaml: CapturedRepositories and
+# CaptureProgress are read models served as JSON rows under /api, CaptureConversation a
+# command taking a JSON body).
+REPOSITORIES_PATH = "/api/conversations/captured-repositories"
+PROGRESS_PATH = "/api/conversations/capture-progress"
+CAPTURE_PATH = "/api/conversations/capture-conversation"
+DESIGN_RUN = re.compile(r"\.blueprint-worktrees/.")
 
-SENT, FAILED, USAGE, BLOCKED = 0, 1, 2, 3
+SENT, FAILED, SKIPPED = 0, 1, 2
 
 
 class Unreachable(Exception):
     pass
 
 
+def _blueprint_pv4():
+    """bin/blueprint-pv4 as a module: its repository_of and signed_in_host are the capture's."""
+    sys.dont_write_bytecode = True
+    path = os.path.join(HERE, "..", "bin", "blueprint-pv4")
+    loader = importlib.machinery.SourceFileLoader("blueprint_pv4", path)
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("blueprint_pv4", loader))
+    loader.exec_module(module)
+    return module
+
+
+PV4 = _blueprint_pv4()
+repository_of = PV4.repository_of
+
+
 # ---- where things are -------------------------------------------------------
 
-def mode_of(env):
-    """off, ask or always; anything else is the default, ask, which sends nothing unasked."""
-    value = (env.get("BLUEPRINT_CAPTURE") or "").strip().lower()
-    return value if value in ("off", "ask", "always") else "ask"
+def home(env):
+    return env.get("HOME") or os.path.expanduser("~")
+
+
+def state_dir(env):
+    base = env.get("XDG_STATE_HOME") or os.path.join(home(env), ".local", "state")
+    return os.path.join(base, "blueprint", "capture")
+
+
+def slug(name):
+    return re.sub(r"[^A-Za-z0-9._-]", "_", name)
 
 
 def git_dir(env, project):
@@ -96,39 +115,47 @@ def git_dir(env, project):
     return gd
 
 
+def origin(project):
+    """The clone's origin remote URL, or ""."""
+    try:
+        out = subprocess.run(["git", "-C", project, "remote", "get-url", "origin"], capture_output=True,
+                             text=True, check=False, timeout=TIMEOUT)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return out.stdout.strip() if out.returncode == 0 else ""
+
+
 def target(env, project):
-    """(host, the Blueprint session the checkout is connected to or ""): the /blueprint
-    connect record, else, when there is none, the `blueprint-pv4 connect` one."""
+    """(host, the Blueprint session the checkout is connected to or ""): BLUEPRINT_HOST_URL,
+    else the /blueprint connect record, else the blueprint-pv4 one, else the one host
+    blueprint-pv4 login signed in to."""
     host = (env.get("BLUEPRINT_HOST_URL") or "").strip()
     if host:
         return host.rstrip("/"), ""
     gd = git_dir(env, project)
-    name = "blueprint-connection.json"
-    if not os.path.exists(os.path.join(gd, name)):
-        name = "blueprint-pv4-connection.json"
+    for name in ("blueprint-connection.json", "blueprint-pv4-connection.json"):
+        try:
+            with open(os.path.join(gd, name), encoding="utf-8") as f:
+                record = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if isinstance(record, dict) and isinstance(record.get("host"), str) and record["host"].strip():
+            about = record.get("sessionId")
+            return record["host"].strip().rstrip("/"), about if isinstance(about, str) else ""
     try:
-        with open(os.path.join(gd, name), encoding="utf-8") as f:
-            record = json.load(f)
-    except (OSError, ValueError):
+        return PV4.signed_in_host("")[0], ""
+    except PV4.Refused:
         return "", ""
-    if not isinstance(record, dict) or not isinstance(record.get("host"), str):
-        return "", ""
-    about = record.get("sessionId")
-    return record["host"].strip().rstrip("/"), about if isinstance(about, str) else ""
-
-
-def home(env):
-    return env.get("HOME") or os.path.expanduser("~")
 
 
 def token_of(env, host):
     if env.get("BLUEPRINT_ACCESS_TOKEN"):
         return env["BLUEPRINT_ACCESS_TOKEN"]
     parts = urllib.parse.urlsplit(host)
-    origin = "%s://%s" % (parts.scheme, parts.netloc)
+    origin_ = "%s://%s" % (parts.scheme, parts.netloc)
     try:
         with open(os.path.join(home(env), ".config", "blueprint", "credentials.json"), encoding="utf-8") as f:
-            secret = json.load(f)["accounts"][origin]
+            secret = json.load(f)["accounts"][origin_]
         token = json.loads(secret)["token"]
     except (OSError, ValueError, KeyError, TypeError):
         token = ""
@@ -137,82 +164,10 @@ def token_of(env, host):
     # blueprint-pv4 login's store: {"hosts": {"<scheme://host[:port]>": {"token": "pv4s_..."}}}.
     try:
         with open(os.path.join(home(env), ".config", "blueprint-pv4", "credentials.json"), encoding="utf-8") as f:
-            token = json.load(f)["hosts"][origin]["token"]
+            token = json.load(f)["hosts"][origin_]["token"]
     except (OSError, ValueError, KeyError, TypeError):
         return ""
     return token if isinstance(token, str) else ""
-
-
-def state_dir(env):
-    base = env.get("XDG_STATE_HOME") or os.path.join(home(env), ".local", "state")
-    return os.path.join(base, "blueprint", "capture")
-
-
-def slug(name):
-    return re.sub(r"[^A-Za-z0-9._-]", "_", name)
-
-
-def marker(env, session_id, kind="asked"):
-    """asked-<id>: the session was asked (or told why not); yes-<id>: its person said yes,
-    holding "text" on its first line after an edit, and after it one "<choice> <message>"
-    line for each message a --redact or --anyway covers; shown-<id>: the messages of the
-    last warning about it."""
-    return os.path.join(state_dir(env), kind + "-" + slug(session_id))
-
-
-def mark(env, session_id, kind="asked", content=""):
-    try:
-        os.makedirs(state_dir(env), mode=0o700, exist_ok=True)
-        with open(marker(env, session_id, kind), "w", encoding="utf-8") as f:
-            f.write(content)
-    except OSError:
-        pass
-
-
-def read_marker(env, session_id, kind):
-    """The marker's lines, or None without it."""
-    try:
-        with open(marker(env, session_id, kind), encoding="utf-8") as f:
-            return f.read().split("\n")
-    except OSError:
-        return None
-
-
-def edited(env, session_id):
-    """None without a yes; True when the yes is an edit's, which is final."""
-    lines = read_marker(env, session_id, "yes")
-    return None if lines is None else lines[0].strip() == "text"
-
-
-def choices_of(env, session_id):
-    """{message: "redact" or "anyway"}: each message's choice, as the yes keeps it."""
-    out = {}
-    for line in (read_marker(env, session_id, "yes") or [])[1:]:
-        choice, _, message = line.partition(" ")
-        if choice in ("redact", "anyway") and message:
-            out[message] = choice
-    return out
-
-
-def shown_of(env, session_id):
-    """The messages (sha256 of their transcript lines) the last warning showed, or None."""
-    lines = read_marker(env, session_id, "shown")
-    return None if lines is None else {line for line in lines if line}
-
-
-def pending_dir(env, repository):
-    """The secrets found at a SessionEnd of this repository, one JSON file a conversation."""
-    return os.path.join(state_dir(env), "pending", slug(repository))
-
-
-def unwatched(env, project, cwd):
-    """True in a run nobody answers: `claude -p` or an SDK, a lane, a Steward design run."""
-    if (env.get("CLAUDE_CODE_ENTRYPOINT") or "") in UNWATCHED:
-        return True
-    for d in (project, cwd):
-        if d and (os.path.isfile(os.path.join(d, ".work", "lane.yaml")) or re.search(r"\.blueprint-worktrees/.", d)):
-            return True
-    return False
 
 
 def find_transcript(env, project, session_id):
@@ -233,122 +188,52 @@ def find_transcript(env, project, session_id):
 
 # ---- what is sent -----------------------------------------------------------
 
-def cut(text):
-    """The first CUT characters, extended so a private key whose header starts before
-    the cut is kept through its END marker and the secret check sees it whole. A
-    header before the cut with no END marker of its own (none after it, or another
-    header before the next one) moves the cut back to its start, so nothing of that
-    key, nor anything after it, is kept."""
-    end = CUT
-    for m in PEM_HEADER.finditer(text):
-        if m.start() >= end:
-            break
-        close = PEM_END.search(text, m.end())
-        later = PEM_HEADER.search(text, m.end())
-        if not close or (later and later.start() < close.start()):
-            end = m.start()
-            break
-        end = max(end, close.end())
-    return text if len(text) <= end else text[:end] + " [cut: %d more characters]" % (len(text) - end)
-
-
-def result_text(content):
-    if isinstance(content, str):
-        return content
-    out = []
-    for block in content if isinstance(content, list) else []:
-        if isinstance(block, dict) and block.get("type") == "text":
-            out.append(str(block.get("text", "")))
-        elif isinstance(block, dict):
-            out.append("[%s]" % block.get("type", "?"))
-    return "\n".join(out)
-
-
-def parts_of(raw):
-    """One transcript line as text: prompts and replies in full, tool calls and output cut."""
-    try:
-        entry = json.loads(raw)
-    except ValueError:
-        return []
-    if not isinstance(entry, dict) or entry.get("isMeta") or entry.get("isSidechain"):
-        return []
-    kind = entry.get("type")
-    if kind not in ("user", "assistant"):
-        return []
-    content = (entry.get("message") or {}).get("content")
-    if isinstance(content, str):
-        return ["%s: %s" % (kind, content)]
-    parts = []
-    for block in content if isinstance(content, list) else []:
-        if not isinstance(block, dict):
+def new_lines(path, conversation, after):
+    """[(raw line, entry)]: the whole lines after the one whose uuid is after (all, with
+    after ""), that carry a uuid and whose sessionId is the conversation; None when no
+    line carries after."""
+    with open(path, "rb") as f:
+        data = f.read()
+    out, found = [], not after
+    for raw in data.split(b"\n")[:-1]:  # what follows the last newline is not a whole line yet
+        try:
+            entry = json.loads(raw.decode("utf-8"))
+        except ValueError:
             continue
-        if block.get("type") == "text":
-            parts.append("%s: %s" % (kind, block.get("text", "")))
-        elif block.get("type") == "tool_use":
-            parts.append("tool call %s: %s" % (block.get("name", "?"), cut(json.dumps(block.get("input", {}), ensure_ascii=False))))
-        elif block.get("type") == "tool_result":
-            parts.append("tool output: %s" % cut(result_text(block.get("content", ""))))
-    return parts
+        if not isinstance(entry, dict) or not isinstance(entry.get("uuid"), str) or not entry["uuid"]:
+            continue
+        if not found:
+            found = entry["uuid"] == after
+        elif entry.get("sessionId") == conversation:
+            out.append((raw, entry))
+    return out if found else None
 
 
-def messages(path):
-    """[(id, parts)] of the transcript, in order; a message's id is the sha256 of its line."""
-    with open(path, encoding="utf-8", errors="replace") as f:
-        return [(hashlib.sha256(raw.encode("utf-8")).hexdigest(), parts_of(raw)) for raw in f]
+def unbinary(node):
+    """Each base64 source's data in node replaced by "[binary: <n> bytes]"; True when one was."""
+    changed = False
+    if isinstance(node, dict):
+        if node.get("type") == "base64" and isinstance(node.get("data"), str):
+            data = node["data"].strip()
+            node["data"] = "[binary: %d bytes]" % (len(data) * 3 // 4 - (len(data) - len(data.rstrip("="))))
+            changed = True
+        for value in node.values():
+            changed = unbinary(value) or changed
+    elif isinstance(node, list):
+        for value in node:
+            changed = unbinary(value) or changed
+    return changed
 
 
-def render(msgs, choices=None):
-    """(text, pieces): the conversation as text, and [start, end, choice] covering all of
-    it, choice being the message's in choices (None for one without), the "\n\n" between
-    two parts the more careful of theirs (redact over anyway, None over both)."""
-    parts, pieces, at = [], [], 0
-    choices = choices or {}
-    for message, texts in msgs:
-        for text in texts:
-            choice = choices.get(message)
-            if parts:
-                before = pieces[-1][2]
-                pieces.append([at, at + 2, None if None in (before, choice) else
-                               "redact" if "redact" in (before, choice) else "anyway"])
-                at += 2
-            pieces.append([at, at + len(text), choice])
-            parts.append(text)
-            at += len(text)
-    pieces.append([at, at + 1, None])
-    return "\n\n".join(parts) + "\n", pieces
-
-
-def chosen(span, pieces):
-    """A span's choice: None unless every character of it lies in chosen text; "redact" if
-    any of it lies in text chosen to be redacted; else "anyway"."""
-    start, end = span[0], max(span[1], span[0] + 1)
-    seen = {p[2] for p in pieces if p[0] < end and start < p[1] and p[0] < p[1]}
-    if not seen or None in seen:
-        return None
-    return "redact" if "redact" in seen else "anyway"
-
-
-# ---- Blueprint --------------------------------------------------------------
-
-def request(url, body, headers):
-    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT) as res:
-            return res.status, res.read()
-    except urllib.error.HTTPError as e:
-        return e.code, e.read()
-    except (urllib.error.URLError, OSError, ValueError) as e:
-        raise Unreachable(str(getattr(e, "reason", e)))
-
-
-def post_json(host, token, path, obj):
-    status, raw = request(host + path, json.dumps(obj).encode(), {
-        "Content-Type": "application/json", "Accept": "application/json", "Authorization": "Bearer " + token})
-    try:
-        answer = json.loads(raw or b"{}")
-    except ValueError:
-        answer = {}
-    return status, answer if isinstance(answer, dict) else {}
+def strings(node, out):
+    """Each string value in node as (container, key), in order."""
+    items = node.items() if isinstance(node, dict) else enumerate(node) if isinstance(node, list) else ()
+    for key, value in items:
+        if isinstance(value, str):
+            out.append((node, key))
+        elif isinstance(value, (dict, list)):
+            strings(value, out)
+    return out
 
 
 def chunks(text):
@@ -387,7 +272,7 @@ def secret_spans(host, token, text):
     spans = []
     for offset, piece in chunks(text):
         status, answer = post_json(host, token, "/secret-check", {"text": piece})
-        if status != 200 or not isinstance(answer.get("spans"), list):
+        if status != 200 or not isinstance(answer, dict) or not isinstance(answer.get("spans"), list):
             return "the secret check answered %d; nothing was sent" % status
         found = [s for s in answer["spans"] if isinstance(s, dict)]
         at = from_utf16(piece, [s.get("start", 0) for s in found] + [s.get("end", 0) for s in found])
@@ -410,26 +295,107 @@ def redact(text, spans):
     return "".join(out)
 
 
+def masked(host, token, lines):
+    """(the object's bytes, how many secrets were masked) for lines, or a string saying why
+    the secret check could not run."""
+    entries = [entry for _, entry in lines]
+    changed = [unbinary(entry) for entry in entries]
+    slots = [(i, c, k) for i, entry in enumerate(entries) for c, k in strings(entry, [])]
+    values = [c[k] for _, c, k in slots]
+    spans = secret_spans(host, token, "\n".join(values))
+    if isinstance(spans, str):
+        return spans
+    at = 0
+    for (i, c, k), value in zip(slots, values):
+        end = at + len(value)
+        mine = [(max(s, at) - at, min(e, end) - at, rule) for s, e, rule in spans if s < end and at < e]
+        if mine:
+            c[k] = redact(value, mine)
+            changed[i] = True
+        at = end + 1
+    # A lone surrogate (JSON "\\udXXX", as JavaScript writes half an emoji) is written back as that escape.
+    out = [json.dumps(entry, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "backslashreplace") if changed[i]
+           else raw for i, ((raw, _), entry) in enumerate(zip(lines, entries))]
+    return b"".join(line + b"\n" for line in out), len(spans)
+
+
+# ---- Blueprint --------------------------------------------------------------
+
+def request(url, body, headers, method="POST"):
+    req = urllib.request.Request(url, data=body, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as res:
+            return res.status, res.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        raise Unreachable(str(getattr(e, "reason", e)))
+
+
+def answer_of(raw):
+    try:
+        return json.loads(raw or b"{}")
+    except ValueError:
+        return {}
+
+
+def post_json(host, token, path, obj):
+    status, raw = request(host + path, json.dumps(obj).encode(), {
+        "Content-Type": "application/json", "Accept": "application/json", "Authorization": "Bearer " + token})
+    return status, answer_of(raw)
+
+
+def get_rows(host, token, path, query):
+    """(status, rows) of a read model's /api read."""
+    status, raw = request(host + path + "?" + urllib.parse.urlencode(query), None, {
+        "Accept": "application/json", "Authorization": "Bearer " + token}, method="GET")
+    rows = answer_of(raw)
+    return status, [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else None
+
+
+def organisations(env, host, token, conversation, repository):
+    """True when the repository is one of the organisation's, asked once a session; False
+    when not; a string saying why Blueprint could not answer."""
+    path = os.path.join(state_dir(env), "sessions", slug(conversation) + ".json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            kept = json.load(f)
+        if kept.get("repository") == repository and isinstance(kept.get("captured"), bool):
+            return kept["captured"]
+    except (OSError, ValueError, AttributeError):
+        pass
+    status, rows = get_rows(host, token, REPOSITORIES_PATH, {"repository": repository})
+    if status != 200 or rows is None:
+        return "Blueprint's CapturedRepositories answered %d; nothing was sent" % status
+    captured = any(r.get("repository") == repository for r in rows)
+    try:
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"repository": repository, "captured": captured}, f)
+    except OSError:
+        pass
+    return captured
+
+
 def multipart(fields, data):
     boundary = uuid.uuid4().hex
     out = []
     for k, v in fields:
         out.append(('--%s\r\nContent-Disposition: form-data; name="%s"\r\n\r\n%s\r\n' % (boundary, k, v)).encode())
-    out.append(('--%s\r\nContent-Disposition: form-data; name="file"; filename="conversation.txt"\r\n'
+    out.append(('--%s\r\nContent-Disposition: form-data; name="file"; filename="segment.jsonl"\r\n'
                 'Content-Type: text/plain\r\n\r\n' % boundary).encode())
     out.append(data)
     out.append(("\r\n--%s--\r\n" % boundary).encode())
     return b"".join(out), "multipart/form-data; boundary=" + boundary
 
 
-def upload_and_capture(host, token, repository, conversation, about, data):
-    """(code, line): the grant, the bytes to the bucket, then CaptureConversation."""
+def upload(host, token, data):
+    """(object url, "") once the bytes are in the bucket, else ("", why)."""
     digest = hashlib.sha256(data).digest()
-    sha = digest.hex()
-    status, grant = post_json(host, token, "/documents/upload-grant", {"sha": sha, "size": len(data), "type": "text/plain"})
-    if status != 200 or not isinstance(grant.get("fields"), dict) or not grant.get("url"):
-        why = grant.get("error") or "answered %d" % status
-        return FAILED, "the upload was not granted (%s); nothing was sent" % why
+    status, grant = post_json(host, token, "/documents/upload-grant", {"sha": digest.hex(), "size": len(data), "type": "text/plain"})
+    if status != 200 or not isinstance(grant, dict) or not isinstance(grant.get("fields"), dict) or not grant.get("url"):
+        why = grant.get("error") if isinstance(grant, dict) and grant.get("error") else "answered %d" % status
+        return "", "the upload was not granted (%s); nothing was sent" % why
     fields = [(str(k), str(v)) for k, v in grant["fields"].items()]
     names = {k for k, _ in fields}
     if "Content-Type" not in names:
@@ -439,240 +405,102 @@ def upload_and_capture(host, token, repository, conversation, about, data):
     body, kind = multipart(fields, data)
     status, _ = request(grant["url"], body, {"Content-Type": kind})
     if not 200 <= status < 300:
-        return FAILED, "the store refused the upload (%d); nothing was captured" % status
-    capture = {"repository": repository, "conversation": conversation, "url": grant.get("object_url", ""), "sha": sha, "size": len(data)}
-    if about:
-        capture["session"] = about
-    status, answer = post_json(host, token, "/api/conversations/capture-conversation", capture)
-    if not 200 <= status < 300:
-        return FAILED, "CaptureConversation was refused (%s); the conversation is not in the memory" % (
-            answer.get("message") or answer.get("error") or status)
-    return SENT, "sent this conversation (%s, %d bytes) to Blueprint's memory of %s." % (conversation, len(data), repository)
+        return "", "the store refused the upload (%d); nothing was captured" % status
+    return str(grant.get("object_url", "")), ""
 
 
-def send(env, project, transcript, session_id, text_file="", choice=""):
-    """(code, lines) for one send. choice is "", "redact" or "anyway", and covers the
-    messages of the last warning (else every one) that no earlier choice covers; a match
-    wholly inside chosen messages is redacted or sent as it is, any other blocks."""
-    repository = (env.get("BLUEPRINT_CAPTURE_REPOSITORY") or "").strip()
-    if not repository:
-        return FAILED, ["this repository does not capture conversations: its settings name no BLUEPRINT_CAPTURE_REPOSITORY; nothing was sent"]
-    if not transcript:
-        transcript = find_transcript(env, project, session_id)
-    if not transcript or not os.path.isfile(transcript):
-        return FAILED, ["no transcript of this conversation was found; nothing was sent"]
-    conversation = session_id or os.path.splitext(os.path.basename(transcript))[0]
-    host, about = target(env, project)
-    if not host:
-        return FAILED, ["no Blueprint host: run /blueprint connect or set BLUEPRINT_HOST_URL; nothing was sent"]
-    token = token_of(env, host)
-    if not token:
-        return FAILED, [no_token(host) + "; nothing was sent"]
-    try:
-        msgs, pieces, choices = [], [], {}
-        if text_file:  # an edit is new text: it covers nothing
-            with open(text_file, encoding="utf-8") as f:
-                text = f.read()
-        else:
-            msgs = messages(transcript)
-            choices = choices_of(env, conversation)
-            if choice:
-                shown = shown_of(env, conversation)
-                for message, _ in msgs:
-                    if (shown is None or message in shown) and message not in choices:
-                        choices[message] = choice
-            text, pieces = render(msgs, choices)
-        spans = secret_spans(host, token, text)
-        if isinstance(spans, str):
-            return FAILED, [spans]
-        new = [s for s in spans if chosen(s, pieces) is None]
-        if new:
-            return BLOCKED, blocked(env, text, new, transcript, conversation, msgs)
-        text = redact(text, [s for s in spans if chosen(s, pieces) == "redact"])
-        code, line = upload_and_capture(host, token, repository, conversation, about, text.encode("utf-8"))
-    except Unreachable as e:
-        return FAILED, ["Blueprint is unreachable at %s (%s); nothing was sent. /blueprint-send retries." % (host, e)]
-    except OSError as e:
-        return FAILED, ["could not read the conversation (%s); nothing was sent" % e]
-    if code == SENT:
-        # A send is its person's yes, and each message's choice is kept: the session's end
-        # sends it again, whole, those messages the same way and the rest checked afresh;
-        # an edited text is final and is not sent again.
-        mark(env, conversation)
-        kept = "text" if text_file else "\n".join([""] + ["%s %s" % (c, m) for m, c in sorted(choices.items())])
-        mark(env, conversation, "yes", kept)
-    return code, [line]
+# ---- the capture --------------------------------------------------------------
+
+def no_login():
+    return "no Blueprint login on this laptop: run `blueprint-pv4 login --host <url>`; nothing was sent"
 
 
 def no_token(host):
-    return ("no Blueprint sign-in for %s that blueprint-send can read (one kept in the OS keychain, the blueprint "
-            "CLI's default, cannot be read here): run `! blueprint login --host %s --store file`, or set "
-            "BLUEPRINT_ACCESS_TOKEN" % (host, host))
+    return "no Blueprint sign-in for %s: run `blueprint-pv4 login --host %s`; nothing was sent" % (host, host)
 
 
-def consent(env, transcript, session_id):
-    """(code, lines): the person's yes, recorded; SessionEnd sends the whole conversation."""
-    if not (env.get("BLUEPRINT_CAPTURE_REPOSITORY") or "").strip():
-        return FAILED, ["this repository does not capture conversations: its settings name no BLUEPRINT_CAPTURE_REPOSITORY; nothing was recorded"]
-    conversation = session_id or (os.path.splitext(os.path.basename(transcript))[0] if transcript else "")
-    if not conversation:
-        return USAGE, ["blueprint-send --consent needs --session-id or --transcript"]
-    mark(env, conversation)
-    if edited(env, conversation) is None:  # a send's choices stay
-        mark(env, conversation, "yes")
-    return SENT, ["recorded the yes: this conversation goes to Blueprint's memory, whole, when this session ends, "
-                  "the secret check first."]
-
-
-def blocked(env, text, spans, transcript, conversation, msgs):
-    """The warning and the three ways on, whose choice covers the messages it shows; the
-    secret itself is never printed."""
-    if msgs:
-        mark(env, conversation, "shown", "\n".join(message for message, _ in msgs))
-    edit = os.path.join(state_dir(env), re.sub(r"[^A-Za-z0-9._-]", "_", conversation) + ".txt")
+def capture(env, project, cwd, transcript, session_id):
+    """(SENT, FAILED or SKIPPED, one line): what is new of the conversation, sent."""
+    if any(d and DESIGN_RUN.search(d) for d in (project, cwd)):
+        return SKIPPED, "a Blueprint design run (.blueprint-worktrees/) is not captured"
+    if not transcript:
+        transcript = find_transcript(env, project, session_id)
+    if not transcript or not os.path.isfile(transcript):
+        return FAILED, "no transcript of this conversation was found; nothing was sent"
+    conversation = session_id or os.path.splitext(os.path.basename(transcript))[0]
+    remote = origin(project)
+    repository = repository_of(remote) if remote else ""
+    if not repository:
+        return SKIPPED, "this clone has no origin remote; nothing was sent"
+    host, about = target(env, project)
+    if not host:
+        return FAILED, no_login()
+    token = token_of(env, host)
+    if not token:
+        return FAILED, no_token(host)
     try:
-        os.makedirs(state_dir(env), mode=0o700, exist_ok=True)
-        fd = os.open(edit, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(text)
-    except OSError:
-        edit = ""
-    rules = sorted({rule for _, _, rule in spans})
-    line = text.count("\n", 0, spans[0][0]) + 1
-    again = "blueprint-send --transcript %s" % shlex.quote(transcript)
-    lines = [
-        "%s: %d match%s of %s, the first on line %d of the conversation. Nothing was sent." % (
-            SECRET, len(spans), "" if len(spans) == 1 else "es", ", ".join(rules), line),
-        "Ask the person which of the three:",
-        "  Redact and send (each secret replaced by a marker): %s --redact" % again,
-    ]
-    if edit:
-        lines.append("  Edit: change %s, then: %s --text %s" % (shlex.quote(edit), again, shlex.quote(edit)))
-    lines += [
-        "  Send anyway: %s --anyway" % again,
-        "Sent text cannot be erased today.",
-    ]
-    return lines
-
-
-# ---- the entry points -------------------------------------------------------
-
-def ask(session_id):
-    yes = "blueprint-send --consent --session-id %s" % shlex.quote(session_id)
-    return ("blueprint: before you finish, ask the person, once and in one message: \"%s\" with a one-line summary "
-            "of what this conversation was about. If they say yes, run `%s`: it records the yes, and the whole "
-            "conversation is sent when this session ends, the secret check first. If they say no, send nothing: do "
-            "not run it, and do not ask again in this session; /blueprint-send sends it any time." % (QUESTION, yes))
-
-
-def leave_pending(env, repository, conversation, lines):
-    """Keep a found secret for the next session in this repository to raise."""
-    try:
-        os.makedirs(pending_dir(env, repository), mode=0o700, exist_ok=True)
-        fd = os.open(os.path.join(pending_dir(env, repository), slug(conversation) + ".json"),
-                     os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump({"conversation": conversation, "lines": lines}, f)
-    except OSError:
-        return False
-    return True
-
-
-def raise_pending(env, repository):
-    """Each pending secret of this repository, as an instruction to the agent, once."""
-    folder = pending_dir(env, repository)
-    try:
-        names = sorted(n for n in os.listdir(folder) if n.endswith(".json"))
-    except OSError:
-        return
-    for name in names:
-        path = os.path.join(folder, name)
-        try:
-            with open(path, encoding="utf-8") as f:
-                record = json.load(f)
-            os.remove(path)
-        except (OSError, ValueError):
-            continue
-        if not isinstance(record, dict) or not isinstance(record.get("lines"), list):
-            continue
-        print("blueprint: conversation %s, from an earlier session in this repository, was not sent to Blueprint's "
-              "memory. Tell the person before anything else, in one message:" % record.get("conversation", "?"))
-        print("\n".join(str(line) for line in record["lines"]))
-
-
-def hook(env, stdin):
-    try:
-        payload = json.loads(stdin.read() or "{}")
-    except ValueError:
-        payload = {}
-    if not isinstance(payload, dict):
-        payload = {}
-    repository = (env.get("BLUEPRINT_CAPTURE_REPOSITORY") or "").strip()
-    mode = mode_of(env)
-    if not repository or mode == "off":
-        return 0
-    event = payload.get("hook_event_name")
-    session_id = payload.get("session_id") if isinstance(payload.get("session_id"), str) else ""
-    transcript = payload.get("transcript_path") if isinstance(payload.get("transcript_path"), str) else ""
-    cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else ""
-    project = env.get("CLAUDE_PROJECT_DIR") or cwd or os.getcwd()
-    if event == "SessionStart":
-        if not unwatched(env, project, cwd):
-            raise_pending(env, repository)
-    elif event == "Stop" and mode == "ask":
-        if payload.get("stop_hook_active") is True or not session_id or unwatched(env, project, cwd):
-            return 0
-        host, _ = target(env, project)
-        if not host or os.path.exists(marker(env, session_id)):
-            return 0
-        mark(env, session_id)
-        if not token_of(env, host):
-            print("blueprint-send: not asking to send this conversation: " + no_token(host), file=sys.stderr)
-            return 0
-        print(json.dumps({"decision": "block", "reason": ask(session_id)}))
-    elif event == "SessionEnd" and session_id and (mode == "always" or edited(env, session_id) is not None):
-        if edited(env, session_id):
-            print("blueprint-send: not sending this conversation again: it was sent as the person edited it.", file=sys.stderr)
-            return 0
-        code, lines = send(env, project, transcript, session_id)
-        if code == BLOCKED:
-            kept = leave_pending(env, repository, session_id, lines)
-            again = "--transcript " + shlex.quote(transcript) if transcript else "--session-id " + shlex.quote(session_id)
-            lines = ["%s %sRun blueprint-send %s to redact, edit or send anyway." % (
-                lines[0], "The next session in this repository raises it. " if kept else "", again)]
-        print("blueprint-send: " + lines[0], file=sys.stderr)
-    return 0
+        ours = organisations(env, host, token, conversation, repository)
+        if isinstance(ours, str):
+            return FAILED, ours
+        if not ours:
+            return SKIPPED, "%s is not one of the organisation's repositories in Blueprint; nothing was sent" % repository
+        status, rows = get_rows(host, token, PROGRESS_PATH, {"repository": repository, "conversation": conversation})
+        if status != 200 or rows is None:
+            return FAILED, "Blueprint's CaptureProgress answered %d; nothing was sent" % status
+        after = next((str(r.get("last") or "") for r in rows if not r.get("thread")), "")
+        lines = new_lines(transcript, conversation, after)
+        if lines is None:
+            return FAILED, "Blueprint has captured %s through line %s, which the transcript does not hold; nothing was sent" % (
+                conversation, after)
+        if not lines:
+            return SENT, "nothing new in %s" % conversation
+        prepared = masked(host, token, lines)
+        if isinstance(prepared, str):
+            return FAILED, prepared
+        data, secrets = prepared
+        url, why = upload(host, token, data)
+        if why:
+            return FAILED, why
+        # CaptureConversation's fields (blueprint-pv4 modules/conversations/module.yaml:221-241);
+        # thread, after and branch are optional there, and left out when blank: the main thread,
+        # its first segment, a line naming no branch.
+        body = {"repository": repository, "conversation": conversation, "last": lines[-1][1]["uuid"],
+                "lines": len(lines), "url": url, "sha": hashlib.sha256(data).hexdigest(), "size": len(data)}
+        if after:
+            body["after"] = after
+        branch = next((e["gitBranch"] for _, e in lines if isinstance(e.get("gitBranch"), str) and e["gitBranch"]), "")
+        if branch:
+            body["branch"] = branch
+        if about:
+            body["session"] = about
+        status, answer = post_json(host, token, CAPTURE_PATH, body)
+        if not 200 <= status < 300:
+            said = answer.get("message") or answer.get("error") if isinstance(answer, dict) else ""
+            return FAILED, "CaptureConversation was refused (%s); the lines are not captured" % (said or status)
+    except Unreachable as e:
+        return FAILED, "Blueprint is unreachable at %s (%s); nothing was sent" % (host, e)
+    except OSError as e:
+        return FAILED, "could not read the conversation (%s); nothing was sent" % e
+    return SENT, "sent %d lines of %s to Blueprint's capture of %s; %d secret%s masked" % (
+        len(lines), conversation, repository, secrets, "" if secrets == 1 else "s")
 
 
 def main(argv, env):
-    if argv[:1] == ["hook"]:
-        try:
-            return hook(env, sys.stdin)
-        except Exception as e:  # a hook never blocks work
-            print("blueprint-send: the capture hook failed (%s); nothing was sent" % e, file=sys.stderr)
-            return 0
     if argv[:1] != ["send"]:
-        print("usage: blueprint-send [--transcript PATH | --session-id ID] [--text FILE] [--redact | --anyway | --consent]", file=sys.stderr)
-        return USAGE
-    opts, args = {"choice": ""}, argv[1:]
+        print("usage: blueprint-send [--transcript PATH | --session-id ID]", file=sys.stderr)
+        return 2
+    opts, args = {}, argv[1:]
     while args:
         a = args.pop(0)
-        if a in ("--transcript", "--session-id", "--text") and args:
+        if a in ("--transcript", "--session-id") and args:
             opts[a] = args.pop(0)
-        elif a in ("--redact", "--anyway", "--consent"):
-            opts["choice"] = a[2:]
         else:
             print("blueprint-send: unknown argument %s" % a, file=sys.stderr)
-            return USAGE
+            return 2
     project = env.get("CLAUDE_PROJECT_DIR") or os.getcwd()
-    if opts["choice"] == "consent":
-        code, lines = consent(env, opts.get("--transcript", ""), opts.get("--session-id", ""))
-        print("\n".join(lines))
-        return code
-    code, lines = send(env, project, opts.get("--transcript", ""), opts.get("--session-id", ""),
-                       opts.get("--text", ""), opts["choice"])
-    print("\n".join(lines))
-    return code
+    code, line = capture(env, project, "", opts.get("--transcript", ""), opts.get("--session-id", ""))
+    print("blueprint-send: " + line)
+    return 0 if code == SENT else 1
 
 
 if __name__ == "__main__":
