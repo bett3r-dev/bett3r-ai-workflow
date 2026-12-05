@@ -137,3 +137,27 @@ sources: [code:capture, code:captured (plugins/bett3r-ai-workflow/hooks/blueprin
 rejected: let Unreachable end the whole send with "nothing was sent" — false once the main thread was captured, and slice 6's status reads the line · try every remaining thread after Blueprint stopped answering — a 5 s timeout per thread for nothing
 supersedes: —
 A refusal, a failed secret check or a lost line on one thread fails that thread only. When Blueprint stops answering, the line keeps what was sent, names the thread it stopped at, what of it was captured ("the first N of M segments are captured"), and "the N thread(s) after it were not sent"; those go on the next wake from where each thread stands. This also corrects the older main-thread case where segment 2 or later failed (checked in-process). A main-thread failure now ends "nothing was captured" rather than "nothing was sent". Fix rounds: 2 (design-silent: the Unreachable path; oracle-wrong: the suffix and stop were unpinned).
+
+## D18 — Blueprint is asked where each thread stands on every wake; the saved place is only where to start reading
+kind: deviation
+step: build · slice: 5 · decidedBy: verifier
+sources: [design:"The hook (plugin)" ("Before preparing anything it asks … where each thread stands"), fork CAH-1-F14, fork CAH-1-F7, .work/slices.yaml slice 5]
+rejected: ask only when the saved place is lost or after a refusal, as the slice text says — an erased conversation must stop before anything is uploaded (F14), which needs the read first, and slice 2 pins that order
+supersedes: —
+The saved place (`<state>/places/<conversation>.json`: per thread the last line Blueprint holds and its byte offsets, plus an erased mark) lets the read start after that line while the bytes there are still that line; otherwise the file is read from the start. So "saved place L14, Blueprint at L9" cannot cause a refusal alone; the test makes one with a progress answer that lags. After a refusal the worker asks once per thread per wake and continues from Blueprint's line; a line the file lacks marks the thread diverged in the status file. [doc] follow-up: slice 5's behaviour and scenario text in the plan should say this.
+
+## D19 — One send per conversation under a lock the system frees; every request and send is bounded
+kind: silent-seam
+step: build · slice: 5 · decidedBy: verifier
+sources: [code:wait_for, code:request, code:unwatched (plugins/bett3r-ai-workflow/hooks/blueprint-capture.py, blueprint-capture-worker.py), fork CAH-1-F6, hooks.json]
+rejected: a lock file created and deleted per send — a killed worker would block its conversation for good (a test now proves flock is freed after kill -9) · hand the work to the running worker — the owner's walk says the second waits and sends only what the first did not
+supersedes: —
+`<state>/locks/<conversation>.lock` (flock; msvcrt on Windows, unpinned here) is taken before anything is read. A send's lifetime is 300 s including the lock wait (BLUEPRINT_CAPTURE_LIFETIME_S), each request 30 s in total on a daemon thread (BLUEPRINT_CAPTURE_REQUEST_S); a timeout reads the same reason whichever timer fires first (fix round 1). Stop waits for its send, up to 50 s (BLUEPRINT_CAPTURE_STOP_WAIT_S), only in a run nobody watches (sdk entrypoints, a lane); hooks.json gives Stop 60 s, the others 5 s. The status file `<state>/status/<slug(conversation)>.json` holds at, conversation, repository, failed, outcome and diverged (thread → Blueprint's line), written after every send that got the lock; slice 6 reads it. Fix rounds: 1 (oracle-wrong: the lock's release on death was unpinned).
+
+## D20 — A stretch is skipped only when the secret check refuses its text
+kind: shipped-finding
+step: build · slice: 5 · decidedBy: verifier
+sources: [code:send_thread (blueprint-capture.py), /home/tomas/bp-pv4-3/handroutes/secret_check_serve.go:33-35, /home/tomas/bp-pv4-3/handroutes/document_upload_grant_serve.go:56, /home/tomas/bp-pv4-3/modules/conversations/module.yaml:242-256]
+rejected: —
+supersedes: —
+Text the check refuses (a 4xx other than 401, 403, 408, 429) is checked again line by line, three tries each, and a run it still refuses goes as SkipCapture with the check's answer. A 5xx, an unreachable Blueprint or a store refusal stays a failure the next wake retries. Open (medium): the real /secret-check rarely refuses (only non-JSON or over 1 MiB, which chunks() avoids), and a single line still over 50 MB after the size fit would be refused by the upload grant for good and block its thread. Deciding what "can never be prepared" covers is owed. Low: the lock-death test does not assert the held request arrived before the kill (the mutant shows it is not vacuous today).
