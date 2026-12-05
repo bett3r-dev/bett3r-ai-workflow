@@ -1,5 +1,5 @@
 {
-  "description": "BLUEPRINT design-board hooks: puts the pending-edit count in front of a prompt while the user has unsynced board changes, and tells a session at t=0 to open the board's summon channel when a board is serving this repo and nobody is holding it. Both are inert in every repo without a .blueprint/ directory, except that the SessionStart hook also speaks in a checkout whose git dir holds a /blueprint connect record, to tell it to start blueprint listen when no listener holds the summon socket. Plus the lane git guard: in an unattended lane (.work/lane.yaml present) it blocks the git commands that discard or shelve the working tree, and is inert everywhere else. Plus the note before compaction: in a Blueprint design run (Steward's worktree, <repo>.blueprint-worktrees/<session id>) the PreCompact hook asks the compaction summary to carry the run's note and the agent to write it with WriteNote; it is silent everywhere else and never blocks. Plus the conversation capture: in a repository whose checked-in settings name BLUEPRINT_CAPTURE_REPOSITORY, the Stop hook has the agent ask once a session whether to send the conversation to Blueprint's memory (BLUEPRINT_CAPTURE ask, the default; never in claude -p, an SDK, a lane or a Steward design run), and on yes the SessionEnd hook sends it whole; in always the SessionEnd hook sends it unasked; the secret check runs first, and a secret found at SessionEnd is raised by the next SessionStart in the repository; off, or no such setting, does nothing; it never blocks work and fails open.",
+  "description": "BLUEPRINT design-board hooks: puts the pending-edit count in front of a prompt while the user has unsynced board changes, and tells a session at t=0 to open the board's summon channel when a board is serving this repo and nobody is holding it. Both are inert in every repo without a .blueprint/ directory, except that the SessionStart hook also speaks in a checkout whose git dir holds a /blueprint connect record, to tell it to start blueprint listen when no listener holds the summon socket. Plus the lane git guard: in an unattended lane (.work/lane.yaml present) it blocks the git commands that discard or shelve the working tree, and is inert everywhere else. Plus the note before compaction: in a Blueprint design run (Steward's worktree, <repo>.blueprint-worktrees/<session id>) the PreCompact hook asks the compaction summary to carry the run's note and the agent to write it with WriteNote; it is silent everywhere else and never blocks. Plus the conversation capture: on UserPromptSubmit, Stop, SubagentStop, SessionEnd and SessionStart the hook wakes a detached worker (a session and process group of its own, stdio closed) and returns at once, so the session never waits for Blueprint; the worker logs each wake to the local worker.log; BLUEPRINT_CAPTURE=off wakes nothing. Beside it, in a repository whose checked-in settings name BLUEPRINT_CAPTURE_REPOSITORY, the Stop hook has the agent ask once a session whether to send the conversation to Blueprint's memory (BLUEPRINT_CAPTURE ask, the default; never in claude -p, an SDK, a lane or a Steward design run), and on yes the worker woken at SessionEnd sends it whole; in always that worker sends it unasked; the secret check runs first, and a secret found at SessionEnd is raised by the next SessionStart in the repository; it never blocks work and fails open.",
   "hooks": {
     "SessionStart": [
       {
@@ -33,6 +33,16 @@
             "timeout": 5
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh",
+            "args": ["${CLAUDE_PLUGIN_ROOT}/hooks/blueprint-capture.sh"],
+            "timeout": 5
+          }
+        ]
       }
     ],
     "PreToolUse": [
@@ -55,7 +65,19 @@
             "type": "command",
             "command": "sh",
             "args": ["${CLAUDE_PLUGIN_ROOT}/hooks/blueprint-capture.sh"],
-            "timeout": 10
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh",
+            "args": ["${CLAUDE_PLUGIN_ROOT}/hooks/blueprint-capture.sh"],
+            "timeout": 5
           }
         ]
       }
@@ -67,7 +89,7 @@
             "type": "command",
             "command": "sh",
             "args": ["${CLAUDE_PLUGIN_ROOT}/hooks/blueprint-capture.sh"],
-            "timeout": 30
+            "timeout": 5
           }
         ]
       }

@@ -1,40 +1,33 @@
 #!/bin/sh
-[ -n "${BLUEPRINT_CAPTURE_REPOSITORY:-}" ] || exit 0
 #
-# Stop, SessionEnd and SessionStart — "send this conversation to Blueprint's
-# memory?" (ML-1 F28, F17).
+# UserPromptSubmit, Stop, SubagentStop, SessionEnd and SessionStart: wake the
+# capture worker and return at once (CAH-1 F6). blueprint-capture-worker.py
+# starts the worker in a session and process group of its own, stdio closed, so
+# the session never waits for Blueprint and a worker woken at SessionEnd goes on
+# after the session is gone. BLUEPRINT_CAPTURE=off wakes nothing.
 #
-# A conversation with Claude outside Blueprint holds the reasons behind the code,
-# and Blueprint's memory can keep them as log hits of the repository ("said in
-# conversation, not decided"). Nothing leaves the machine unless its person says
-# so: the repository opts in from its checked-in settings, and each person picks
-# how, from the environment Claude Code gives the hook:
-#
-#   BLUEPRINT_CAPTURE_REPOSITORY  the repository's name in Blueprint, set in the
-#                                 checked-in .claude/settings.json `env`; unset,
-#                                 this hook is the gate above and nothing else
-#   BLUEPRINT_CAPTURE             the person's: off | ask | always (default ask),
-#                                 in .claude/settings.local.json `env` or the shell
+# Beside it, until the next change removes them, the conversation capture of
+# ML-1 F28 and F17 (blueprint-capture.py), where the repository's checked-in
+# settings name BLUEPRINT_CAPTURE_REPOSITORY and per person BLUEPRINT_CAPTURE is
+# off, ask (the default) or always:
 #
 #   ask     the first Stop of a session blocks once, with an instruction for the
 #           agent to ask the person "Send this conversation to Blueprint's
 #           memory?" with a one-line summary; a yes runs `blueprint-send
 #           --consent`, and SessionEnd then sends the whole conversation; a no
-#           sends nothing. Stop is the only hook that gives the agent a turn;
-#           SessionEnd runs after the conversation is over. Never asked in a run
-#           nobody answers (claude -p, an SDK, a lane, a Steward design run).
+#           sends nothing. Never asked in a run nobody answers (claude -p, an
+#           SDK, a lane, a Steward design run).
 #   always  SessionEnd sends the whole conversation, unasked.
 #
-# Every send is blueprint-capture.py's: the secret check first (a match stops the
-# send with "This looks like a secret" and the ways on: redact, edit, send
-# anyway; found at SessionEnd, the next SessionStart in the repository raises
-# it), then the upload and CaptureConversation. A hook never blocks work and
-# fails open: no `set -e`, every path exits 0, a failure is one line on stderr,
-# and the one ask is its only block.
+# The ask (Stop) and a secret raised at SessionStart print to the session, so
+# they run in the hook after the wake; the SessionEnd send runs in the worker.
+# Every send is blueprint-capture.py's: the secret check first, then the upload
+# and CaptureConversation. A hook never blocks work and fails open: no `set -e`,
+# every path exits 0, and the one ask is its only block.
 
 command -v python3 >/dev/null 2>&1 || {
-  echo 'blueprint-send: python3 is not on PATH; nothing was sent' >&2
+  [ -z "${BLUEPRINT_CAPTURE_REPOSITORY:-}" ] || echo 'blueprint-send: python3 is not on PATH; nothing was sent' >&2
   exit 0
 }
-python3 "$(dirname -- "$0")/blueprint-capture.py" hook
+python3 "$(dirname -- "$0")/blueprint-capture-worker.py" hook
 exit 0

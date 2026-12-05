@@ -883,7 +883,7 @@ fi
 # its upload grant and its bucket are one python stub on an ephemeral port that
 # logs every request, so "nothing left the machine" is an empty request log.
 
-printf '\nblueprint-capture hook (Stop, SessionEnd) and blueprint-send\n'
+printf '\nblueprint-capture hook (Stop, SessionStart, SessionEnd) and blueprint-send\n'
 
 SEND_BIN="$PLUGIN/bin/blueprint-send"
 
@@ -911,9 +911,11 @@ cat >"$TMP/capture-server.py" <<'PYSRV'
 # /documents/upload-grant a presigned POST at its own /bucket with the D44
 # checksum fields, /bucket refuses bytes whose SHA-256 is not the checksum (as
 # MinIO does) and keeps them, /api/conversations/capture-conversation answers 200.
-import base64, email.parser, email.policy, hashlib, json, re, sys
+# A third argument delays every answer, and its log line, by that many seconds.
+import base64, email.parser, email.policy, hashlib, json, re, sys, time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 log_path, upload_path = sys.argv[1], sys.argv[2]
+DELAY = float(sys.argv[3]) if len(sys.argv) > 3 else 0  # seconds before every answer
 RULES = [("github-pat", re.compile(r"ghp_[0-9a-zA-Z]{36}")),
          ("generic-api-key", re.compile(r"api_key=\S{12}")),
          ("private-key", re.compile(r"(?i)-----BEGIN[ A-Z0-9_-]{0,100}PRIVATE KEY(?: BLOCK)?-----[\s\S-]{64,}?KEY(?: BLOCK)?-----")),
@@ -929,6 +931,7 @@ class H(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
     def do_POST(self):
+        time.sleep(DELAY)
         raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
         entry = {"path": self.path, "auth": self.headers.get("Authorization", "")}
         if self.path == "/bucket":
@@ -981,10 +984,11 @@ srv.serve_forever()
 PYSRV
 
 capture_server_pid=''
+# start_capture_server [delay in seconds]
 start_capture_server(){
   rm -f "$TMP/cport" "$TMP/creq" "$TMP/cupload"
   : >"$TMP/creq"
-  python3 "$TMP/capture-server.py" "$TMP/creq" "$TMP/cupload" >"$TMP/cport" 2>/dev/null &
+  python3 "$TMP/capture-server.py" "$TMP/creq" "$TMP/cupload" "${1:-0}" >"$TMP/cport" 2>/dev/null &
   capture_server_pid=$!
   i=0
   while [ ! -s "$TMP/cport" ] && [ "$i" -lt 100 ]; do
@@ -1062,7 +1066,7 @@ PYCR
 # cap_env NAME=VALUE... -- command...: the command in the person's environment.
 cap_env(){
   set -- HOME="$chome" CLAUDE_PROJECT_DIR="$cwork" BLUEPRINT_CAPTURE_REPOSITORY=github.com/acme/shop \
-    CLAUDE_CODE_ENTRYPOINT=cli "$@"
+    CLAUDE_CODE_ENTRYPOINT=cli BLUEPRINT_CAPTURE_FOREGROUND=1 "$@"
   env -u BLUEPRINT_ACCESS_TOKEN -u BLUEPRINT_HOST_URL -u BLUEPRINT_CAPTURE -u XDG_STATE_HOME \
       -u CLAUDE_CONFIG_DIR -u GIT_DIR -u CLAUDE_CODE_ENTRYPOINT "$@"
 }
@@ -2002,11 +2006,11 @@ s-42'
 
     # Never blocks, whatever arrives: no payload, garbage, no project dir.
     cbad=''
-    for ev in Stop SessionEnd SessionStart; do
+    for ev in UserPromptSubmit Stop SubagentStop SessionEnd SessionStart; do
       for cscript in $( capture_args "$ev" ); do
         cap_env BLUEPRINT_CAPTURE=always "$HOOK_SH" "$cscript" >/dev/null 2>&1 </dev/null || cbad="$cbad $ev-empty"
         printf 'not json' | cap_env "$HOOK_SH" "$cscript" >/dev/null 2>&1 || cbad="$cbad $ev-garbage"
-        env -u CLAUDE_PROJECT_DIR BLUEPRINT_CAPTURE_REPOSITORY=x "$HOOK_SH" "$cscript" >/dev/null 2>&1 </dev/null || cbad="$cbad $ev-no-project"
+        env -u CLAUDE_PROJECT_DIR -u XDG_STATE_HOME HOME="$chome" BLUEPRINT_CAPTURE_FOREGROUND=1 BLUEPRINT_CAPTURE_REPOSITORY=x "$HOOK_SH" "$cscript" >/dev/null 2>&1 </dev/null || cbad="$cbad $ev-no-project"
       done
     done
     if [ -z "$cbad" ] && [ -n "$( capture_args Stop )" ]; then
@@ -2016,6 +2020,262 @@ s-42'
     fi
   fi
   stop_capture_server
+fi
+
+# ── The hook wakes a detached worker and returns at once (CAH-1 F6, concern C3) ──
+#
+# On UserPromptSubmit, Stop, SubagentStop, SessionEnd and SessionStart the hook
+# only wakes hooks/blueprint-capture-worker.py in a session and process group of
+# its own, stdio closed, and exits; the worker appends one line to
+# <state>/blueprint/capture/worker.log naming the event, the session, the
+# transcript, agent_transcript_path, source and reason. Two things prove the
+# order, not a clock: the stub answers every request after 3 s, and the log is a
+# FIFO nobody reads while the hook runs, so a worker writing in the foreground
+# blocks the hook, and a line read afterwards was written after it returned.
+# Every other capture case sets BLUEPRINT_CAPTURE_FOREGROUND=1 (cap_env), which
+# runs the worker to its end before the hook returns.
+
+printf '\nblueprint-capture worker (CAH-1 F6): the hook wakes it and returns at once\n'
+
+# cap-timed.py <payload file> <out prefix> -- cmd...: cmd in a session and process
+# group of its own with the payload on stdin and its stdout and stderr on pipes, as
+# Claude Code runs a hook; prints its exit status, the milliseconds until it exited
+# and both pipes reached EOF (a process that inherited either holds it open), and
+# its pid. It kills the group at 10 s (status 124); a pipe still open 5 s in is
+# status 125, the output read until then kept in <out prefix>.out and .err.
+cat >"$TMP/cap-timed.py" <<'PYTM'
+import os, selectors, signal, subprocess, sys, time
+payload, prefix, cmd = sys.argv[1], sys.argv[2], sys.argv[4:]
+t = time.monotonic()
+with open(payload, "rb") as i:
+    p = subprocess.Popen(cmd, stdin=i, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+got = {p.stdout: b"", p.stderr: b""}
+sel = selectors.DefaultSelector()
+for f in got:
+    sel.register(f, selectors.EVENT_READ)
+while sel.get_map() and time.monotonic() - t < 5:
+    for key, _ in sel.select(timeout=0.05):
+        chunk = os.read(key.fileobj.fileno(), 65536)
+        if chunk:
+            got[key.fileobj] += chunk
+        else:
+            sel.unregister(key.fileobj)
+still_open = bool(sel.get_map())
+try:
+    rc = p.wait(timeout=max(0.1, 10 - (time.monotonic() - t)))
+except subprocess.TimeoutExpired:
+    os.killpg(p.pid, signal.SIGKILL)
+    p.wait()
+    rc = 124
+ms = int((time.monotonic() - t) * 1000)
+for f in got:
+    f.close()
+open(prefix + ".out", "wb").write(got[p.stdout])
+open(prefix + ".err", "wb").write(got[p.stderr])
+print(125 if still_open and rc != 124 else rc, ms, p.pid)
+PYTM
+
+# cap-detached.py <hook pid> <needle>: the worker a hook woke (the one
+# blueprint-capture-worker.py run process whose arguments hold the needle), "ok"
+# when it leads a session and a process group of its own, none of them the hook's,
+# and, where /proc shows them, its stdin, stdout and stderr are /dev/null; then the
+# payload keys it was given, sorted, after a tab.
+cat >"$TMP/cap-detached.py" <<'PYDT'
+import json, os, subprocess, sys
+hook, needle = int(sys.argv[1]), sys.argv[2]
+ps = subprocess.run(["ps", "-A", "-ww", "-o", "pid=", "-o", "args="], capture_output=True, text=True).stdout
+found = [(int(l.split(None, 1)[0]), l.split(None, 1)[1]) for l in ps.splitlines()
+         if "blueprint-capture-worker.py run " in l and needle in l]
+if len(found) != 1:
+    print("%d workers running with %s, expected 1\t" % (len(found), needle)); sys.exit()
+w, args = found[0]
+bad = []
+try:
+    sid, pgid = os.getsid(w), os.getpgid(w)
+    if sid != w or sid == hook:
+        bad.append("session %d, expected its own (%d), not the hook's (%d)" % (sid, w, hook))
+    if pgid != w or pgid == hook:
+        bad.append("process group %d, expected its own (%d), not the hook's (%d)" % (pgid, w, hook))
+    if os.path.isdir("/proc/%d/fd" % w):
+        for n in (0, 1, 2):
+            to = os.readlink("/proc/%d/fd/%d" % (w, n))
+            if to != "/dev/null":
+                bad.append("fd %d is %s, expected /dev/null" % (n, to))
+except OSError as err:
+    bad.append("worker %d: %s" % (w, err))
+try:
+    keys = ",".join(sorted(json.loads(args.split("blueprint-capture-worker.py run ", 1)[1])))
+except ValueError:
+    keys = "unreadable"
+print("%s\t%s" % ("; ".join(bad) or "ok", keys))
+PYDT
+
+# cap-fifo.py <fifo> <seconds>: the first line a writer puts in the FIFO, or
+# nothing when none comes in time. A writer's open blocks until this one opens
+# the FIFO, so what it prints was written after this started.
+cat >"$TMP/cap-fifo.py" <<'PYFF'
+import signal, sys
+def late(*a):
+    raise TimeoutError
+signal.signal(signal.SIGALRM, late)
+signal.alarm(int(sys.argv[2]))
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        sys.stdout.write(f.readline())
+except TimeoutError:
+    pass
+PYFF
+
+# cap_payload <event> <session id>: the event's payload as Claude Code sends it,
+# with the fields of its own (prompt; stop_hook_active; agent_id, agent_type,
+# agent_transcript_path; reason; source). Made up: no transcript is read here.
+cap_payload(){
+  case $1 in
+    UserPromptSubmit) cextra=',"prompt":"why do the retries stop at three?"' ;;
+    Stop) cextra=',"stop_hook_active":false' ;;
+    SubagentStop) cextra=',"stop_hook_active":false,"agent_id":"a1b2","agent_type":"Explore","agent_transcript_path":"'"$TMP/$2/subagents/agent-a1b2.jsonl"'"' ;;
+    SessionEnd) cextra=',"reason":"clear"' ;;
+    SessionStart) cextra=',"source":"clear"' ;;
+  esac
+  printf '{"session_id":"%s","transcript_path":"%s","cwd":"%s","hook_event_name":"%s"%s}' \
+    "$2" "$TMP/claude-7f3a.jsonl" "$cwork" "$1" "$cextra"
+}
+
+# cap_line_ok <event> <session id> <line>: "ok" when the worker's line is one JSON
+# object naming what the payload of cap_payload carries, else what differs.
+cap_line_ok(){
+  python3 - "$1" "$2" "$3" "$TMP" <<'PYLN' 2>&1
+import datetime, json, sys
+ev, sid, line, tmp = sys.argv[1:5]
+try:
+    got = json.loads(line)
+except ValueError:
+    print("not one JSON line: %r" % line); sys.exit()
+want = {"event": ev, "session_id": sid, "transcript_path": tmp + "/claude-7f3a.jsonl",
+        "agent_transcript_path": tmp + "/" + sid + "/subagents/agent-a1b2.jsonl" if ev == "SubagentStop" else "",
+        "source": "clear" if ev == "SessionStart" else "", "reason": "clear" if ev == "SessionEnd" else ""}
+bad = ["%s = %r, expected %r" % (k, got.get(k), v) for k, v in want.items() if got.get(k) != v]
+try:
+    datetime.datetime.strptime(got.get("at", ""), "%Y-%m-%dT%H:%M:%S.%fZ")
+except (TypeError, ValueError):
+    bad.append("at = %r is not a UTC time" % got.get("at"))
+print("; ".join(bad) or "ok")
+PYLN
+}
+
+if command -v python3 >/dev/null 2>&1 && command -v mkfifo >/dev/null 2>&1; then
+  start_capture_server 3
+  if [ -z "$CAPTURE_PORT" ]; then
+    fail 'the delayed capture stub server starts' 'no port'
+  else
+    capture_setup
+    cstate="$chome/.local/state/blueprint/capture"
+    clog="$cstate/worker.log"
+    mkdir -p "$cstate"
+    for ev in UserPromptSubmit Stop SubagentStop SessionEnd SessionStart; do
+      cscript=$( capture_args "$ev" )
+      if [ -z "$cscript" ]; then
+        fail "$ev: hooks.json runs blueprint-capture.sh" 'no blueprint-capture.sh entry under it'
+        continue
+      fi
+      rm -f "$clog"; mkfifo "$clog"
+      : >"$TMP/creq"
+      cap_payload "$ev" claude-wake >"$TMP/cpay"
+      ctimed=$( cap_env BLUEPRINT_CAPTURE=always BLUEPRINT_CAPTURE_FOREGROUND= \
+        python3 "$TMP/cap-timed.py" "$TMP/cpay" "$TMP/ctimed" -- "$HOOK_SH" "$cscript" )
+      crc=${ctimed%% *} crest=${ctimed#* }
+      cms=${crest%% *} cpid=${crest#* }
+      cat_return=$( creq_paths )
+      cdet=$( python3 "$TMP/cap-detached.py" "$cpid" "$TMP/claude-7f3a.jsonl" )
+      cline=$( python3 "$TMP/cap-fifo.py" "$clog" 30 )
+      cverdict=$( cap_line_ok "$ev" claude-wake "$cline" )
+      if [ "$crc" = 0 ] && [ "$cms" -lt 500 ] && [ ! -s "$TMP/ctimed.out" ] && [ ! -s "$TMP/ctimed.err" ] && [ "$cverdict" = ok ]; then
+        pass "$ev, Blueprint answering after 3 s: the hook exits 0 in under 500 ms printing nothing, and the worker writes its line naming $ev after it returned"
+      else
+        fail "$ev, Blueprint answering after 3 s: the hook exits 0 in under 500 ms printing nothing, and the worker writes its line naming $ev after it returned" \
+          "exit $crc in $cms ms (expected 0 in under 500)" "stdout: [$( cat "$TMP/ctimed.out" )] stderr: [$( cat "$TMP/ctimed.err" )]" "line: [$cline] $cverdict"
+      fi
+      cdetv=$( printf '%s' "$cdet" | cut -f1 ) ckeys=$( printf '%s' "$cdet" | cut -f2 )
+      if [ "$cdetv" = ok ]; then
+        pass "$ev: the worker leads a session and a process group of its own, stdin, stdout and stderr on /dev/null"
+      else
+        fail "$ev: the worker leads a session and a process group of its own, stdin, stdout and stderr on /dev/null" "$cdetv"
+      fi
+      if [ "$ev" = SubagentStop ]; then
+        # The worker gets only the payload keys it reads, not agent_id, agent_type or stop_hook_active.
+        if [ "$ckeys" = agent_transcript_path,cwd,hook_event_name,session_id,transcript_path ]; then
+          pass 'SubagentStop: the worker is given only the payload keys it reads'
+        else
+          fail 'SubagentStop: the worker is given only the payload keys it reads' "got [$ckeys], expected [agent_transcript_path,cwd,hook_event_name,session_id,transcript_path]"
+        fi
+      fi
+      if [ "$ev" = SessionEnd ]; then
+        # Ana ends the session right after a turn (CAH-1-F6): the send outlives the hook.
+        cexpect='/secret-check /documents/upload-grant /bucket /api/conversations/capture-conversation'
+        cafter=$( creq_paths )
+        if [ "$crc" = 0 ] && [ "$cms" -lt 500 ] && [ -z "$cat_return" ] && [ "$cafter" = "$cexpect" ]; then
+          pass 'Ana ends the session right after a turn: the SessionEnd hook returns before Blueprint gets a request, and the worker it woke sends the turn after it'
+        else
+          fail 'Ana ends the session right after a turn: the SessionEnd hook returns before Blueprint gets a request, and the worker it woke sends the turn after it' \
+            "exit $crc in $cms ms; requests when it returned: [$cat_return]" "requests after: [$cafter], expected [$cexpect]"
+        fi
+      fi
+      rm -f "$clog"
+    done
+
+    # Foreground (BLUEPRINT_CAPTURE_FOREGROUND=1): the line is there when the hook returns.
+    cscript=$( capture_args Stop )
+    cap_payload Stop claude-fg | cap_env BLUEPRINT_CAPTURE=always "$HOOK_SH" "$cscript" >"$TMP/cout" 2>"$TMP/cerr"
+    cstatus=$?
+    cline=$( cat "$clog" 2>/dev/null )
+    cverdict=$( cap_line_ok Stop claude-fg "$cline" )
+    if [ "$cstatus" = 0 ] && [ "$cverdict" = ok ] && [ ! -s "$TMP/cout" ]; then
+      pass 'in foreground mode the worker'"'"'s line is in the log when the hook returns'
+    else
+      fail 'in foreground mode the worker'"'"'s line is in the log when the hook returns' "exit $cstatus; line [$cline] $cverdict" "stdout: [$( cat "$TMP/cout" )]"
+    fi
+    rm -f "$clog"
+    # BLUEPRINT_CAPTURE=off wakes nothing.
+    cap_payload Stop claude-off | cap_env BLUEPRINT_CAPTURE=off "$HOOK_SH" "$cscript" >"$TMP/cout" 2>"$TMP/cerr"
+    cstatus=$?
+    if [ "$cstatus" = 0 ] && [ ! -e "$clog" ] && [ ! -s "$TMP/cout" ] && [ ! -s "$TMP/cerr" ]; then
+      pass 'BLUEPRINT_CAPTURE=off: the hook wakes no worker and prints nothing'
+    else
+      fail 'BLUEPRINT_CAPTURE=off: the hook wakes no worker and prints nothing' "exit $cstatus; log: [$( cat "$clog" 2>/dev/null )]" "stdout: [$( cat "$TMP/cout" )] stderr: [$( cat "$TMP/cerr" )]"
+    fi
+    # The worker gets only the payload keys it reads: a 2 MiB prompt, longer than one
+    # argument may be (Linux) and than all of them together (macOS), still wakes it.
+    cscript=$( capture_args UserPromptSubmit )
+    rm -f "$clog"; mkfifo "$clog"
+    python3 -c 'import json, sys; print(json.dumps({"session_id": "claude-big", "transcript_path": sys.argv[1] + "/claude-7f3a.jsonl", "hook_event_name": "UserPromptSubmit", "prompt": "p" * (2 << 20)}))' "$TMP" >"$TMP/cpay"
+    ctimed=$( cap_env BLUEPRINT_CAPTURE_FOREGROUND= python3 "$TMP/cap-timed.py" "$TMP/cpay" "$TMP/ctimed" -- "$HOOK_SH" "$cscript" )
+    cline=$( python3 "$TMP/cap-fifo.py" "$clog" 10 )
+    cverdict=$( cap_line_ok UserPromptSubmit claude-big "$cline" )
+    if [ "$ctimed" != "${ctimed#0 }" ] && [ "$cverdict" = ok ]; then
+      pass 'a 2 MiB prompt: the hook exits 0 and the worker still writes its line'
+    else
+      fail 'a 2 MiB prompt: the hook exits 0 and the worker still writes its line' "status and ms: $ctimed" "line: [$( printf '%.200s' "$cline" )] $cverdict"
+    fi
+    rm -f "$clog"
+    # No python3 on PATH: silent, except one line where the repository opted in to
+    # the capture beside the worker.
+    cshabs=$( command -v "$HOOK_SH" )
+    cscript=$( capture_args Stop )
+    cap_payload Stop claude-nopy | cap_env PATH=/nonexistent "$cshabs" "$cscript" >"$TMP/cout" 2>"$TMP/cerr"
+    cstatus=$?
+    cerr=$( cat "$TMP/cerr" )
+    cap_payload Stop claude-nopy | cap_env PATH=/nonexistent BLUEPRINT_CAPTURE_REPOSITORY= "$cshabs" "$cscript" >"$TMP/cout2" 2>"$TMP/cerr2"
+    cstatus2=$?
+    if [ "$cstatus" = 0 ] && [ "$cerr" = 'blueprint-send: python3 is not on PATH; nothing was sent' ] && [ ! -s "$TMP/cout" ] \
+      && [ "$cstatus2" = 0 ] && [ ! -s "$TMP/cerr2" ] && [ ! -s "$TMP/cout2" ]; then
+      pass 'no python3 on PATH: exit 0, one line where the repository opted in, nothing elsewhere'
+    else
+      fail 'no python3 on PATH: exit 0, one line where the repository opted in, nothing elsewhere' "opted in: exit $cstatus, stderr [$cerr]" "not: exit $cstatus2, stderr [$( cat "$TMP/cerr2" )]"
+    fi
+  fi
+  stop_capture_server
+else
+  fail 'the capture worker cases need python3 and mkfifo' 'one is missing on this machine'
 fi
 
 # ── Signing a laptop in to pv4 and connecting a checkout (bin/blueprint-pv4) ──
@@ -2838,10 +3098,10 @@ print([(ev, entry.get("matcher"), x.get("timeout")) for ev in sorted(h) for entr
        if any(str(a) == "${CLAUDE_PLUGIN_ROOT}/hooks/blueprint-capture.sh" for a in x.get("args", []))])
 PYCW
 )
-  if [ "$cap_wiring" = "[('SessionEnd', None, 30), ('SessionStart', None, 5), ('Stop', None, 10)]" ]; then
-    pass 'blueprint-capture.sh is registered once under Stop (10s), SessionEnd (30s) and SessionStart (5s), with no matcher'
+  if [ "$cap_wiring" = "[('SessionEnd', None, 5), ('SessionStart', None, 5), ('Stop', None, 5), ('SubagentStop', None, 5), ('UserPromptSubmit', None, 5)]" ]; then
+    pass 'blueprint-capture.sh is registered once under UserPromptSubmit, Stop, SubagentStop, SessionEnd and SessionStart, 5s each, with no matcher'
   else
-    fail 'blueprint-capture.sh is registered once under Stop (10s), SessionEnd (30s) and SessionStart (5s), with no matcher' "got: $cap_wiring"
+    fail 'blueprint-capture.sh is registered once under UserPromptSubmit, Stop, SubagentStop, SessionEnd and SessionStart, 5s each, with no matcher' "got: $cap_wiring"
   fi
   # The capture's Stop hook does block once (the ask), so its docs say what is
   # true: it never blocks work. A bare "never blocks" about it is false (F7).
