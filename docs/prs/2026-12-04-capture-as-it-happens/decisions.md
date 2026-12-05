@@ -185,3 +185,35 @@ sources: [human (owner ruling 2026-12-05, via the coordinator), D4, blueprint-pv
 rejected: capture the fork's copied parent lines again — the parent's history would be stored twice · treat a fork as a resume of the parent — the fork's turns would land in the parent's history
 supersedes: D4
 The owner ruled: a forked conversation (`claude --resume <id> --fork-session`) is captured as a new conversation holding only what comes after the fork, linked to its parent with `follows` + `follows_at`; the copied parent lines (same uuid, the fork's sessionId) are never sent again. Reading the fork back stops the parent at `follows_at`, so turns the parent took after the fork never appear in the fork's history; Blueprint's page shows "forked from <conversation> at turn <n>". Shared contract (fixed name, both halves): CaptureConversation's optional `follows` gains an optional `follows_at`, the uuid of the last line of the followed conversation that the new one holds; empty means the whole followed conversation (the /clear case, unchanged). The server half is added in blueprint-pv4 in parallel; the plugin codes to the contract and its test stub accepts `follows_at`. Slice 6 in .work/slices.yaml carries it.
+
+## D24 — How the hook tells a fork's copies apart
+kind: design-silent
+step: build · slice: 6 · decidedBy: orchestrator
+sources: [D23, live run on Claude Code 2.1.337 (slice 6 fix round 1, scratch config, deleted), hooks/README.md "Measured again for slice 6's fix round"]
+rejected: a boundary marker inside the fork's file — none exists (derived-from sits among the opening lines; copies keep their parent's timestamps and carry no mark) · send the fork whole when the parent is missing — breaks D23's "copies never sent"
+supersedes: —
+Measured: a fork copies every parent line with a uuid ahead of its own lines; its file is first written at the first Stop (absent at SessionStart and the first UserPromptSubmit); no subagents/ folder is copied. Rule: the parent's transcript is looked up beside the fork, then in <CLAUDE_CONFIG_DIR or ~/.claude>/projects/*/<id>.jsonl; the copies are exactly the uuids the fork shares with it, and follows_at is the last of them in file order. With the parent nowhere, the worker's record of the fork's SessionStart (<state>/forks/<session>.json) marks the copies: every line stamped before it, wherever it sits. With neither, nothing the first read holds is sent and follows_at is left out (the fork's first turn may be lost; a parent line is never sent twice). A fork's subagent thread leaves out uuids shared with the parent's file of the same agent (defensive; not copied in 2.1.337). The lineage is worked out once and kept in the saved place. Open, Low: <state>/forks/ files are never cleaned up.
+
+## D25 — The clear link is read from derived-from, and kept until a capture is accepted
+kind: deviation
+step: build · slice: 6 · decidedBy: orchestrator
+sources: [D5, slice 6 verifier F4, blueprint-pv4 conversation_captured_apply.go (follows kept from any capture)]
+rejected: pair SessionEnd reason clear with SessionStart source clear — D5 could not establish their order · send follows only when after is empty — lost for good when the first stretch is a SkipCapture
+supersedes: —
+A clear's follows is the first via: clear entry of the new transcript's derived-from line whose transcript exists here (via: compact entries naming the session itself are ignored). follows (and follows_at for a fork) goes on the main thread's captures until one is accepted, which sets linked in the saved place. Slice 6's behaviour text was reworded to say so.
+
+## D26 — SessionStart's lines come from a local repository record
+kind: design-silent
+step: build · slice: 6 · decidedBy: orchestrator
+sources: [design.md user story 8, F6/D15 (no request at SessionStart), slice 6 verifier F5]
+rejected: ask Blueprint at SessionStart — breaks F6 · a per-event latency bound on SessionStart — would sit within ~70 ms of its limit and flake under load
+supersedes: —
+<state>/repositories/<slug(repo)>.json (captured, failures in a row, failing_since, last_sent, outcome, masked), written under its own lock after every send. failing = 3 failed sends in a row; behind = sends failing for 2 h or more. Each line is prefixed "Blueprint: " and what was said is kept in <state>/notices/. SessionStart's stdout is asserted exactly in its own cases and excluded from the C3 "printed nothing" accumulator; its stderr is still checked. /blueprint-send prints its line, then "blueprint-send: status: …". finish_started captures a conversation at SessionStart only when its file holds a uuid line past where the last read reached (saved place read), so a trailing cost-state line does not re-capture it. Open, Low: SessionStart's own time is bounded only by the median timing check.
+
+## D27 — The first-time line appears one session late (product question, open)
+kind: deviation
+step: build · slice: 6 · decidedBy: orchestrator
+sources: [map.json CAH-1-F1 option A walk ("the first time in the repository she sees one line"), F6/D15]
+rejected: (pending the owner) — (b) a hedged line at the first SessionStart in any clone with an origin, without asking Blueprint · (c) ask Blueprint at SessionStart with a short wait (breaks F6)
+supersedes: —
+As built (a): the "your conversations go to Blueprint" line prints at the first SessionStart after a send learned that Blueprint captures the repository, so Ana's first session is sent before any line tells her. Also unmeasured: whether a SessionStart line reaches the person or only Claude's context. Both go to the owner.
