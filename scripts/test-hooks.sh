@@ -4809,6 +4809,27 @@ if [ "$mcp_ran" = 0 ]; then
   fail 'the blueprint-mcp suite ran' "$(tail -n 20 "$TMP/mcp.out")"
 fi
 
+# ── The pull request check (hooks/blueprint-pull-request.sh, monitors, RPC-1) ──
+#
+# Claude opens a pull request and the PostToolUse hook reports it to Blueprint
+# without waiting; the monitor prints Blueprint's check in the session on its
+# branch; the UserPromptSubmit hook prints it at the next prompt where no
+# monitor runs. Cases in scripts/test-blueprint-checks.py, against a pv4 stub.
+
+printf '\nblueprint-checks (the pull request check, RPC-1)\n'
+
+python3 "$ROOT/scripts/test-blueprint-checks.py" "$PLUGIN" "$TMP/checks" "$HOOK_SH" >"$TMP/checks.out" 2>&1
+checks_ran=0
+while IFS= read -r line; do
+  case $line in
+    "PASS "*) checks_ran=1; pass "${line#PASS }" ;;
+    "FAIL "*) checks_ran=1; fail "${line#FAIL }" ;;
+  esac
+done <"$TMP/checks.out"
+if [ "$checks_ran" = 0 ]; then
+  fail 'the blueprint-checks suite ran' "$(tail -n 20 "$TMP/checks.out")"
+fi
+
 printf '\n'
 if [ "$failed" -gt 0 ]; then
   printf '\033[31m✗ %d failed\033[0m, %d passed\n\n' "$failed" "$passed"

@@ -181,7 +181,7 @@ EOF
 step repeat-causes fast <<'EOF'
 python3 scripts/check-repeat-causes.py
 EOF
-step hooks full 'plugins/bett3r-ai-workflow/hooks/*' 'plugins/*/hooks/*' 'plugins/bett3r-ai-workflow/bin/blueprint-pv4' 'plugins/bett3r-ai-workflow/bin/blueprint-send' 'scripts/test-hooks.sh' 'scripts/fixtures/blueprint-pending/*' 'scripts/fixtures/plain-repository/*' <<'EOF'
+step hooks full 'plugins/bett3r-ai-workflow/hooks/*' 'plugins/bett3r-ai-workflow/monitors/*' 'scripts/test-blueprint-checks.py' 'plugins/*/hooks/*' 'plugins/bett3r-ai-workflow/bin/blueprint-pv4' 'plugins/bett3r-ai-workflow/bin/blueprint-send' 'scripts/test-hooks.sh' 'scripts/fixtures/blueprint-pending/*' 'scripts/fixtures/plain-repository/*' <<'EOF'
 sh scripts/test-hooks.sh
 HOOK_SH=dash sh scripts/test-hooks.sh
 HOOK_SH=bash sh scripts/test-hooks.sh
