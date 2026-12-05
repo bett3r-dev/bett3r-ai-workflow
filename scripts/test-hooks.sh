@@ -4557,6 +4557,258 @@ PYNB
   fi
 fi
 
+# ── Blueprint's MCP tools on install (bin/blueprint-mcp, .mcp.json; BP.120) ──
+#
+# The plugin's .mcp.json starts bin/blueprint-mcp as the stdio MCP server
+# blueprint-pv4 in every session. Driven here over stdin and stdout as Claude Code
+# drives it, against a pv4 stub on an ephemeral port that logs every request:
+# off and quiet with no login, in a repository that is not the organisation's, in
+# a Blueprint worktree and beside a server the person added by hand for the same
+# endpoint; on, forwarding tools/list and tools/call to POST /api/mcp with the
+# login as Bearer, in an organisation repository; a login made later brings the
+# tools in with notifications/tools/list_changed; a host that never answers does
+# not hold initialize past its bound; the token is never printed.
+
+printf '\nblueprint-mcp (Blueprint MCP on install)\n'
+
+python3 - "$PLUGIN" "$TMP/mcp" >"$TMP/mcp.out" 2>&1 <<'PYMCP'
+import json, os, queue, subprocess, sys, threading, time
+from urllib.parse import urlsplit, parse_qs
+from http.server import BaseHTTPRequestHandler, HTTPServer
+try:
+    from http.server import ThreadingHTTPServer
+except ImportError:
+    from socketserver import ThreadingMixIn
+    class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
+        daemon_threads = True
+
+plugin, work = sys.argv[1], sys.argv[2]
+BRIDGE = os.path.join(plugin, "bin", "blueprint-mcp")
+GOOD, DEAD = "pv4s_goodtoken0123", "pv4s_deadtoken0123"
+ORG = {"github.com/acme/shop"}
+reqs, hang = [], threading.Event()
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+    def reply(self, status, obj):
+        body = json.dumps(obj).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_GET(self):
+        u = urlsplit(self.path)
+        auth = self.headers.get("Authorization", "")
+        reqs.append({"method": "GET", "path": u.path, "auth": auth})
+        if hang.is_set():
+            time.sleep(4)
+        if auth != "Bearer " + GOOD:
+            return self.reply(401, {"message": "the bearer is unknown, revoked or ended"})
+        if u.path == "/api/conversations/captured-repositories":
+            asked = parse_qs(u.query).get("repository", [""])[0]
+            return self.reply(200, [{"repository": asked}] if asked in ORG else [])
+        self.reply(404, {})
+    def do_POST(self):
+        auth = self.headers.get("Authorization", "")
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))) or b"{}")
+        reqs.append({"method": "POST", "path": self.path, "auth": auth, "rpc": body.get("method")})
+        if self.path != "/api/mcp":
+            return self.reply(404, {})
+        if auth != "Bearer " + GOOD:
+            return self.reply(401, {"message": "the bearer is unknown, revoked or ended"})
+        if body.get("method") == "tools/list":
+            result = {"tools": [{"name": "Search", "description": "search", "inputSchema": {"type": "object"}}]}
+        else:
+            result = {"content": [{"type": "text", "text": "called " + body["params"]["name"]}], "isError": False}
+        self.reply(200, {"jsonrpc": "2.0", "id": body.get("id"), "result": result})
+
+server = ThreadingHTTPServer(("127.0.0.1", 0), H)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+HOST = "http://127.0.0.1:%d" % server.server_address[1]
+
+def repo(name, origin):
+    path = os.path.join(work, name)
+    os.makedirs(path, exist_ok=True)
+    subprocess.run(["git", "init", "-q", path], check=True)
+    subprocess.run(["git", "-C", path, "remote", "add", "origin", origin], check=True)
+    return path
+
+def login(path, token):
+    with open(os.path.join(path, ".config", "blueprint-pv4", "credentials.json"), "w") as f:
+        json.dump({"hosts": {HOST: {"token": token}}}, f)
+
+def home(name, token=None):
+    path = os.path.join(work, "home-" + name)
+    os.makedirs(os.path.join(path, ".config", "blueprint-pv4"), exist_ok=True)
+    if token:
+        login(path, token)
+    return path
+
+INIT = {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}
+LIST = {"jsonrpc": "2.0", "id": "a-1", "method": "tools/list"}
+CALL = {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "Search", "arguments": {"q": "x"}}}
+
+class Run:
+    def __init__(self, h, project, extra=None):
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("BLUEPRINT_", "CLAUDE_"))}
+        env.update({"HOME": h, "CLAUDE_PROJECT_DIR": project, "XDG_STATE_HOME": os.path.join(h, ".local", "state")})
+        env.update(extra or {})
+        self.p = subprocess.Popen([sys.executable, BRIDGE], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, env=env, cwd=project, text=True)
+        self.q = queue.Queue()
+        threading.Thread(target=lambda: [self.q.put(l) for l in self.p.stdout], daemon=True).start()
+        self.out = []
+    def send(self, *msgs):
+        for m in msgs:
+            self.p.stdin.write(json.dumps(m) + "\n")
+        self.p.stdin.flush()
+    def read(self, n, wait=10.0):
+        got, end = [], time.monotonic() + wait
+        while len(got) < n and time.monotonic() < end:
+            try:
+                line = self.q.get(timeout=max(0.01, end - time.monotonic()))
+            except queue.Empty:
+                break
+            self.out.append(line)
+            got.append(json.loads(line))
+        return got
+    def close(self):
+        self.p.stdin.close()
+        self.p.wait(10)
+        self.err = self.p.stderr.read()
+        return self
+
+def by_id(msgs):
+    return {m.get("id"): m for m in msgs if "id" in m}
+
+def names(answer):
+    return [t.get("name") for t in answer.get("result", {}).get("tools", [])]
+
+results, printed = [], []
+def check(name, ok, detail=""):
+    results.append((name, bool(ok), detail))
+
+def session(h, project, msgs, n, extra=None):
+    del reqs[:]
+    r = Run(h, project, extra)
+    r.send(*msgs)
+    got = by_id(r.read(n))
+    r.close()
+    printed.extend(r.out + [r.err])
+    return got, r
+
+shop = repo("shop", "git@github.com:Acme/Shop.git")
+dotfiles = repo("dotfiles", "https://github.com/ana/dotfiles.git")
+ana = home("ana", GOOD)
+
+got, r = session(home("none"), shop, [INIT, LIST, CALL], 3)
+init = got.get(0, {}).get("result", {})
+check("no login: initialize answers, tools listChanged, instructions naming blueprint-pv4 login; tools/list is empty; a call is an error naming the login; nothing is asked of Blueprint",
+      init.get("capabilities") == {"tools": {"listChanged": True}} and "blueprint-pv4 login --host" in init.get("instructions", "")
+      and got.get("a-1", {}).get("result") == {"tools": []} and got.get(7, {}).get("result", {}).get("isError") is True
+      and "blueprint-pv4 login" in got[7]["result"]["content"][0]["text"] and reqs == [], json.dumps([got, reqs])[:600])
+
+got, r = session(ana, shop, [INIT, LIST, CALL], 3)
+posts = sorted((q["path"], q["auth"], q["rpc"]) for q in reqs if q["method"] == "POST")
+check("signed in, an organisation repository: tools/list and tools/call go to POST /api/mcp with the login as Bearer, under the client's ids, and the instructions name the repository",
+      names(got.get("a-1", {})) == ["Search"] and got.get(7, {}).get("result", {}).get("content", [{}])[0].get("text") == "called Search"
+      and posts == [("/api/mcp", "Bearer " + GOOD, "tools/call"), ("/api/mcp", "Bearer " + GOOD, "tools/list")]
+      and "github.com/acme/shop" in got.get(0, {}).get("result", {}).get("instructions", ""), json.dumps([got, reqs])[:600])
+
+got, r = session(ana, dotfiles, [INIT, LIST], 2)
+check("signed in, a repository that is not the organisation's: no tools, no instructions, and nothing posted to /api/mcp",
+      got.get("a-1", {}).get("result") == {"tools": []} and "instructions" not in got.get(0, {}).get("result", {"instructions": 1})
+      and [q["path"] for q in reqs] == ["/api/conversations/captured-repositories"], json.dumps([got, reqs])[:600])
+
+got, r = session(ana, repo(os.path.join("shop.blueprint-worktrees", "s-1"), "git@github.com:acme/shop.git"), [INIT, LIST], 2)
+check("a Blueprint worktree: no tools and nothing asked of Blueprint", got.get("a-1", {}).get("result") == {"tools": []} and reqs == [],
+      json.dumps([got, reqs])[:400])
+
+spellings = {
+    "user scope in ~/.claude.json, the scheme in capitals and a trailing slash": (
+        "home", {"mcpServers": {"bp": {"type": "http", "url": HOST.replace("http://", "HTTP://") + "/api/mcp/"}}}),
+    "local scope in $CLAUDE_CONFIG_DIR/.claude.json, under the project": (
+        "config", {"projects": {shop: {"mcpServers": {"blueprint-pv4": {"type": "http", "url": HOST + "/api/mcp"}}}}}),
+    "project scope in the project's .mcp.json, the path before FD.396 (/api/pv4/mcp)": (
+        "project", {"mcpServers": {"board": {"type": "http", "url": HOST + "/api/pv4/mcp"}}}),
+}
+for what, (where, config) in spellings.items():
+    hh, extra = home("byhand-" + where, GOOD), {}
+    path = os.path.join(hh, ".claude.json")
+    if where == "config":
+        extra["CLAUDE_CONFIG_DIR"] = os.path.join(hh, "cc")
+        os.makedirs(extra["CLAUDE_CONFIG_DIR"], exist_ok=True)
+        path = os.path.join(extra["CLAUDE_CONFIG_DIR"], ".claude.json")
+    if where == "project":
+        path = os.path.join(shop, ".mcp.json")
+    with open(path, "w") as f:
+        json.dump(config, f)
+    got, r = session(hh, shop, [INIT, LIST], 2, extra)
+    if where == "project":
+        os.unlink(path)
+    check("a server added by hand, %s: no tools, nothing asked of Blueprint, and the log names it" % what,
+          got.get("a-1", {}).get("result") == {"tools": []} and reqs == [] and "own MCP server" in r.err, json.dumps([got, reqs, r.err])[:500])
+
+hh = home("otherhost", GOOD)
+with open(os.path.join(hh, ".claude.json"), "w") as f:
+    json.dump({"mcpServers": {"bp": {"type": "http", "url": "https://other.blueprint.example/api/mcp"}}}, f)
+got, r = session(hh, shop, [INIT, LIST], 2)
+check("a server added by hand for another host does not count: the tools are served", names(got.get("a-1", {})) == ["Search"], json.dumps(got)[:400])
+
+del reqs[:]
+hl = home("later")
+r = Run(hl, shop, {"BLUEPRINT_MCP_RECHECK_S": "0.3"})
+r.send(INIT, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+first = by_id(r.read(2))
+login(hl, GOOD)
+note = r.read(1, wait=5.0)
+r.send({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+after = by_id(r.read(1))
+r.close()
+printed.extend(r.out + [r.err])
+check("a login made mid-session: no tools first, then notifications/tools/list_changed, then the tools",
+      first.get(1, {}).get("result") == {"tools": []} and note == [{"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}]
+      and names(after.get(2, {})) == ["Search"], json.dumps([first, note, after])[:500])
+
+got, r = session(home("dead", DEAD), shop, [INIT, LIST], 2)
+check("a sign-in Blueprint refuses (401): no tools, and the instructions name blueprint-pv4 login --host and the host",
+      got.get("a-1", {}).get("result") == {"tools": []} and ("blueprint-pv4 login --host " + HOST) in got.get(0, {}).get("result", {}).get("instructions", ""),
+      json.dumps(got)[:400])
+
+hang.set()
+start = time.monotonic()
+got, r = session(ana, shop, [INIT, LIST], 2, {"BLUEPRINT_MCP_CHECK_S": "1"})
+took = time.monotonic() - start
+hang.clear()
+check("Blueprint never answering: initialize answers within its bound (BLUEPRINT_MCP_CHECK_S=1, under 3 s), with no tools",
+      0 in got and took < 3.0 and got.get("a-1", {}).get("result") == {"tools": []}, "took %.2fs %s" % (took, json.dumps(got)[:300]))
+
+check("the token is never written to stdout or stderr", not [p for p in printed if GOOD in p or DEAD in p])
+
+try:
+    wiring = json.load(open(os.path.join(plugin, ".mcp.json")))
+except (OSError, ValueError) as e:
+    wiring = str(e)
+check(".mcp.json declares one server, blueprint-pv4, as python3 on ${CLAUDE_PLUGIN_ROOT}/bin/blueprint-mcp",
+      wiring == {"mcpServers": {"blueprint-pv4": {"command": "python3", "args": ["${CLAUDE_PLUGIN_ROOT}/bin/blueprint-mcp"]}}}, json.dumps(wiring))
+
+server.shutdown()
+for name, ok, detail in results:
+    print("PASS %s" % name if ok else "FAIL %s\t%s" % (name, detail))
+PYMCP
+mcp_ran=0
+while IFS= read -r line; do
+  case $line in
+    "PASS "*) mcp_ran=1; pass "${line#PASS }" ;;
+    "FAIL "*) mcp_ran=1; fail "${line#FAIL }" ;;
+  esac
+done <"$TMP/mcp.out"
+if [ "$mcp_ran" = 0 ]; then
+  fail 'the blueprint-mcp suite ran' "$(tail -n 20 "$TMP/mcp.out")"
+fi
+
 printf '\n'
 if [ "$failed" -gt 0 ]; then
   printf '\033[31m✗ %d failed\033[0m, %d passed\n\n' "$failed" "$passed"

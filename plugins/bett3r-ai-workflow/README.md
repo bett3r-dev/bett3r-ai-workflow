@@ -48,6 +48,8 @@ In a repo with a `.blueprint/` design layer, `/design` opens a second surface: d
 
 This mode, both skills and their hooks are the TypeScript `blueprint-mcp` board (a local board, or `/blueprint connect`). A pv4 tenant (blueprint-pv4) is a different server: the `blueprint-pv4` skill carries how to connect a local session to it and the rules for its tools, and the plugin's `bin/blueprint-pv4` is its CLI (`login` by device code, `logout`, `whoami`, `connect`, `listen`, `status`, `disconnect`).
 
+Installing the plugin connects the tenant's MCP tools by itself (BP.120): `.mcp.json` starts `bin/blueprint-mcp` as the MCP server `blueprint-pv4`, a stdio bridge to the tenant's `POST /api/mcp` signed in with the `blueprint-pv4 login` the conversation capture uses, so its tools are `mcp__plugin_bett3r-ai-workflow_blueprint-pv4__*` in every session of a repository the organisation has in Blueprint, with no `claude mcp add`. With no login, in another repository, in a Blueprint worktree, or beside a server the person added by hand for the same tenant (any scope, any name), it connects and serves no tools, so there is no error and never a second copy; a login made mid-session brings the tools in with `notifications/tools/list_changed`. It needs `python3`, as the capture does.
+
 ## Glossary
 
 The design-end scaffold's terms; the why is `docs/adr/ADR-015` at the repo root.

@@ -1,0 +1,328 @@
+#!/usr/bin/env python3
+"""Blueprint's MCP tools in every session of an organisation repository (BP.120).
+
+The plugin's .mcp.json starts this as the stdio MCP server blueprint-pv4 in every session
+where the plugin is enabled, so its tools are mcp__plugin_bett3r-ai-workflow_blueprint-pv4__*.
+It is a bridge: each JSON-RPC request Claude Code writes on stdin goes to the tenant's
+POST <host>/api/mcp (pv4 mcp/mcp.go: one JSON object per post, no stream) with the
+laptop's sign-in as Bearer, and the answer comes back on stdout, one line, under the same id.
+
+Host and token are the capture's (hooks/blueprint-capture.py target and token_of):
+BLUEPRINT_HOST_URL, else the checkout's connect record, else the one host
+blueprint-pv4 login signed this laptop in to; the token blueprint-pv4 login keeps for it.
+So the one step a developer takes is the login the capture already needs: no claude mcp add.
+
+At initialize it decides, in this order, and nothing in it ever fails the connection:
+
+1. a Blueprint worktree (a path holding .blueprint-worktrees/): off, the run that started
+   the session brings its own server;
+2. no origin remote: off;
+3. no host or no token: off, and the instructions tell Claude the login line;
+4. a server the person added by hand for the same endpoint (user or local scope in
+   Claude Code's .claude.json, or the project's .mcp.json, any name, the URL's origin the
+   host's and its path /api/pv4/mcp or /api/mcp): off, so there are never two copies;
+5. GET /api/conversations/captured-repositories?repository=<origin's repository>: no row,
+   off (not one of the organisation's repositories); no answer, a 401 or another status,
+   off for now.
+
+Off answers initialize and ping, lists no tools and answers a tools/call as an error
+naming why. While off for a reason that can change (3, or 5 without an answer) it decides
+again every BLUEPRINT_MCP_RECHECK_S seconds (30), and when that turns on it sends
+notifications/tools/list_changed, so a login made mid-session brings the tools in.
+Nothing is written to stdout but JSON-RPC; one line per decision goes to stderr (Claude
+Code's MCP log), never the token.
+"""
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+MCP_PATH = "/api/mcp"  # pv4 mcp.Path; /api/pv4/mcp before pv4 FD.396
+ENDPOINT_PATHS = ("/api/pv4/mcp", "/api/mcp")
+REPOSITORIES_PATH = "/api/conversations/captured-repositories"
+VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"]
+CHECK_S = 5.0  # the organisation question at initialize: a session never waits longer on it
+CALL_S = 120.0  # one forwarded request
+
+
+def _capture():
+    """hooks/blueprint-capture.py as a module: its target, token_of, origin and
+    repository_of are the bridge's, so the tools come from where the capture sends."""
+    sys.dont_write_bytecode = True
+    path = os.path.join(HERE, "..", "hooks", "blueprint-capture.py")
+    loader = importlib.machinery.SourceFileLoader("blueprint_capture", path)
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("blueprint_capture", loader))
+    loader.exec_module(module)
+    return module
+
+
+CAPTURE = _capture()
+
+
+def seconds(env, name, default):
+    try:
+        value = float(env.get(name, ""))
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+def log(line):
+    try:
+        sys.stderr.write("blueprint-mcp: %s\n" % line)
+        sys.stderr.flush()
+    except (OSError, ValueError):
+        pass
+
+
+# ---- the endpoint, and a server added by hand ---------------------------------
+
+def endpoint_key(url):
+    """(scheme, host, port, path) as Claude Code compares endpoints: the case of scheme
+    and host, the scheme's default port and a trailing slash do not count."""
+    try:
+        parts = urllib.parse.urlsplit(url.strip())
+        port = parts.port
+    except (ValueError, AttributeError):
+        return None
+    scheme = (parts.scheme or "").lower()
+    if scheme not in ("http", "https") or not parts.hostname:
+        return None
+    if port == {"http": 80, "https": 443}[scheme]:
+        port = None
+    return scheme, parts.hostname.lower(), port, parts.path.rstrip("/")
+
+
+def read_json(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def servers_of(data):
+    servers = data.get("mcpServers") if isinstance(data, dict) else None
+    return list(servers.items()) if isinstance(servers, dict) else []
+
+
+def added_by_hand(env, project, host):
+    """The name of a server the person configured for this host's MCP endpoint, else "":
+    user scope (.claude.json mcpServers), local scope (.claude.json projects[<dir>]) and
+    project scope (<project>/.mcp.json). .claude.json is $CLAUDE_CONFIG_DIR's, else ~'s."""
+    want = endpoint_key(host)
+    if not want:
+        return ""
+    folder = env.get("CLAUDE_CONFIG_DIR") or CAPTURE.home(env)
+    config = read_json(os.path.join(folder, ".claude.json"))
+    found = servers_of(config)
+    projects = config.get("projects") if isinstance(config.get("projects"), dict) else {}
+    for p in sorted({project, os.path.realpath(project)}):
+        found += servers_of(projects.get(p))
+    found += servers_of(read_json(os.path.join(project, ".mcp.json")))
+    for name, server in found:
+        if not isinstance(server, dict) or not isinstance(server.get("url"), str):
+            continue
+        key = endpoint_key(server["url"])
+        if key and key[:3] == want[:3] and key[3] in ENDPOINT_PATHS:
+            return str(name)
+    return ""
+
+
+# ---- deciding ---------------------------------------------------------------------
+
+class State:
+    def __init__(self, on, why, again=False, host="", token="", repository="", note=""):
+        self.on, self.why, self.again = on, why, again
+        self.host, self.token, self.repository = host, token, repository
+        self.note = note  # the instructions; "" sends none
+
+
+def get(url, token, timeout):
+    req = urllib.request.Request(url, headers={"Accept": "application/json", "Authorization": "Bearer " + token})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as res:
+            return res.status, res.read()
+    except urllib.error.HTTPError as e:
+        return e.code, b""
+
+
+def login_line(host):
+    return "blueprint-pv4 login --host %s" % (host or "<the Blueprint URL>")
+
+
+def decide(env):
+    project = env.get("CLAUDE_PROJECT_DIR") or os.getcwd()
+    if CAPTURE.DESIGN_RUN.search(project.replace(os.sep, "/") + "/"):
+        return State(False, "a Blueprint worktree: the run that started this session brings its own Blueprint server")
+    remote = CAPTURE.origin(project)
+    if not remote:
+        return State(False, "%s has no origin remote, so it is no organisation repository" % project)
+    repository = CAPTURE.repository_of(remote)
+    host = CAPTURE.target(env, project)[0]
+    token = CAPTURE.token_of(env, host) if host else ""
+    if not host or not token:
+        return State(False, "this laptop is not signed in to Blueprint; run %s" % login_line(host), again=True,
+                     note="Blueprint's tools are off in this session: this laptop is not signed in to Blueprint. "
+                          "Only when the person asks for Blueprint, tell them to run `! %s`; the tools then "
+                          "appear in this session within a minute." % login_line(host))
+    by_hand = added_by_hand(env, project, host)
+    if by_hand:
+        return State(False, "the person's own MCP server %r serves %s; this one stays off so there are not two" % (by_hand, host))
+    try:
+        status, raw = get(host + REPOSITORIES_PATH + "?" + urllib.parse.urlencode({"repository": repository}), token,
+                          seconds(env, "BLUEPRINT_MCP_CHECK_S", CHECK_S))
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        return State(False, "Blueprint at %s did not answer (%s)" % (host, getattr(e, "reason", e)), again=True,
+                     note="Blueprint at %s did not answer when this session started; its tools appear in this "
+                          "session once it does." % host)
+    if status == 401:
+        return State(False, "%s no longer takes this laptop's sign-in; run %s" % (host, login_line(host)), again=True,
+                     note="Blueprint's tools are off in this session: %s no longer takes this laptop's sign-in. "
+                          "Only when the person asks for Blueprint, tell them to run `! %s`." % (host, login_line(host)))
+    try:
+        rows = json.loads(raw or b"null")
+    except ValueError:
+        rows = None
+    if status != 200 or not isinstance(rows, list):
+        return State(False, "Blueprint at %s answered %d to whether %s is the organisation's" % (host, status, repository), again=True)
+    if not any(isinstance(r, dict) and r.get("repository") == repository for r in rows):
+        return State(False, "%s is not one of the organisation's repositories at %s" % (repository, host))
+    return State(True, "on: %s for %s" % (host, repository), host=host, token=token, repository=repository,
+                 note="Blueprint, the organisation's design board and memory, serves these tools for %s, signed in "
+                      "as this laptop. Before writing to it, read the bett3r-ai-workflow:blueprint-pv4 skill." % repository)
+
+
+# ---- the bridge -------------------------------------------------------------------
+
+class Bridge:
+    def __init__(self, env, out=None):
+        self.env, self.out = env, out or sys.stdout
+        self.lock = threading.Lock()
+        self.state = None
+        self.checking = False
+
+    def write(self, obj):
+        line = json.dumps(obj, separators=(",", ":"))
+        with self.lock:
+            self.out.write(line + "\n")
+            self.out.flush()
+
+    def answer(self, id_, result=None, error=None):
+        msg = {"jsonrpc": "2.0", "id": id_}
+        if error is not None:
+            msg["error"] = error
+        else:
+            msg["result"] = result
+        self.write(msg)
+
+    def decide(self):
+        try:
+            state = decide(self.env)
+        except Exception as e:  # a bug here must not cost the session its connection
+            state = State(False, "could not decide (%s: %s)" % (type(e).__name__, e), again=True)
+        log(state.why)
+        return state
+
+    def recheck(self):
+        every = seconds(self.env, "BLUEPRINT_MCP_RECHECK_S", 30.0)
+        while True:
+            time.sleep(every)
+            state = self.decide()
+            if state.on or not state.again:
+                self.state = state
+                if state.on:
+                    self.write({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+                return
+
+    def initialize(self, id_, params):
+        self.state = self.decide()
+        asked = params.get("protocolVersion") if isinstance(params, dict) else None
+        result = {"protocolVersion": asked if asked in VERSIONS else VERSIONS[0],
+                  "capabilities": {"tools": {"listChanged": True}},
+                  "serverInfo": {"name": "blueprint-pv4", "version": "1"}}
+        if self.state.note:
+            result["instructions"] = self.state.note
+        self.answer(id_, result)
+        if not self.state.on and self.state.again and not self.checking:
+            self.checking = True
+            threading.Thread(target=self.recheck, daemon=True).start()
+
+    def forward(self, msg, state):
+        """The tenant's answer to msg, under msg's id; a failure is an error result."""
+        req = urllib.request.Request(state.host + MCP_PATH, data=json.dumps(msg).encode(), method="POST", headers={
+            "Content-Type": "application/json", "Accept": "application/json", "Authorization": "Bearer " + state.token})
+        try:
+            with urllib.request.urlopen(req, timeout=seconds(self.env, "BLUEPRINT_MCP_CALL_S", CALL_S)) as res:
+                answer = json.loads(res.read() or b"null")
+            if isinstance(answer, dict) and ("result" in answer or "error" in answer):
+                answer["id"] = msg.get("id")
+                return answer
+            why = "Blueprint at %s answered something that is not JSON-RPC" % state.host
+        except urllib.error.HTTPError as e:
+            if e.code == 401:
+                why = ("Blueprint at %s no longer takes this laptop's sign-in: the person runs `! %s`"
+                       % (state.host, login_line(state.host)))
+            else:
+                why = "Blueprint at %s answered %d" % (state.host, e.code)
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            why = "Blueprint at %s did not answer (%s); try again later" % (state.host, getattr(e, "reason", e))
+        log(why)
+        if msg.get("method") == "tools/list":
+            return {"jsonrpc": "2.0", "id": msg.get("id"), "result": {"tools": []}}
+        if msg.get("method") == "tools/call":
+            return {"jsonrpc": "2.0", "id": msg.get("id"), "result": {"content": [{"type": "text", "text": why}], "isError": True}}
+        return {"jsonrpc": "2.0", "id": msg.get("id"), "error": {"code": -32603, "message": why}}
+
+    def handle(self, msg):
+        id_, method = msg.get("id"), msg.get("method")
+        if method == "initialize":
+            return self.initialize(id_, msg.get("params"))
+        if method == "ping":
+            return self.answer(id_, {})
+        state = self.state or self.decide()
+        if state.on and method in ("tools/list", "tools/call"):
+            return self.write(self.forward(msg, state))
+        if method == "tools/list":
+            return self.answer(id_, {"tools": []})
+        if method == "tools/call":
+            return self.answer(id_, {"content": [{"type": "text", "text": "Blueprint's tools are off: " + state.why}], "isError": True})
+        return self.answer(id_, error={"code": -32601, "message": "method %s is not served" % method})
+
+    def run(self, lines):
+        started = []
+        for line in lines:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                self.answer(None, error={"code": -32700, "message": "not JSON"})
+                continue
+            if not isinstance(msg, dict) or "id" not in msg or not msg.get("method"):
+                continue  # a notification, or an answer to nothing this server asked
+            if msg["method"] == "initialize":
+                self.handle(msg)  # in order: every later request reads the state it decides
+            else:
+                started.append(threading.Thread(target=self.handle, args=(msg,), daemon=True))
+                started[-1].start()
+        for t in started:  # stdin closed: the requests already read are still answered
+            t.join(seconds(self.env, "BLUEPRINT_MCP_CALL_S", CALL_S))
+
+
+def main():
+    Bridge(dict(os.environ)).run(sys.stdin)
+
+
+if __name__ == "__main__":
+    main()
