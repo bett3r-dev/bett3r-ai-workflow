@@ -49,3 +49,35 @@ sources: [scripts/test-hooks.sh capture section]
 rejected: —
 supersedes: —
 Stop and SessionStart take about 200 ms (two Python starts, spikes to 410 ms); one gate run at load average ~8 failed under bash at 1129-1279 ms. It passes at normal load. The second Python start goes when slice 2 removes `blueprint-capture.py hook`.
+
+## D7 — The session-start and masked-secret notices wait for slice 6
+kind: deviation
+step: build · slice: 2 · decidedBy: executor
+sources: [design:"The hook (plugin)", .work/slices.yaml slice 6 oracle, concern C3]
+rejected: print them from the worker at Stop — a hook prints nothing unless its slice says so, and slice 6's oracle names both lines at SessionStart
+supersedes: —
+Slice 2's scenarios "Ana joins acme/shop" and the Stripe key end in a line Ana sees. Both lines are SessionStart output, which slice 6 owns; slice 2 records the masked count and every failure in the worker log's `outcome` field, which slice 6's status file will read. Slice 2's "then" is therefore asserted for what is sent; the two lines are asserted in slice 6.
+
+## D8 — The capture rules are loaded from bin/blueprint-pv4, and the repository vectors are the server's file
+kind: silent-seam
+step: build · slice: 2 · decidedBy: executor
+sources: [code:repository_of, code:signed_in_host (plugins/bett3r-ai-workflow/bin/blueprint-pv4), /home/tomas/bp-pv4-3/modules/branch_overrides/domain/testdata/plain_repository.json]
+rejected: copy the two functions into blueprint-capture.py — two copies of one rule drift
+supersedes: —
+blueprint-capture.py loads bin/blueprint-pv4 as a module (no bytecode written). scripts/fixtures/plain-repository/plain_repository.json is a byte copy of the server's shared vectors (sha256 c0261421…), pinned by the vectors test; .claude/gate.sh's hooks surface gains it and bin/blueprint-send. The capture body's fields are read from /home/tomas/bp-pv4-3/modules/conversations/module.yaml:221-241; the stub's repository and progress routes from module.yaml:713-730.
+
+## D9 — Wire shapes chosen where the design is silent
+kind: silent-seam
+step: build · slice: 2 · decidedBy: executor
+sources: [design:fork CAH-1-F10, code:capture (plugins/bett3r-ai-workflow/hooks/blueprint-capture.py)]
+rejected: —
+supersedes: —
+Binary content: a `{"type":"base64","data":…}` source keeps its shape and `data` becomes `[binary: <n> bytes]`. A changed line is written back as compact JSON (ensure_ascii off, lone surrogates escaped); an unchanged line goes as Claude Code wrote it. `after`, `thread` and `branch` are left out of the body when blank (the server reads absent as ""). Lines are kept when they carry a uuid and the transcript's own sessionId. When Blueprint's last line is missing from the transcript nothing is sent and the outcome names it (slice 5 recovers). /blueprint-send ignores BLUEPRINT_CAPTURE=off, as the person's explicit command; it still applies the repository rule and the secret check, and exits 0 or 1 (3 is gone).
+
+## D10 — The secret check's pieces and overlap stay pinned on the hook path
+kind: silent-seam
+step: build · slice: 2 · decidedBy: verifier
+sources: [code:chunks, code:redact (plugins/bett3r-ai-workflow/hooks/blueprint-capture.py), concern C4]
+rejected: drop the three over-1 MiB tests with the ask they lived beside — the code they pin survives
+supersedes: —
+The first pass removed the chunking tests with the old ask. The fix round restores them on the hook path: values past 900 KB go in at least two checks each under 1 MiB, a private key across the cut is masked (OVERLAP=0 turns it red), and overlapping spans mask to the furthest end (deleting the merge turns it red). Open follow-up (low): the private-key fixture mirrors the cut constant (109 × 8,192) instead of reading where the hook cut from the stub's log.
