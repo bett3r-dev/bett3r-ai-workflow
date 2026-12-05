@@ -132,6 +132,9 @@ TRIES = 3
 # row, and behind once its sends have failed for BEHIND_S seconds (notices).
 FAILING = 3
 BEHIND_S = 2 * 3600
+# A fork's SessionStart record (<state>/forks/<session>.json) goes once its first capture
+# is accepted (forget_fork); one left longer than FORK_KEEP_S is swept by any wake.
+FORK_KEEP_S = 30 * 86400
 DESIGN_RUN = re.compile(r"\.blueprint-worktrees/.")
 
 SENT, FAILED, SKIPPED, REFUSED = 0, 1, 2, 3
@@ -304,19 +307,21 @@ def trouble(record, now):
 
 
 def notices(env, project, cwd=""):
-    """SessionStart's lines (design "The hook (plugin)"; user story 8, fork CAH-1-F1), read
-    from the repository's record, no request made: one when capture is failing or hours
-    behind; one, once per repository, once a send learned Blueprint captures it, saying
-    its conversations go to Blueprint and how to turn that off; one when secrets were
-    masked since the last one said so. What was told is kept in
-    <state>/notices/<repository>.json."""
+    """(SessionStart's lines, keep) (design "The hook (plugin)"; user story 8, fork
+    CAH-1-F1), read from the repository's record, no request made: one when capture is
+    failing or hours behind; one, once per repository, once a send learned Blueprint
+    captures it, saying its conversations go to Blueprint and how to turn that off; one
+    when secrets were masked since the last one said so. keep() writes what they told to
+    <state>/notices/<repository>.json; the caller calls it once the lines are printed
+    (blueprint-capture-worker.py's session_start), so a line never printed is said later."""
+    nothing = ([], lambda: None)
     if any(d and DESIGN_RUN.search(d) for d in (project, cwd)):
-        return []
+        return nothing
     remote = origin(project)
     repository = repository_of(remote) if remote else ""
     record = read_json(repository_path(env, repository)) if repository else {}
     if not record:
-        return []
+        return nothing
     told_path = repository_path(env, repository, "notices")
     told, out = read_json(told_path), []
     bad = trouble(record, time.time())
@@ -331,9 +336,11 @@ def notices(env, project, cwd=""):
         out.append("capture masked %d secret%s in %s's conversations since this was last said; /blueprint-send shows "
                    "the status" % (masked - said, "" if masked - said == 1 else "s", repository))
         told["masked"] = masked
-    if len(out) > bool(bad):
-        write_json(told_path, told)
-    return ["Blueprint: " + line for line in out]
+
+    def keep():
+        if len(out) > bool(bad):
+            write_json(told_path, told)
+    return ["Blueprint: " + line for line in out], keep
 
 
 def status_line(env, project, conversation):
@@ -558,6 +565,35 @@ def parent_transcript(env, folder, parent):
 
 def forks_path(env, conversation):
     return os.path.join(state_dir(env), "forks", slug(conversation) + ".json")
+
+
+def forget_fork(env, conversation):
+    """Removes the fork's SessionStart record (forks_path): once its first capture is
+    accepted its lineage is kept in its saved place and send_thread reads the start no
+    more (only while Blueprint holds nothing of the main thread)."""
+    try:
+        os.remove(forks_path(env, conversation))
+    except OSError:
+        pass
+
+
+def sweep_forks(env):
+    """Removes each file in <state>/forks/ last written more than FORK_KEEP_S ago: a fork
+    never captured (a session ended before its first turn, a Blueprint design run) leaves
+    its record."""
+    folder = os.path.join(state_dir(env), "forks")
+    now = time.time()
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return
+    for name in names:
+        path = os.path.join(folder, name)
+        try:
+            if now - os.lstat(path).st_mtime > FORK_KEEP_S:
+                os.remove(path)
+        except OSError:
+            pass
 
 
 def fork_started(env, conversation):
@@ -1371,6 +1407,8 @@ def send_lines(to, thread, kind, name, lines, spans, after, link=("", "")):
                 if not thread:
                     to.places["linked"] = True
             to.keep(thread, after, at[id(part[-1])])
+            if route == CAPTURE_PATH and not thread:
+                forget_fork(to.env, to.conversation)
             if unit[0] == "skip":
                 skipped.append("%d line%s skipped (%s)" % (len(part), "" if len(part) == 1 else "s", unit[2]))
             else:

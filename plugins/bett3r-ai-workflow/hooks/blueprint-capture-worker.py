@@ -21,6 +21,8 @@ once after a masked secret, read from local files; it prints nothing else on any
 At SessionStart the worker also finishes the conversations it had started. At a
 SessionStart whose source is fork the hook first writes when it saw it, which
 blueprint-capture.py's lineage reads when the parent's transcript is nowhere to be read.
+That work runs beside the hook, which waits START_S for it at most (session_start): a slow
+disk, a stuck git or a record nobody can read makes it print nothing, never wait.
 
 The worker sends what is new of the conversation (blueprint-capture.py's capture(): the
 repository named from origin and asked about once a session, the lines after where each
@@ -40,6 +42,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -49,6 +52,10 @@ LOGGED = ("session_id", "transcript_path", "agent_transcript_path", "source", "r
 # CLAUDE_CODE_ENTRYPOINT of a run nobody watches: claude -p and the SDKs, the GitHub action.
 UNWATCHED = ("sdk-cli", "sdk-ts", "sdk-py", "claude-code-github-action")
 STOP_WAIT_S = 50.0
+# SessionStart's own work, the part the session waits for (the module load, the fork's start
+# written, notices()'s git call and local reads), gets START_S in all (concern C3, D26):
+# lines found later are not printed.
+START_S = 1.0
 
 
 def state_dir(env):
@@ -91,9 +98,11 @@ def unwatched(env, payload):
 
 def send(env, payload):
     """The capture's one line for this wake; at SessionStart, then the line of each
-    conversation it had started and finishes (blueprint-capture.py's finish_started)."""
+    conversation it had started and finishes (blueprint-capture.py's finish_started).
+    Every wake first sweeps the forks' old SessionStart records (sweep_forks)."""
     try:
         capture = capture_module()
+        capture.sweep_forks(env)
         cwd = text(payload, "cwd")
         project = env.get("CLAUDE_PROJECT_DIR") or cwd or os.getcwd()
         _, line = capture.capture(env, project, cwd, text(payload, "transcript_path"), text(payload, "session_id"))
@@ -119,25 +128,57 @@ def run(env, raw):
         f.write(json.dumps(line) + "\n")
 
 
-def hook(env, raw):
-    if (env.get("BLUEPRINT_CAPTURE") or "").strip().lower() == "off":
-        return
-    payload = payload_of(raw)
-    if payload.get("hook_event_name") == "SessionStart":
+def session_start(env, payload):
+    """SessionStart's own work, in a thread the hook waits START_S for at most: the fork's
+    start written, then notices()'s lines, printed only when they were found in time; what
+    they told is kept (notices()'s keep) only once they are printed, so a line not printed
+    is said at a later SessionStart. A thread still working at the deadline is left behind
+    (a daemon: the hook exits without it), and so is a keep not done by then: that line
+    may be said again."""
+    started, found, printed = time.time(), [], threading.Event()
+    done = threading.Event()
+
+    def work():
         try:
             capture = capture_module()
             if payload.get("source") == "fork" and text(payload, "session_id"):
                 # When a fork started, before Claude Code writes its file (at its first turn,
                 # the parent's lines copied ahead of its own): a line stamped before it is a
                 # copy when the parent's transcript is nowhere to read (capture's lineage).
-                capture.write_json(capture.forks_path(env, text(payload, "session_id")), {"started": time.time()})
+                capture.write_json(capture.forks_path(env, text(payload, "session_id")), {"started": started})
             # SessionStart's lines (capture failing or behind, the first time in a
             # repository, a masked secret), read from local files, no request made: the
             # session's only output.
             cwd = text(payload, "cwd")
-            for line in capture.notices(env, env.get("CLAUDE_PROJECT_DIR") or cwd or os.getcwd(), cwd):
-                sys.stdout.write(line + "\n")
-            sys.stdout.flush()
+            lines, keep = capture.notices(env, env.get("CLAUDE_PROJECT_DIR") or cwd or os.getcwd(), cwd)
+            found.append(lines)
+            done.set()
+            if printed.wait(START_S):
+                keep()
+        except Exception:  # nobody to tell: the session's lines are not worth an error
+            pass
+        finally:
+            done.set()
+
+    deadline = time.monotonic() + START_S
+    worker = threading.Thread(target=work, daemon=True)
+    worker.start()
+    if not done.wait(START_S) or not found:
+        return
+    for line in found[0]:
+        sys.stdout.write(line + "\n")
+    sys.stdout.flush()
+    printed.set()
+    worker.join(max(0.0, deadline - time.monotonic()))
+
+
+def hook(env, raw):
+    if (env.get("BLUEPRINT_CAPTURE") or "").strip().lower() == "off":
+        return
+    payload = payload_of(raw)
+    if payload.get("hook_event_name") == "SessionStart":
+        try:
+            session_start(env, payload)
         except Exception:
             pass
     kept = json.dumps({k: payload[k] for k in KEYS if k in payload})

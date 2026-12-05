@@ -2960,12 +2960,48 @@ PYOW
     write_fork "$TMP/cfgone/claude-fgone.jsonl" claude-fgone "$TMP/cfgone/claude-pgone.jsonl" 1 2
     unset CAP_FORK_NOW
     rm -f "$TMP/cfgone/claude-pgone.jsonl"
+    cfgonerec="$( cap_state )/forks/claude-fgone.json"
+    [ -f "$cfgonerec" ] && cgonekept=1 || cgonekept=0
     capture_hook Stop claude-fgone "$TMP/cfgone/claude-fgone.jsonl"
     cgone=$( cap_link "$TMP/cfgone/claude-fgone.jsonl" claude-pgone claude-pgone-u4 '' )
     if [ "$cgone" = ok ]; then
       pass 'a fork whose parent'"'"'s transcript is nowhere, its SessionStart seen: its first capture holds only the lines stamped after that, with follows claude-pgone and follows_at claude-pgone-u4, the last line stamped before'
     else
       fail 'a fork whose parent'"'"'s transcript is nowhere, its SessionStart seen: its first capture holds only the lines stamped after that, with follows claude-pgone and follows_at claude-pgone-u4, the last line stamped before' "$cgone"
+    fi
+    # Its first capture accepted, the lineage is kept in the saved place, so the record of
+    # its SessionStart goes (decisions.md D24); the next wake still sends only its new
+    # lines, after the last, with no link and none of the copies.
+    [ -e "$cfgonerec" ] && cgonegone=0 || cgonegone=1
+    export CAP_FORK_NOW=1
+    write_fork "$TMP/cfgone/claude-fgone.jsonl" claude-fgone "$TMP/cfgone/claude-pgone.jsonl" 3 4
+    unset CAP_FORK_NOW
+    capture_hook Stop claude-fgone "$TMP/cfgone/claude-fgone.jsonl"
+    cgonenext=$( cap_link "$TMP/cfgone/claude-fgone.jsonl" '' '' claude-fgone-u2 claude-fgone-u3,claude-fgone-u4 )
+    if [ "$cgonekept" = 1 ] && [ "$cgonegone" = 1 ] && [ "$cgonenext" = ok ]; then
+      pass 'a fork whose parent'"'"'s transcript is nowhere: the record of its SessionStart, there before its first capture, is removed once that capture is accepted, and its next wake sends only its new lines, with no link and no copies'
+    else
+      fail 'a fork whose parent'"'"'s transcript is nowhere: the record of its SessionStart, there before its first capture, is removed once that capture is accepted, and its next wake sends only its new lines, with no link and no copies' \
+        "record there before the first capture: $cgonekept, expected 1" "record removed after it: $cgonegone, expected 1" "next wake: $cgonenext"
+    fi
+    # Any wake removes a fork's record left more than 30 days (a fork never captured:
+    # capture off, or no turn), and keeps a younger one of a fork not captured yet.
+    python3 - "$( cap_state )/forks" <<'PYOLD'
+import json, os, sys, time
+os.makedirs(sys.argv[1], exist_ok=True)
+for name, days in (("claude-fstale", 31), ("claude-fyoung", 29)):
+    path = os.path.join(sys.argv[1], name + ".json")
+    json.dump({"started": time.time() - days * 86400}, open(path, "w"))
+    os.utime(path, (time.time() - days * 86400,) * 2)
+PYOLD
+    capture_hook Stop claude-fgone "$TMP/cfgone/claude-fgone.jsonl"
+    [ -e "$( cap_state )/forks/claude-fstale.json" ] && cstale=kept || cstale=removed
+    [ -e "$( cap_state )/forks/claude-fyoung.json" ] && cyoung=kept || cyoung=removed
+    if [ "$cstale" = removed ] && [ "$cyoung" = kept ] && [ "$cstatus" = 0 ]; then
+      pass 'a wake removes a fork'"'"'s SessionStart record written 31 days ago and keeps one written 29 days ago, of a fork not captured yet'
+    else
+      fail 'a wake removes a fork'"'"'s SessionStart record written 31 days ago and keeps one written 29 days ago, of a fork not captured yet' \
+        "31 days: $cstale, expected removed" "29 days: $cyoung, expected kept" "exit $cstatus"
     fi
     # The same, with a line of the fork's own stamped after its SessionStart (a made-up
     # SessionStart hook_success attachment carrying a uuid) ahead of the copies: the
@@ -3563,6 +3599,97 @@ print("ok: hooks %d ms (median of %s), limit %d ms, controls %d ms (median of %s
       pass 'no python3 on PATH: exit 0, nothing printed'
     else
       fail 'no python3 on PATH: exit 0, nothing printed' "exit $cstatus" "stdout: [$( cat "$TMP/cout" )] stderr: [$( cat "$TMP/cerr" )]"
+    fi
+
+    # ── SessionStart's own work is bounded (concern C3, decisions.md D26) ──
+    # What the session waits for at SessionStart (the module load, a fork's start
+    # written, notices()'s git call and the local record it reads) gets 1 s in all
+    # (START_S in blueprint-capture-worker.py): a local record made slow cannot hold
+    # the session. Here the repository's record is a FIFO nobody writes, then git sleeps
+    # 8 s. The hook must exit 0 within the bound plus 2.5 s, printing nothing. The
+    # payload's transcript is nowhere, so the worker it wakes sends nothing and never
+    # reads the FIFO.
+    cscript=$( capture_args SessionStart )
+    cslow="$TMP/cslow" cslow2="$TMP/cslow2"
+    rm -rf "$cslow" "$cslow2" "$TMP/cslowbin"
+    mkdir -p "$cslow/blueprint/capture/repositories" "$cslow2/blueprint/capture/repositories" "$TMP/cslowbin"
+    mkfifo "$cslow/blueprint/capture/repositories/github.com_acme_shop.json"
+    printf '{"repository": "github.com/acme/shop", "captured": true}\n' >"$cslow2/blueprint/capture/repositories/github.com_acme_shop.json"
+    printf '#!/bin/sh\nexec sleep 8\n' >"$TMP/cslowbin/git"; chmod +x "$TMP/cslowbin/git"
+    printf '{"session_id":"claude-slow","transcript_path":"%s","cwd":"%s","hook_event_name":"SessionStart","source":"startup"}' \
+      "$TMP/cslow-none/claude-slow.jsonl" "$cwork" >"$TMP/cpay"
+    for cslowcase in 'the repository'"'"'s record a FIFO nobody writes' 'git sleeping 8 s'; do
+      case $cslowcase in
+        git*) ctimed=$( cap_env BLUEPRINT_CAPTURE_FOREGROUND= XDG_STATE_HOME="$cslow2" PATH="$TMP/cslowbin:$PATH" \
+                python3 "$TMP/cap-timed.py" "$TMP/cpay" "$TMP/ctimed" -- "$HOOK_SH" "$cscript" ) ;;
+        *) ctimed=$( cap_env BLUEPRINT_CAPTURE_FOREGROUND= XDG_STATE_HOME="$cslow" \
+             python3 "$TMP/cap-timed.py" "$TMP/cpay" "$TMP/ctimed" -- "$HOOK_SH" "$cscript" ) ;;
+      esac
+      crc=${ctimed%% *} crest=${ctimed#* }
+      cms=${crest%% *}
+      if [ "$crc" = 0 ] && [ "$cms" -le 3500 ] && [ ! -s "$TMP/ctimed.out" ] && [ ! -s "$TMP/ctimed.err" ]; then
+        pass "SessionStart with $cslowcase: the hook exits 0 within 3500 ms (the 1 s bound plus 2.5 s), printing nothing ($cms ms)"
+      else
+        fail "SessionStart with $cslowcase: the hook exits 0 within 3500 ms (the 1 s bound plus 2.5 s), printing nothing" \
+          "exit $crc after $cms ms (124 is cap-timed.py killing a hook still running at 10 s, 125 one still running 5 s in)" "stdout: [$( cat "$TMP/ctimed.out" )] stderr: [$( cat "$TMP/ctimed.err" )]"
+      fi
+    done
+    rm -f "$cslow/blueprint/capture/repositories/github.com_acme_shop.json"
+    # The same record with git answering: the first-time line is printed, and kept as
+    # told; the slow run above, which printed nothing, kept nothing.
+    ctimed=$( cap_env BLUEPRINT_CAPTURE_FOREGROUND= XDG_STATE_HOME="$cslow2" \
+      python3 "$TMP/cap-timed.py" "$TMP/cpay" "$TMP/ctimed" -- "$HOOK_SH" "$cscript" )
+    ctold=$( cat "$cslow2/blueprint/capture/notices/github.com_acme_shop.json" 2>/dev/null )
+    if [ "${ctimed%% *}" = 0 ] && [ "$( cat "$TMP/ctimed.out" )" = 'Blueprint: Claude Code conversations in github.com/acme/shop go to Blueprint, secrets masked; BLUEPRINT_CAPTURE=off in your own Claude Code settings turns that off' ] \
+        && [ ! -s "$TMP/ctimed.err" ] && [ "$ctold" = '{"captured": true}' ]; then
+      pass 'SessionStart with the record readable and git answering, the worker woken detached: the first-time line is printed, then kept as told'
+    else
+      fail 'SessionStart with the record readable and git answering, the worker woken detached: the first-time line is printed, then kept as told' \
+        "status and ms: $ctimed" "stdout: [$( cat "$TMP/ctimed.out" )] stderr: [$( cat "$TMP/ctimed.err" )]" "told: [$ctold], expected [{\"captured\": true}]"
+    fi
+    # session_start in-process, START_S set to 0.3 s and notices() made up: lines found in
+    # time are printed and then kept; lines found after the deadline are neither printed
+    # nor kept, even once found.
+    cstartv=$( python3 -B - "$PLUGIN/hooks/blueprint-capture-worker.py" <<'PYST' 2>&1
+import importlib.machinery, importlib.util, io, json, sys, threading, time
+loader = importlib.machinery.SourceFileLoader("capture_worker", sys.argv[1])
+m = importlib.util.module_from_spec(importlib.util.spec_from_loader("capture_worker", loader))
+loader.exec_module(m)
+kept, release, bad = [], threading.Event(), []
+class Fake:
+    def __init__(self, slow):
+        self.slow = slow
+    def notices(self, env, project, cwd):
+        if self.slow:
+            release.wait(3)
+        return ["Blueprint: made up"], lambda: kept.append("slow" if self.slow else "fast")
+m.START_S = 0.3
+m.run = lambda env, raw: None
+for slow in (False, True):
+    fake = Fake(slow)
+    m.capture_module = lambda: fake
+    out, real = io.StringIO(), sys.stdout
+    sys.stdout = out
+    t = time.monotonic()
+    m.hook({"BLUEPRINT_CAPTURE_FOREGROUND": "1", "CLAUDE_PROJECT_DIR": "/nonexistent"},
+           json.dumps({"hook_event_name": "SessionStart", "session_id": "claude-made-up"}))
+    ms = int((time.monotonic() - t) * 1000)
+    sys.stdout = real
+    if not slow:
+        if out.getvalue() != "Blueprint: made up\n" or kept != ["fast"]:
+            bad.append("found in time: printed %r, kept %r; expected 'Blueprint: made up\\n' and ['fast']" % (out.getvalue(), kept))
+    else:
+        release.set()
+        time.sleep(0.8)
+        if out.getvalue() or ms > 1000 or kept != ["fast"]:
+            bad.append("found late: printed %r after %d ms, kept %r; expected nothing within 1000 ms and ['fast']" % (out.getvalue(), ms, kept))
+print("; ".join(bad) or "ok")
+PYST
+)
+    if [ "$cstartv" = ok ]; then
+      pass 'SessionStart'"'"'s lines found within START_S are printed, then kept as told; found after it, neither printed nor kept, and the hook returns at START_S'
+    else
+      fail 'SessionStart'"'"'s lines found within START_S are printed, then kept as told; found after it, neither printed nor kept, and the hook returns at START_S' "$cstartv"
     fi
   fi
   stop_capture_server
