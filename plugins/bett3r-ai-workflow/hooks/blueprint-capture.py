@@ -28,8 +28,16 @@ One capture, in this order, every failure one line and nothing captured:
    every string value goes to POST /secret-check, the values joined by newlines into pieces
    under 1 MiB, and a match is masked as [redacted: <rule>] in the values it covers. A line
    neither changed is sent byte for byte; a changed one is written again as compact JSON.
-7. An upload grant, the bytes to the bucket as text/plain with their SHA-256 checksum, then
-   CaptureConversation names them.
+7. The lines go in segments, in file order (fork CAH-1-F12): a new one where a line's branch
+   differs or the object would reach 1 MiB. A line's branch is its gitBranch; one naming
+   none takes git's current branch, else the segment has none; a line naming HEAD (written
+   on a detached HEAD) has none. A line over 1 MiB has its largest values, largest first,
+   replaced by "[too large: <n> bytes]" until it is under (fork CAH-1-F10), never a uuid,
+   parentUuid, sessionId, gitBranch, type or timestamp nor a value no longer than its
+   marker; one still over is sent so, alone in a segment over 1 MiB.
+8. Per segment, an upload grant, the bytes to the bucket as text/plain with their SHA-256
+   checksum, then CaptureConversation names them, each after the one before's last. A
+   failure stops there; the segments before it stay captured, and the line says how many.
 """
 
 import base64
@@ -54,6 +62,12 @@ TIMEOUT = 5
 CHECK_BYTES = 900_000
 BLOCK = 8_192
 OVERLAP = 2
+# A segment's object stays under 1 MiB (fork CAH-1-F10).
+SEGMENT_BYTES = 1 << 20
+# Keys whose values fit never replaces, wherever they are: uuid, sessionId and gitBranch
+# are read back (new_lines, segments, a capture's last); parentUuid, type and timestamp
+# say where a line hangs, what it is and when it was written.
+KEPT = frozenset(("uuid", "parentUuid", "sessionId", "gitBranch", "type", "timestamp"))
 # blueprint-pv4's routes (modules/conversations/module.yaml: CapturedRepositories and
 # CaptureProgress are read models served as JSON rows under /api, CaptureConversation a
 # command taking a JSON body).
@@ -295,9 +309,34 @@ def redact(text, spans):
     return "".join(out)
 
 
+def fit(entry):
+    """entry's compact JSON line, its largest string values replaced, largest first, by
+    "[too large: <n> bytes]" (n the value's UTF-8 bytes) until the line is under
+    SEGMENT_BYTES; None when no value was. A value under a KEPT key, and one no longer
+    than its marker, is never replaced, so a line that is still over (mostly numbers,
+    say) is sent with them as written, alone in a segment over SEGMENT_BYTES."""
+    def size(value):
+        return len(json.dumps(value, ensure_ascii=False).encode("utf-8", "backslashreplace"))
+    over = len(json.dumps(entry, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "backslashreplace")) + 1 - SEGMENT_BYTES
+    if over < 0:
+        return None
+    for c, k in sorted(strings(entry, []), key=lambda slot: -size(slot[0][slot[1]])):
+        if k in KEPT:
+            continue
+        marker = "[too large: %d bytes]" % len(c[k].encode("utf-8", "surrogatepass"))
+        if size(marker) >= size(c[k]):
+            continue
+        over -= size(c[k]) - size(marker)
+        c[k] = marker
+        if over < 0:
+            break
+    return json.dumps(entry, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "backslashreplace")
+
+
 def masked(host, token, lines):
-    """(the object's bytes, how many secrets were masked) for lines, or a string saying why
-    the secret check could not run."""
+    """([each line's bytes], how many secrets were masked) for lines, or a string saying why
+    the secret check could not run. A line over SEGMENT_BYTES has its largest values
+    replaced by a marker with their size (fit)."""
     entries = [entry for _, entry in lines]
     changed = [unbinary(entry) for entry in entries]
     slots = [(i, c, k) for i, entry in enumerate(entries) for c, k in strings(entry, [])]
@@ -316,7 +355,48 @@ def masked(host, token, lines):
     # A lone surrogate (JSON "\\udXXX", as JavaScript writes half an emoji) is written back as that escape.
     out = [json.dumps(entry, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "backslashreplace") if changed[i]
            else raw for i, ((raw, _), entry) in enumerate(zip(lines, entries))]
-    return b"".join(line + b"\n" for line in out), len(spans)
+    out = [line if len(line) + 1 < SEGMENT_BYTES else fit(entry) or line for line, entry in zip(out, entries)]
+    return [line + b"\n" for line in out], len(spans)
+
+
+def current_branch(project):
+    """The branch git is on in project, or "" (a detached HEAD, no git)."""
+    try:
+        out = subprocess.run(["git", "-C", project, "symbolic-ref", "-q", "--short", "HEAD"], capture_output=True,
+                             text=True, check=False, timeout=TIMEOUT)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return out.stdout.strip() if out.returncode == 0 else ""
+
+
+def segments(project, lines, data):
+    """[(branch, [(raw line, entry)], bytes)] in file order (fork CAH-1-F12): a new segment
+    where the line's branch differs from the segment's or its bytes would reach
+    SEGMENT_BYTES. A line's branch is its gitBranch; one naming none takes git's current
+    branch, else "". A line naming HEAD, as Claude Code writes one on a detached HEAD, has
+    "": git's branch at send time is not the one it was written on (fork CAH-1-F12)."""
+    out, here = [], None
+    for line, raw in zip(lines, data):
+        branch = line[1].get("gitBranch")
+        if branch == "HEAD":
+            branch = ""
+        elif not isinstance(branch, str) or branch == "":
+            if here is None:
+                here = current_branch(project)
+            branch = here
+        if out and out[-1][0] == branch and len(out[-1][2]) + len(raw) < SEGMENT_BYTES:
+            out[-1][1].append(line)
+            out[-1][2].extend(raw)
+        else:
+            out.append((branch, [line], bytearray(raw)))
+    return [(branch, part, bytes(raw)) for branch, part, raw in out]
+
+
+def captured(n, of):
+    """What a send that stopped at segment n (from 0) of of has captured: the ones before it."""
+    if n == 0:
+        return "nothing was captured"
+    return "the first %d of %d segments are captured, the rest are not" % (n, of)
 
 
 # ---- Blueprint --------------------------------------------------------------
@@ -395,7 +475,7 @@ def upload(host, token, data):
     status, grant = post_json(host, token, "/documents/upload-grant", {"sha": digest.hex(), "size": len(data), "type": "text/plain"})
     if status != 200 or not isinstance(grant, dict) or not isinstance(grant.get("fields"), dict) or not grant.get("url"):
         why = grant.get("error") if isinstance(grant, dict) and grant.get("error") else "answered %d" % status
-        return "", "the upload was not granted (%s); nothing was sent" % why
+        return "", "the upload was not granted (%s)" % why
     fields = [(str(k), str(v)) for k, v in grant["fields"].items()]
     names = {k for k, _ in fields}
     if "Content-Type" not in names:
@@ -405,7 +485,7 @@ def upload(host, token, data):
     body, kind = multipart(fields, data)
     status, _ = request(grant["url"], body, {"Content-Type": kind})
     if not 200 <= status < 300:
-        return "", "the store refused the upload (%d); nothing was captured" % status
+        return "", "the store refused the upload (%d)" % status
     return str(grant.get("object_url", "")), ""
 
 
@@ -458,25 +538,28 @@ def capture(env, project, cwd, transcript, session_id):
         if isinstance(prepared, str):
             return FAILED, prepared
         data, secrets = prepared
-        url, why = upload(host, token, data)
-        if why:
-            return FAILED, why
-        # CaptureConversation's fields (blueprint-pv4 modules/conversations/module.yaml:221-241);
-        # thread, after and branch are optional there, and left out when blank: the main thread,
-        # its first segment, a line naming no branch.
-        body = {"repository": repository, "conversation": conversation, "last": lines[-1][1]["uuid"],
-                "lines": len(lines), "url": url, "sha": hashlib.sha256(data).hexdigest(), "size": len(data)}
-        if after:
-            body["after"] = after
-        branch = next((e["gitBranch"] for _, e in lines if isinstance(e.get("gitBranch"), str) and e["gitBranch"]), "")
-        if branch:
-            body["branch"] = branch
-        if about:
-            body["session"] = about
-        status, answer = post_json(host, token, CAPTURE_PATH, body)
-        if not 200 <= status < 300:
-            said = answer.get("message") or answer.get("error") if isinstance(answer, dict) else ""
-            return FAILED, "CaptureConversation was refused (%s); the lines are not captured" % (said or status)
+        parts = segments(project, lines, data)
+        for n, (branch, part, raw) in enumerate(parts):
+            url, why = upload(host, token, raw)
+            if why:
+                return FAILED, "%s; %s" % (why, captured(n, len(parts)))
+            # CaptureConversation's fields (blueprint-pv4 modules/conversations/module.yaml:221-241);
+            # thread, after and branch are optional there, and left out when blank: the main thread,
+            # its first segment, a segment on no branch (which tracks none: the server records
+            # CaptureReachedBranch only for a branch != "", capture_conversation_handle.go:54).
+            body = {"repository": repository, "conversation": conversation, "last": part[-1][1]["uuid"],
+                    "lines": len(part), "url": url, "sha": hashlib.sha256(raw).hexdigest(), "size": len(raw)}
+            if after:
+                body["after"] = after
+            if branch:
+                body["branch"] = branch
+            if about:
+                body["session"] = about
+            status, answer = post_json(host, token, CAPTURE_PATH, body)
+            if not 200 <= status < 300:
+                said = answer.get("message") or answer.get("error") if isinstance(answer, dict) else ""
+                return FAILED, "CaptureConversation was refused (%s); %s" % (said or status, captured(n, len(parts)))
+            after = body["last"]
     except Unreachable as e:
         return FAILED, "Blueprint is unreachable at %s (%s); nothing was sent" % (host, e)
     except OSError as e:

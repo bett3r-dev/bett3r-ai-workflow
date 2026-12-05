@@ -922,10 +922,12 @@ cat >"$TMP/capture-server.py" <<'PYSRV'
 # it overlap), 400 for a body over 1 MiB as the route does, and 500 while
 # <log>.fail exists; it logs each POST body's size in bytes; /documents/upload-grant a presigned POST at its own /bucket with the D44
 # checksum fields; /bucket refuses bytes whose SHA-256 is not the checksum (as MinIO
-# does) and keeps them; /api/conversations/capture-conversation takes the body of
+# does) and keeps them, the last as <upload> and each as <upload>.<n>, n counting
+# from 1 while no <upload>.<n> was cleared; /api/conversations/capture-conversation takes the body of
 # CaptureConversation (module.yaml:221-241) and refuses, 422, a repository not in
 # ORG (OnlyTheOrgsRepositoriesAreCaptured), an after that is not where the thread
-# stands (ACaptureFollowsItsThread) and conversation claude-refused.
+# stands (ACaptureFollowsItsThread), conversation claude-refused, and claude-halfway's
+# captures after its first.
 # A third argument delays every answer, and its log line, by that many seconds.
 import base64, email.parser, email.policy, hashlib, json, os, re, sys, time, urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -986,6 +988,10 @@ class H(BaseHTTPRequestHandler):
             if not ok:
                 self.send_response(400); self.end_headers(); return
             open(upload_path, "wb").write(data)
+            n = 1
+            while os.path.exists("%s.%d" % (upload_path, n)):
+                n += 1
+            open("%s.%d" % (upload_path, n), "wb").write(data)
             self.send_response(204); self.end_headers(); return
         body = json.loads(raw or b"{}")
         entry["body"] = body
@@ -1009,7 +1015,7 @@ class H(BaseHTTPRequestHandler):
             repo, conv = body.get("repository", ""), body.get("conversation", "")
             if repo not in ORG:
                 self.reply(422, {"message": "Only the organisation's repositories are captured."})
-            elif conv == "claude-refused":
+            elif conv == "claude-refused" or conv == "claude-halfway" and body.get("after"):
                 self.reply(422, {"message": "The file's URL is under another org's prefix: upload it again from this org."})
             elif body.get("after", "") != last_of(repo, conv):
                 self.reply(422, {"message": "This thread is captured through line %s: send what follows it." % last_of(repo, conv)})
@@ -1121,7 +1127,8 @@ PYTR
 # blocks of 8,192 characters, the most under 900,000 JSON bytes) and the next
 # repeats the two blocks before that cut.
 #   big      1.5 million characters, then a Stripe key in the second line: it
-#            lies only in a later piece.
+#            lies only in a later piece. The first value, over 1 MiB, is
+#            uploaded as [too large: 1500000 bytes] (fork CAH-1-F10).
 #   pem      a 2,700-character private key (body lines PEMBODY001..) from 1,300
 #            characters before the first cut to past it, 12,000 characters
 #            after: no piece holds the whole key unless the pieces overlap.
@@ -1150,7 +1157,7 @@ def walk(node, out):
 reply = lambda text: line(2, "assistant", [{"type": "text", "text": text}], "%s-u1" % sid)
 if kind == "big":
     lines = [line(1, "user", "x" * 1500000, None), reply("the key is " + key + " at the end")]
-    want = [lines[0], reply("the key is [redacted: stripe-access-token] at the end")]
+    want = [line(1, "user", "[too large: 1500000 bytes]", None), reply("the key is [redacted: stripe-access-token] at the end")]
 elif kind == "pem":
     pem = "-----BEGIN PRIVATE KEY-----\n" + "".join("PEMBODY%03d" % i + "A" * 54 + "\n" for i in range(1, 41)) + "-----END PRIVATE KEY-----"
     probe = line(1, "user", "@@HERE@@", None)
@@ -1168,6 +1175,126 @@ open(path, "w", encoding="utf-8").write("".join(dump(l) + "\n" for l in lines))
 open(path + ".want", "w", encoding="utf-8").write("".join(dump(l) + "\n" for l in want))
 open(path + ".last", "w").write("%s-u2" % sid)
 PYLG
+}
+
+# write_segments <path> <session id> <kind> [branch]: a made-up transcript whose new
+# lines go in more than one segment, or one changed by the cap (forks CAH-1-F10,
+# F12), with <path>.segs: the segments the worker should capture, in order, each
+# {branch, data (the object's bytes), last}, a blank branch one sent with none.
+#   switch    two prompts on fix/login, then a third on main whose parentUuid is
+#             null (as after a compaction): two segments, 2 lines and 1.
+#   nobranch  a prompt whose gitBranch is HEAD (as Claude Code writes one on a
+#             detached HEAD), a reply with no gitBranch and one whose gitBranch is
+#             "": [branch] is the branch git is on in the clone. On "" (a detached
+#             HEAD) one segment with no branch; else two, the HEAD line with no
+#             branch, then the other two on [branch].
+#   long      eight lines of about 330,000 bytes (2.5 MiB), none over 1 MiB:
+#             three segments of 3, 3 and 2 lines, each under 1 MiB.
+#   huge      a tool result whose text is 1,572,864 bytes (1.5 MiB; 786,432 two-byte
+#             characters) in one line, between a prompt, the tool call and a
+#             reply: one segment, the text replaced by [too large: 1572864 bytes]
+#             and the rest of the line as written.
+#   dense     the prompt and tool call, then as the transcript's last line a tool
+#             result whose content is 250,000 numbers (about 1.6 MB), on
+#             fix/login-loops-on-safari-after-reset, the uuids 36 characters as
+#             real ones are: every string in it is a uuid, sessionId, gitBranch,
+#             type or timestamp, or no longer than its marker, so it is sent as
+#             written, alone in a segment over 1 MiB ("over"), last its own uuid.
+write_segments(){
+  python3 - "$1" "$2" "$3" "${4:-}" <<'PYSG'
+import json, sys
+path, sid, kind, branch = sys.argv[1:5]
+def dump(o):
+    return json.dumps(o, ensure_ascii=False, separators=(",", ":"))
+def ident(n):  # dense's lines carry uuids as long as real ones (36 characters)
+    return "a41e6c0b-93d2-4f7a-b8e5-1c0d9f2a6e%02d" % n if kind == "dense" else "%s-u%d" % (sid, n)
+def line(n, kind_, content, parent, on):
+    o = {"parentUuid": parent and ident(parent), "isSidechain": False, "userType": "external",
+         "cwd": "/home/ana/shop", "sessionId": sid, "version": "2.1.337"}
+    if on is not None:
+        o["gitBranch"] = on
+    o.update({"type": kind_, "message": {"role": kind_, "content": content}, "uuid": ident(n),
+              "timestamp": "2026-12-05T11:%02d:00.000Z" % n})
+    return o
+def seg(on, lines):
+    return {"branch": on, "data": "".join(dump(l) + "\n" for l in lines), "last": lines[-1]["uuid"]}
+if kind == "switch":
+    lines = [line(1, "user", "Why does the login loop on Safari?", None, "fix/login"),
+             line(2, "user", "And does it loop on Firefox too?", 1, "fix/login"),
+             line(3, "user", "Back on main: does the release build pass?", None, "main")]
+    segs = [seg("fix/login", lines[:2]), seg("main", lines[2:])]
+elif kind == "nobranch":
+    lines = [line(1, "user", "Which commit broke the build?", None, "HEAD"),
+             line(2, "assistant", [{"type": "text", "text": "The one that bumped the parser."}], 1, None),
+             line(3, "assistant", [{"type": "text", "text": "Revert it and the build passes."}], 2, "")]
+    segs = [seg(branch, lines)] if not branch else [seg("", lines[:1]), seg(branch, lines[1:])]
+elif kind == "long":
+    lines = [line(n, "user" if n % 2 else "assistant", "abcdefgh"[n - 1] * 329500, n - 1 or None, "feature/retries")
+             for n in range(1, 9)]
+    segs = [seg("feature/retries", lines[0:3]), seg("feature/retries", lines[3:6]), seg("feature/retries", lines[6:8])]
+elif kind == "dense":
+    on = "fix/login-loops-on-safari-after-reset"
+    lines = [line(1, "user", "Print every request id.", None, on),
+             line(2, "assistant", [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ids"}}], 1, on),
+             line(3, "user", [{"type": "tool_result", "tool_use_id": "t1", "content": list(range(250000))}], 2, on)]
+    segs = [seg(on, lines[:2]), dict(seg(on, lines[2:]), over=True)]
+else:
+    result = lambda text: line(3, "user", [{"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "text", "text": text}]}],
+                               2, "feature/retries")
+    lines = [line(1, "user", "Print the whole access log.", None, "feature/retries"),
+             line(2, "assistant", [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "cat access.log"}}], 1,
+                  "feature/retries"),
+             result("\u00e9" * 786432),
+             line(4, "assistant", [{"type": "text", "text": "The log is mostly health checks."}], 3, "feature/retries")]
+    segs = [seg("feature/retries", lines[:2] + [result("[too large: 1572864 bytes]")] + lines[3:])]
+open(path, "w", encoding="utf-8").write("".join(dump(l) + "\n" for l in lines))
+json.dump(segs, open(path + ".segs", "w", encoding="utf-8"))
+PYSG
+}
+
+# cap_segs <transcript> <after>: "ok" when the request log holds one capture per
+# segment of the transcript's .segs, in order, each uploaded byte for byte
+# (<upload>.<n>) under 1 MiB (one marked "over" may not be), on its branch (a blank one: no branch field, which
+# CaptureConversation takes as none, module.yaml:239), its after the one before's
+# last (the first's <after>), its last, lines, sha and size; else what differs.
+cap_segs(){
+  python3 - "$TMP/creq" "$TMP/cupload" "$1" "$2" <<'PYSS' 2>&1
+import hashlib, json, os, sys
+log, upload, tp, after = sys.argv[1:5]
+reqs = [json.loads(l) for l in open(log) if l.strip()]
+segs = json.load(open(tp + ".segs", encoding="utf-8"))
+cap = [r["body"] for r in reqs if r["path"] == "/api/conversations/capture-conversation"]
+bad = []
+if len(cap) != len(segs):
+    bad.append("%d captures %r, expected %d %r" % (
+        len(cap), [(c.get("branch", "-"), c.get("lines"), c.get("after", ""), c.get("last")) for c in cap],
+        len(segs), [(s["branch"] or "-", s["data"].count("\n"), s["last"]) for s in segs]))
+prev = after
+for n, (c, s) in enumerate(zip(cap, segs), 1):
+    want = s["data"].encode("utf-8")
+    try:
+        got = open("%s.%d" % (upload, n), "rb").read()
+    except OSError:
+        got = None
+    if got != want:
+        at = next((i for i, (a, b) in enumerate(zip(got or b"", want)) if a != b), min(len(got or b""), len(want)))
+        bad.append("segment %d uploaded %s bytes, expected %d, first difference at %d: %r for %r" % (
+            n, len(got) if got is not None else "no", len(want), at, (got or b"")[at:at + 60], want[at:at + 60]))
+    if got is not None and len(got) >= 1 << 20 and not s.get("over"):
+        bad.append("segment %d is %d bytes, not under 1 MiB" % (n, len(got)))
+    sha = hashlib.sha256(want).hexdigest()
+    expect = {"repository": "github.com/acme/shop", "conversation": os.path.basename(tp)[:-len(".jsonl")],
+              "after": prev, "last": s["last"], "lines": want.count(b"\n"), "sha": sha, "size": len(want)}
+    for k, v in expect.items():
+        if c.get(k, "") != v:
+            bad.append("segment %d: %s = %r, expected %r" % (n, k, c.get(k, ""), v))
+    if s["branch"] and c.get("branch") != s["branch"]:
+        bad.append("segment %d: branch = %r, expected %r" % (n, c.get("branch"), s["branch"]))
+    if not s["branch"] and "branch" in c:
+        bad.append("segment %d: branch = %r, expected none" % (n, c["branch"]))
+    prev = s["last"]
+print("; ".join(bad) or "ok")
+PYSS
 }
 
 # cap_clone <dir> <origin url>: a git clone's worktree with that origin.
@@ -1206,7 +1333,7 @@ cap_env(){
 capture_hook(){
   ev=$1 sid=$2 tp=$3
   shift 3
-  : >"$TMP/creq"; rm -f "$TMP/cupload"
+  : >"$TMP/creq"; rm -f "$TMP/cupload" "$TMP/cupload".*
   : >"$TMP/cout"; : >"$TMP/cerr"; cstatus=0
   cscripts=$( capture_args "$ev" )
   if [ -z "$cscripts" ]; then cstatus=missing; return; fi
@@ -1225,7 +1352,7 @@ capture_send(){
   cenv=''
   while [ $# -gt 0 ] && [ "$1" != -- ]; do cenv="$cenv $1"; shift; done
   [ $# -gt 0 ] && shift
-  : >"$TMP/creq"; rm -f "$TMP/cupload"
+  : >"$TMP/creq"; rm -f "$TMP/cupload" "$TMP/cupload".*
   # shellcheck disable=SC2086
   cap_env $cenv "$HOOK_SH" "$SEND_BIN" "$@" >"$TMP/cout" 2>"$TMP/cerr" </dev/null
   cstatus=$?
@@ -1491,6 +1618,80 @@ PYVEC
         "uploaded: [$( grep -o 'set .\{0,80\} in the env' "$TMP/cupload" 2>/dev/null )] (expected [set [redacted: generic-api-key] in the env])" "$cverdict"
     fi
 
+    # ── One segment per branch, each under 1 MiB (forks CAH-1-F10, F12) ──
+    # Ana switches branch in the middle of a session.
+    write_segments "$TMP/claude-switch.jsonl" claude-switch switch
+    capture_hook Stop claude-switch "$TMP/claude-switch.jsonl"
+    cverdict=$( cap_segs "$TMP/claude-switch.jsonl" '' )
+    if [ "$cstatus" = 0 ] && [ "$cverdict" = ok ]; then
+      pass 'Ana switches branch in the middle of a session: two segments are captured, one on fix/login holding the first two turns, one on main holding the third, after it'
+    else
+      fail 'Ana switches branch in the middle of a session: two segments are captured, one on fix/login holding the first two turns, one on main holding the third, after it' \
+        "exit $cstatus" "$( printf '%.900s' "$cverdict" )"
+    fi
+    # Ana works on a detached HEAD: her lines name HEAD or no branch, and git is on
+    # none. The control: in a clone on fix/fallback the lines naming no branch take
+    # it, and the HEAD line still has none: git's branch now is not the one it was
+    # written on (fork CAH-1-F12).
+    cdetached="$TMP/cdetached" cfallback="$TMP/cfallback"
+    cap_clone "$cdetached" git@github.com:acme/shop.git
+    cap_clone "$cfallback" git@github.com:acme/shop.git
+    ctree=$( env -u GIT_DIR -u GIT_WORK_TREE git -C "$cdetached" mktree </dev/null )
+    ccommit=$( env -u GIT_DIR -u GIT_WORK_TREE GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+      GIT_AUTHOR_NAME=Ana GIT_AUTHOR_EMAIL=ana@acme.test GIT_COMMITTER_NAME=Ana GIT_COMMITTER_EMAIL=ana@acme.test \
+      git -C "$cdetached" commit-tree "$ctree" -m start )
+    env -u GIT_DIR -u GIT_WORK_TREE git -C "$cdetached" update-ref --no-deref HEAD "$ccommit"
+    env -u GIT_DIR -u GIT_WORK_TREE git -C "$cfallback" symbolic-ref HEAD refs/heads/fix/fallback
+    write_segments "$TMP/claude-detached.jsonl" claude-detached nobranch ''
+    capture_hook Stop claude-detached "$TMP/claude-detached.jsonl" CLAUDE_PROJECT_DIR="$cdetached"
+    cverdict=$( cap_segs "$TMP/claude-detached.jsonl" '' ) cdstatus=$cstatus
+    write_segments "$TMP/claude-fallback.jsonl" claude-fallback nobranch fix/fallback
+    capture_hook Stop claude-fallback "$TMP/claude-fallback.jsonl" CLAUDE_PROJECT_DIR="$cfallback"
+    cfallbackv=$( cap_segs "$TMP/claude-fallback.jsonl" '' )
+    chead=$( env -u GIT_DIR -u GIT_WORK_TREE git -C "$cdetached" symbolic-ref -q HEAD )
+    if [ "$cdstatus" = 0 ] && [ "$cverdict" = ok ] && [ -z "$chead" ] && [ "$cstatus" = 0 ] && [ "$cfallbackv" = ok ]; then
+      pass 'Ana works on a detached HEAD: lines naming HEAD or no branch are one segment, captured with no branch field, so no branch is tracked; in a clone on fix/fallback the HEAD line is still captured with none, the lines naming none on fix/fallback'
+    else
+      fail 'Ana works on a detached HEAD: lines naming HEAD or no branch are one segment, captured with no branch field, so no branch is tracked; in a clone on fix/fallback the HEAD line is still captured with none, the lines naming none on fix/fallback' \
+        "detached (exit $cdstatus; HEAD -> [$chead]): $( printf '%.600s' "$cverdict" )" "on fix/fallback (exit $cstatus): $( printf '%.600s' "$cfallbackv" )"
+    fi
+    # A long turn is cut under the cap.
+    write_segments "$TMP/claude-long.jsonl" claude-long long
+    capture_hook Stop claude-long "$TMP/claude-long.jsonl"
+    cverdict=$( cap_segs "$TMP/claude-long.jsonl" '' )
+    csizes=$( for f in "$TMP"/cupload.[0-9]*; do [ -f "$f" ] && wc -c <"$f" | tr -d ' '; done | tr '\n' ' ' )
+    if [ "$cstatus" = 0 ] && [ "$cverdict" = ok ]; then
+      pass "a 2.5 MiB stretch of lines, none over 1 MiB, is captured as three segments in order, each under 1 MiB, each after the one before's last (bytes: $csizes)"
+    else
+      fail "a 2.5 MiB stretch of lines, none over 1 MiB, is captured as three segments in order, each under 1 MiB, each after the one before's last" \
+        "uploads (bytes): [$csizes]" "$( printf '%.900s' "$cverdict" )"
+    fi
+    # One value too large becomes a marker.
+    write_segments "$TMP/claude-huge.jsonl" claude-huge huge
+    capture_hook Stop claude-huge "$TMP/claude-huge.jsonl"
+    cverdict=$( cap_segs "$TMP/claude-huge.jsonl" '' )
+    if [ "$cstatus" = 0 ] && [ "$cverdict" = ok ] && ! grep -q "$( printf '\303\251\303\251\303\251\303\251' )" "$TMP/cupload"; then
+      pass 'a 1.5 MiB tool result in one line is stored as [too large: 1572864 bytes], the rest of the line as written, in one segment'
+    else
+      fail 'a 1.5 MiB tool result in one line is stored as [too large: 1572864 bytes], the rest of the line as written, in one segment' \
+        "exit $cstatus" "$( printf '%.900s' "$cverdict" )"
+    fi
+    # A line over 1 MiB that is mostly numbers: its uuid, sessionId, gitBranch and
+    # small values are kept, so it is captured on its branch, last its own uuid, and
+    # the next send finds that line.
+    cdense=7f3c9a2e-4b1d-4e8a-9c5f-2d6b8e1a0f37
+    write_segments "$TMP/$cdense.jsonl" "$cdense" dense
+    capture_hook Stop "$cdense" "$TMP/$cdense.jsonl"
+    cverdict=$( cap_segs "$TMP/$cdense.jsonl" '' ) cdstatus=$cstatus
+    capture_hook Stop "$cdense" "$TMP/$cdense.jsonl"
+    creqs=$( creq_paths ) coutcome=$( cap_outcome )
+    if [ "$cdstatus" = 0 ] && [ "$cverdict" = ok ] && [ "$cstatus" = 0 ] && [ "$creqs" = "$CAP_PROGRESS" ] && [ "$coutcome" = "nothing new in $cdense" ]; then
+      pass 'a line over 1 MiB of numbers is sent as written, alone, on its branch, last its own uuid, and the next send of the same transcript has nothing new'
+    else
+      fail 'a line over 1 MiB of numbers is sent as written, alone, on its branch, last its own uuid, and the next send of the same transcript has nothing new' \
+        "first send (exit $cdstatus): $( printf '%.900s' "$cverdict" )" "second send (exit $cstatus): requests [$creqs], outcome [$coutcome], expected [$CAP_PROGRESS] and [nothing new in $cdense]"
+    fi
+
     # ── Where Blueprint's last line is not in the transcript, nothing is sent ──
     write_transcript "$TMP/claude-lost.jsonl" claude-lost plain
     printf '{"claude-lost": "claude-lost-u99"}\n' >"$TMP/creq.seed"
@@ -1617,6 +1818,19 @@ PYCR
       pass 'blueprint-send, the capture refused: exit 1 and one line with Blueprint'"'"'s message'
     else
       fail 'blueprint-send, the capture refused: exit 1 and one line with Blueprint'"'"'s message' "exit $cstatus; lines $clines" "stdout: [$cout]"
+    fi
+    # A send refused at its second segment says the first is captured.
+    crefusedout=$cout
+    write_segments "$TMP/claude-halfway.jsonl" claude-halfway switch
+    capture_send -- --transcript "$TMP/claude-halfway.jsonl"
+    cout=$( cat "$TMP/cout" ) ccaps=$( creq_paths | tr ' ' '\n' | grep -c capture-conversation )
+    case $crefusedout in *"; nothing was captured") csaid=1 ;; *) csaid=0 ;; esac
+    case $cout in *"from this org.); the first 1 of 2 segments are captured, the rest are not") ;; *) csaid=0 ;; esac
+    if [ "$cstatus" = 1 ] && [ "$ccaps" = 2 ] && [ "$csaid" = 1 ]; then
+      pass 'blueprint-send refused at its second segment: exit 1, its line says the first of two segments is captured; refused at its first, that nothing was'
+    else
+      fail 'blueprint-send refused at its second segment: exit 1, its line says the first of two segments is captured; refused at its first, that nothing was' \
+        "exit $cstatus; captures $ccaps" "stdout: [$cout]; at the first: [$crefusedout]"
     fi
 
     # ── No path prints a question or a block decision (concern C3) ──
