@@ -928,11 +928,17 @@ cat >"$TMP/capture-server.py" <<'PYSRV'
 # ORG (OnlyTheOrgsRepositoriesAreCaptured), an after that is not where the thread
 # stands (ACaptureFollowsItsThread), conversation claude-refused, and claude-halfway's
 # captures after its first.
-# A third argument delays every answer, and its log line, by that many seconds.
+# A third argument, hold, holds every request, its answer and its log line until
+# <log>.release exists (60 s at most), so a client waiting for an answer cannot
+# get one before the test creates that file.
 import base64, email.parser, email.policy, hashlib, json, os, re, sys, time, urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 log_path, upload_path = sys.argv[1], sys.argv[2]
-DELAY = float(sys.argv[3]) if len(sys.argv) > 3 else 0
+HOLD = sys.argv[3:4] == ["hold"]
+def held():
+    t = time.monotonic()
+    while HOLD and not os.path.exists(log_path + ".release") and time.monotonic() - t < 60:
+        time.sleep(0.02)
 ORG = {"github.com/acme/shop", "git.acme.test:2222/acme/shop"}
 LAST = {}
 RULES = [("github-pat", re.compile(r"ghp_[0-9a-zA-Z]{36}")),
@@ -955,7 +961,7 @@ class H(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
     def do_GET(self):
-        time.sleep(DELAY)
+        held()
         url = urllib.parse.urlsplit(self.path)
         q = dict(urllib.parse.parse_qsl(url.query))
         open(log_path, "a").write(json.dumps({"path": url.path, "query": q, "auth": self.headers.get("Authorization", "")}) + "\n")
@@ -968,7 +974,7 @@ class H(BaseHTTPRequestHandler):
         else:
             self.reply(404, {"error": "no such route"})
     def do_POST(self):
-        time.sleep(DELAY)
+        held()
         raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
         entry = {"path": self.path, "auth": self.headers.get("Authorization", ""), "bytes": len(raw)}
         if self.path == "/bucket":
@@ -1033,11 +1039,11 @@ srv.serve_forever()
 PYSRV
 
 capture_server_pid=''
-# start_capture_server [delay in seconds]
+# start_capture_server [hold]
 start_capture_server(){
-  rm -f "$TMP/cport" "$TMP/creq" "$TMP/cupload" "$TMP/creq.seed" "$TMP/creq.fail"
+  rm -f "$TMP/cport" "$TMP/creq" "$TMP/cupload" "$TMP/creq.seed" "$TMP/creq.fail" "$TMP/creq.release"
   : >"$TMP/creq"
-  python3 "$TMP/capture-server.py" "$TMP/creq" "$TMP/cupload" "${1:-0}" >"$TMP/cport" 2>/dev/null &
+  python3 "$TMP/capture-server.py" "$TMP/creq" "$TMP/cupload" "${1:-}" >"$TMP/cport" 2>/dev/null &
   capture_server_pid=$!
   i=0
   while [ ! -s "$TMP/cport" ] && [ "$i" -lt 100 ]; do
@@ -1875,9 +1881,27 @@ fi
 # its own, stdio closed, and exits; the worker appends one line to
 # <state>/blueprint/capture/worker.log naming the event, the session, the
 # transcript, agent_transcript_path, source and reason. Two things prove the
-# order, not a clock: the stub answers every request after 1 s, and the log is a
-# FIFO nobody reads while the hook runs, so a worker writing in the foreground
-# blocks the hook, and a line read afterwards was written after it returned.
+# order, not a clock: the stub holds every request until the hook has returned
+# (start_capture_server hold, released by $TMP/creq.release), and the log is a
+# FIFO nobody reads while the hook runs. A hook that waits for Blueprint, or for a
+# worker writing in the foreground, cannot return by itself: cap-timed.py kills it
+# at 10 s (status 124), and a line read afterwards was written after it returned.
+# A request log read before the release is empty by construction (the stub logs a
+# request when it answers it), so it is no evidence and no verdict reads it. The
+# worker's requests time out 5 s after it sends them (TIMEOUT in
+# blueprint-capture.py), so the release must come within 5 s of the hook
+# returning; only cap-detached.py runs in between.
+# A hook that waits a while and then gives up passes both; a clock catches it,
+# read against a control rather than a fixed number so load moves no verdict:
+# each event also runs cap-control.sh, a stand-in that is none of the hook's code
+# (the same sh line starting python3 on cap-control.py, which reads the payload
+# from stdin, imports the standard-library modules the worker module imports and
+# parses the JSON), once before the hook and once after the worker's line, and
+# the median of the five hooks' times stays within the median of the ten controls
+# plus 250 ms or twice it, whichever is more. Load slows hook and control alike; a
+# wait anywhere in the hook (blueprint-capture.sh, the worker module's import,
+# main(), hook()) grows the hook's time and not the control's, which runs none of
+# that code.
 # Every other capture case sets BLUEPRINT_CAPTURE_FOREGROUND=1 (cap_env), which
 # runs the worker to its end before the hook returns.
 
@@ -1920,6 +1944,20 @@ open(prefix + ".out", "wb").write(got[p.stdout])
 open(prefix + ".err", "wb").write(got[p.stderr])
 print(125 if still_open and rc != 124 else rc, ms, p.pid)
 PYTM
+
+# cap-control.sh: the control the hook is timed against, built like
+# blueprint-capture.sh (python3 looked up, then started on one script) but
+# running only cap-control.py, whose exit status it passes on so a broken
+# control shows.
+cat >"$TMP/cap-control.sh" <<'SHCT'
+command -v python3 >/dev/null 2>&1 || exit 0
+python3 "$(dirname -- "$0")/cap-control.py"
+exit $?
+SHCT
+cat >"$TMP/cap-control.py" <<'PYCT'
+import datetime, importlib.machinery, importlib.util, json, os, subprocess, sys
+json.loads(sys.stdin.read())
+PYCT
 
 # cap-detached.py <hook pid> <needle>: the worker a hook woke (the one
 # blueprint-capture-worker.py run process whose arguments hold the needle), "ok"
@@ -2010,9 +2048,9 @@ PYLN
 }
 
 if command -v python3 >/dev/null 2>&1 && command -v mkfifo >/dev/null 2>&1; then
-  start_capture_server 1
+  start_capture_server hold
   if [ -z "$CAPTURE_PORT" ]; then
-    fail 'the delayed capture stub server starts' 'no port'
+    fail 'the holding capture stub server starts' 'no port'
   else
     capture_setup
     # Conversation claude-wake stands at its line u5 in Blueprint, so a wake finds
@@ -2023,29 +2061,38 @@ if command -v python3 >/dev/null 2>&1 && command -v mkfifo >/dev/null 2>&1; then
     cstate="$chome/.local/state/blueprint/capture"
     clog="$cstate/worker.log"
     mkdir -p "$cstate"
+    chooks='' cctls='' cctlbad=''
     for ev in UserPromptSubmit Stop SubagentStop SessionEnd SessionStart; do
       cscript=$( capture_args "$ev" )
       if [ -z "$cscript" ]; then
         fail "$ev: hooks.json runs blueprint-capture.sh" 'no blueprint-capture.sh entry under it'
         continue
       fi
-      rm -f "$clog"; mkfifo "$clog"
+      rm -f "$clog" "$TMP/creq.release"; mkfifo "$clog"
       : >"$TMP/creq"
       [ "$ev" = SessionEnd ] && write_transcript "$TMP/claude-7f3a.jsonl" claude-wake later
       cap_payload "$ev" claude-wake >"$TMP/cpay"
+      cctl=$( cap_env python3 "$TMP/cap-timed.py" "$TMP/cpay" "$TMP/cctl" -- "$HOOK_SH" "$TMP/cap-control.sh" )
+      cctls="$cctls $( printf '%s' "$cctl" | cut -d' ' -f2 )"
+      [ "${cctl%% *}" = 0 ] && [ ! -s "$TMP/cctl.out" ] && [ ! -s "$TMP/cctl.err" ] || cctlbad="$cctlbad $ev: [$cctl] stdout [$( cat "$TMP/cctl.out" )] stderr [$( cat "$TMP/cctl.err" )];"
       ctimed=$( cap_env BLUEPRINT_CAPTURE_FOREGROUND= \
         python3 "$TMP/cap-timed.py" "$TMP/cpay" "$TMP/ctimed" -- "$HOOK_SH" "$cscript" )
       crc=${ctimed%% *} crest=${ctimed#* }
       cms=${crest%% *} cpid=${crest#* }
-      cat_return=$( creq_paths )
+      chooks="$chooks $cms"
+      # The worker is still running here: its requests are held, its line not written.
       cdet=$( python3 "$TMP/cap-detached.py" "$cpid" "$TMP/claude-7f3a.jsonl" )
+      : >"$TMP/creq.release"
       cline=$( python3 "$TMP/cap-fifo.py" "$clog" 30 )
       cverdict=$( cap_line_ok "$ev" claude-wake "$cline" )
-      if [ "$crc" = 0 ] && [ "$cms" -lt 500 ] && [ ! -s "$TMP/ctimed.out" ] && [ ! -s "$TMP/ctimed.err" ] && [ "$cverdict" = ok ]; then
-        pass "$ev, Blueprint answering after 1 s: the hook exits 0 in under 500 ms printing nothing, and the worker writes its line naming $ev after it returned"
+      cctl=$( cap_env python3 "$TMP/cap-timed.py" "$TMP/cpay" "$TMP/cctl" -- "$HOOK_SH" "$TMP/cap-control.sh" )
+      cctls="$cctls $( printf '%s' "$cctl" | cut -d' ' -f2 )"
+      [ "${cctl%% *}" = 0 ] && [ ! -s "$TMP/cctl.out" ] && [ ! -s "$TMP/cctl.err" ] || cctlbad="$cctlbad $ev: [$cctl] stdout [$( cat "$TMP/cctl.out" )] stderr [$( cat "$TMP/cctl.err" )];"
+      if [ "$crc" = 0 ] && [ ! -s "$TMP/ctimed.out" ] && [ ! -s "$TMP/ctimed.err" ] && [ "$cverdict" = ok ]; then
+        pass "$ev, Blueprint holding every answer until the hook returns: the hook exits 0 printing nothing, and the worker writes its line naming $ev after it returned"
       else
-        fail "$ev, Blueprint answering after 1 s: the hook exits 0 in under 500 ms printing nothing, and the worker writes its line naming $ev after it returned" \
-          "exit $crc in $cms ms (expected 0 in under 500)" "stdout: [$( cat "$TMP/ctimed.out" )] stderr: [$( cat "$TMP/ctimed.err" )]" "line: [$cline] $cverdict"
+        fail "$ev, Blueprint holding every answer until the hook returns: the hook exits 0 printing nothing, and the worker writes its line naming $ev after it returned" \
+          "exit $crc after $cms ms (expected 0; 124 is cap-timed.py killing a hook that waited, 125 a hook still running 5 s in)" "stdout: [$( cat "$TMP/ctimed.out" )] stderr: [$( cat "$TMP/ctimed.err" )]" "line: [$cline] $cverdict"
       fi
       cdetv=$( printf '%s' "$cdet" | cut -f1 ) ckeys=$( printf '%s' "$cdet" | cut -f2 )
       if [ "$cdetv" = ok ]; then
@@ -2065,16 +2112,38 @@ if command -v python3 >/dev/null 2>&1 && command -v mkfifo >/dev/null 2>&1; then
         # Ana ends the session right after a turn (CAH-1-F6): the send outlives the hook.
         cexpect="$CAP_PROGRESS $CAP_SENDS"
         cafter=$( creq_paths )
-        if [ "$crc" = 0 ] && [ "$cms" -lt 500 ] && [ -z "$cat_return" ] && [ "$cafter" = "$cexpect" ]; then
-          pass 'Ana ends the session right after a turn: the SessionEnd hook returns before Blueprint gets a request, and the worker it woke sends the turn after it'
+        if [ "$crc" = 0 ] && [ "$cafter" = "$cexpect" ]; then
+          pass 'Ana ends the session right after a turn: the SessionEnd hook returns before Blueprint answers a request, and the worker it woke sends the turn after it'
         else
-          fail 'Ana ends the session right after a turn: the SessionEnd hook returns before Blueprint gets a request, and the worker it woke sends the turn after it' \
-            "exit $crc in $cms ms; requests when it returned: [$cat_return]" "requests after: [$cafter], expected [$cexpect]"
+          fail 'Ana ends the session right after a turn: the SessionEnd hook returns before Blueprint answers a request, and the worker it woke sends the turn after it' \
+            "exit $crc after $cms ms" "requests after: [$cafter], expected [$cexpect]"
         fi
       fi
       rm -f "$clog"
     done
+    # A hook that waits a while and gives up: the five hooks' median against the ten controls'.
+    cclock=$( python3 -c '
+import statistics, sys
+hooks, ctls = [[int(x) for x in a.split()] for a in sys.argv[1:3]]
+if len(hooks) != 5 or len(ctls) != 10:
+    print("timed %d hooks and %d controls, expected 5 and 10" % (len(hooks), len(ctls))); sys.exit()
+h, c = statistics.median(hooks), statistics.median(ctls)
+limit = c + max(250, c)
+print("ok: hooks %d ms (median of %s), limit %d ms, controls %d ms (median of %s)" % (h, hooks, limit, c, ctls) if h <= limit else "hooks took %d ms (median of %s), over %d ms: controls (cap-control.sh) took %d ms (median of %s), plus 250 ms or twice that, whichever is more"
+      % (h, hooks, limit, c, ctls))' "$chooks" "$cctls" 2>&1 )
+    if [ -z "$cctlbad" ]; then
+      pass 'the control cap-control.sh exits 0 printing nothing, all ten times'
+    else
+      fail 'the control cap-control.sh exits 0 printing nothing, all ten times' "$cctlbad"
+    fi
+    if [ "${cclock%%:*}" = ok ]; then
+      pass 'the hook takes no longer than cap-control.sh, python3 reading the payload with the same imports and none of the hook'"'"'s code, plus 250 ms or twice its time ('"${cclock#ok: }"')'
+    else
+      fail 'the hook takes no longer than cap-control.sh, python3 reading the payload with the same imports and none of the hook'"'"'s code, plus 250 ms or twice its time' "$cclock"
+    fi
 
+    # The stub answers at once from here on.
+    : >"$TMP/creq.release"
     # Foreground (BLUEPRINT_CAPTURE_FOREGROUND=1): the line is there when the hook returns.
     cscript=$( capture_args Stop )
     cap_payload Stop claude-fg | cap_env "$HOOK_SH" "$cscript" >"$TMP/cout" 2>"$TMP/cerr"
