@@ -883,7 +883,10 @@ fi
 # CaptureConversation. The Blueprint server, its grant and its bucket are one
 # python stub on an ephemeral port that logs every request, so "nothing left
 # the machine" is an empty request log. Every transcript here is made up for
-# the test (concern C6).
+# the test (concern C6). Fork F6 and F7 (slice 5): one worker at a time per
+# conversation, its requests and lifetime bounded, Blueprint down and back, the
+# saved place lost, a refusal corrected, an erased conversation, a skipped
+# stretch, and the unwatched Stop that waits for its send.
 
 printf '\nblueprint-capture: a turn is captured by default (CAH-1), and bin/blueprint-send\n'
 
@@ -914,14 +917,23 @@ cat >"$TMP/capture-server.py" <<'PYSRV'
 #       (module.yaml:713-723): {repository, conversation, thread, last, erased},
 #       a row per thread once a line of it is captured (the main thread's thread "",
 #       a subagent's its agent id); <log>.seed, {conversation: last}, says where a
-#       conversation's main thread stands before any capture.
+#       conversation's main thread stands before any capture; erased is true for a
+#       conversation a line of <log>.erased names; <log>.stale, {conversation: last},
+#       is answered once for the main thread instead (erased false), as a read
+#       another send then overtook would be, and a list of lines one a read; while
+#       <log>.flaky exists a conversation's reads after its first answer 500.
+#   POST /api/conversations/skip-capture  SkipCapture (module.yaml:242-256): its
+#       body logged, taken under the same refusals as a capture's (the org's
+#       repository, not erased, after where its thread stands), and its last is
+#       then where the thread stands.
 # POST /secret-check answers spans as the real route does (every rule's matches,
 # sorted by start, in UTF-16 units, not merged) for a GitHub token and a Stripe
 # key (the shapes of gitleaks' github-pat and stripe-access-token), a private key
 # (gitleaks' private-key, which runs across lines) and a generic-api-key stand-in
 # (api_key= and the 12 characters after it, so its span and a Stripe key's after
-# it overlap), 400 for a body over 1 MiB as the route does, and 500 while
-# <log>.fail exists; it logs each POST body's size in bytes; /documents/upload-grant a presigned POST at its own /bucket with the D44
+# it overlap), 400 for a body over 1 MiB as the route does, 500 while
+# <log>.fail exists, and 422 (or the status <log>.refuse holds) for a text holding
+# UNSCANNABLE while <log>.refuse exists; it logs each POST body's size in bytes; /documents/upload-grant a presigned POST at its own /bucket with the D44
 # checksum fields; /bucket refuses bytes whose SHA-256 is not the checksum (as MinIO
 # does) and keeps them, the last as <upload> and each as <upload>.<n>, n counting
 # from 1 while no <upload>.<n> was cleared; /api/conversations/capture-conversation takes the body of
@@ -929,20 +941,50 @@ cat >"$TMP/capture-server.py" <<'PYSRV'
 # ORG (OnlyTheOrgsRepositoriesAreCaptured), an after that is not where its thread
 # (the body's thread, "" when absent) stands (ACaptureFollowsItsThread), conversation claude-refused, and claude-halfway's
 # captures after its first, and drops the connection unanswered (as a Blueprint
-# that stops answering does) for a capture of the thread <log>.drop names.
-# A third argument, hold, holds every request, its answer and its log line until
-# <log>.release exists (60 s at most), so a client waiting for an answer cannot
-# get one before the test creates that file.
+# that stops answering does) for a capture of the thread <log>.drop names; it
+# refuses a capture of an erased conversation (AnErasedCaptureStaysErased) and,
+# while <log>.pair exists, answers a capture only once two CaptureProgress reads of
+# its conversation were answered, or 3 s after it came, so two sends that each read
+# where the thread stands before either captures would both send.
+# While <log>.down exists it drops every connection unanswered and logs nothing,
+# as a Blueprint that is down; while <log>.slow exists it answers each request 0.3 s
+# late. Requests are served on threads of their own.
+# A third argument, hold, or <log>.hold existing, holds every request, its answer
+# and its log line until <log>.release exists (60 s at most), so a client waiting
+# for an answer cannot get one before the test creates that file; a held request
+# creates <log>.arrived when it comes.
 import base64, email.parser, email.policy, hashlib, json, os, re, sys, time, urllib.parse
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 log_path, upload_path = sys.argv[1], sys.argv[2]
 HOLD = sys.argv[3:4] == ["hold"]
 def held():
+    if os.path.exists(log_path + ".slow"):
+        time.sleep(0.3)
     t = time.monotonic()
-    while HOLD and not os.path.exists(log_path + ".release") and time.monotonic() - t < 60:
+    if HOLD or os.path.exists(log_path + ".hold"):
+        open(log_path + ".arrived", "a").close()
+    while (HOLD or os.path.exists(log_path + ".hold")) and not os.path.exists(log_path + ".release") and time.monotonic() - t < 60:
         time.sleep(0.02)
+def erased(conversation):
+    try:
+        return conversation in open(log_path + ".erased").read().split()
+    except OSError:
+        return False
+def stale(conversation):
+    try:
+        old = json.load(open(log_path + ".stale"))
+    except (OSError, ValueError):
+        return None
+    last = old.pop(conversation, None)
+    if isinstance(last, list):
+        last, rest = (last[0], last[1:]) if last else (None, [])
+        if rest:
+            old[conversation] = rest
+    json.dump(old, open(log_path + ".stale", "w"))
+    return last
 ORG = {"github.com/acme/shop", "git.acme.test:2222/acme/shop"}
 LAST = {}
+READS = {}
 RULES = [("github-pat", re.compile(r"ghp_[0-9a-zA-Z]{36}")),
          ("stripe-access-token", re.compile(r"(?:sk|rk)_(?:test|live|prod)_[a-zA-Z0-9]{10,99}")),
          ("private-key", re.compile(r"(?i)-----BEGIN[ A-Z0-9_-]{0,100}PRIVATE KEY(?: BLOCK)?-----[\s\S-]{64,}?KEY(?: BLOCK)?-----")),
@@ -962,7 +1004,14 @@ class H(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+    def down(self):
+        if os.path.exists(log_path + ".down"):
+            self.close_connection = True
+            return True
+        return False
     def do_GET(self):
+        if self.down():
+            return
         held()
         url = urllib.parse.urlsplit(self.path)
         q = dict(urllib.parse.parse_qsl(url.query))
@@ -971,14 +1020,22 @@ class H(BaseHTTPRequestHandler):
             self.reply(200, [{"repository": q["repository"]}] if q.get("repository") in ORG else [])
         elif url.path == "/api/conversations/capture-progress":
             repo, conv = q.get("repository", ""), q.get("conversation", "")
+            if os.path.exists(log_path + ".flaky") and READS.get(conv, 0) >= 1:
+                self.reply(500, {"error": "the read failed"}); return
             stand = {t: l for (r, c, t), l in LAST.items() if (r, c) == (repo, conv)}
             if last_of(repo, conv):
                 stand[""] = last_of(repo, conv)
-            self.reply(200, [{"repository": repo, "conversation": conv, "thread": t, "last": stand[t], "erased": False}
+            old = stale(conv)
+            if old:
+                stand[""] = old
+            self.reply(200, [{"repository": repo, "conversation": conv, "thread": t, "last": stand[t], "erased": erased(conv) and not old}
                              for t in sorted(stand)])
+            READS[conv] = READS.get(conv, 0) + 1
         else:
             self.reply(404, {"error": "no such route"})
     def do_POST(self):
+        if self.down():
+            return
         held()
         raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
         entry = {"path": self.path, "auth": self.headers.get("Authorization", ""), "bytes": len(raw)}
@@ -1013,6 +1070,8 @@ class H(BaseHTTPRequestHandler):
             if len(raw) > 1 << 20:  # the route's own cap: over 1 MiB is a 400
                 self.reply(400, {}); return
             t = body.get("text", "")
+            if os.path.exists(log_path + ".refuse") and "UNSCANNABLE" in t:
+                self.reply(int(open(log_path + ".refuse").read().strip() or 422), {"error": "the scanner cannot read this text"}); return
             spans = [{"rule": rule, "start": u16(t[:m.start()]), "end": u16(t[:m.end()])} for rule, rx in RULES for m in rx.finditer(t)]
             self.reply(200, {"spans": sorted(spans, key=lambda x: x["start"])})
         elif self.path == "/documents/upload-grant":
@@ -1022,12 +1081,17 @@ class H(BaseHTTPRequestHandler):
                                         "x-amz-checksum-algorithm": "SHA256",
                                         "x-amz-checksum-sha256": base64.b64encode(bytes.fromhex(sha)).decode()},
                              "object_url": "http://127.0.0.1:%d/bucket/acme/%s" % (self.server.server_port, sha)})
-        elif self.path == "/api/conversations/capture-conversation":
+        elif self.path in ("/api/conversations/capture-conversation", "/api/conversations/skip-capture"):
             repo, conv = body.get("repository", ""), body.get("conversation", "")
             if os.path.exists(log_path + ".drop") and open(log_path + ".drop").read().strip() == body.get("thread", ""):
                 self.close_connection = True; return
+            t = time.monotonic()
+            while os.path.exists(log_path + ".pair") and READS.get(conv, 0) < 2 and time.monotonic() - t < 3:
+                time.sleep(0.02)
             if repo not in ORG:
                 self.reply(422, {"message": "Only the organisation's repositories are captured."})
+            elif erased(conv):
+                self.reply(422, {"message": "This conversation was erased: it takes no capture."})
             elif conv == "claude-refused" or conv == "claude-halfway" and body.get("after"):
                 self.reply(422, {"message": "The file's URL is under another org's prefix: upload it again from this org."})
             elif body.get("after", "") != last_of(repo, conv, body.get("thread", "")):
@@ -1039,7 +1103,8 @@ class H(BaseHTTPRequestHandler):
             self.reply(404, {"error": "no such route"})
     def log_message(self, *a):
         pass
-srv = HTTPServer(("127.0.0.1", 0), H)
+srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+srv.daemon_threads = True
 sys.stdout.write("%d\n" % srv.server_port)
 sys.stdout.flush()
 srv.serve_forever()
@@ -1048,7 +1113,8 @@ PYSRV
 capture_server_pid=''
 # start_capture_server [hold]
 start_capture_server(){
-  rm -f "$TMP/cport" "$TMP/creq" "$TMP/cupload" "$TMP/creq.seed" "$TMP/creq.fail" "$TMP/creq.drop" "$TMP/creq.release"
+  rm -f "$TMP/cport" "$TMP/creq" "$TMP/cupload" "$TMP/creq.seed" "$TMP/creq.fail" "$TMP/creq.drop" "$TMP/creq.release" \
+    "$TMP/creq.hold" "$TMP/creq.down" "$TMP/creq.erased" "$TMP/creq.stale" "$TMP/creq.pair" "$TMP/creq.refuse" "$TMP/creq.slow" "$TMP/creq.flaky" "$TMP/creq.arrived"
   : >"$TMP/creq"
   python3 "$TMP/capture-server.py" "$TMP/creq" "$TMP/cupload" "${1:-}" >"$TMP/cport" 2>/dev/null &
   capture_server_pid=$!
@@ -1306,6 +1372,64 @@ open(path + ".want", "w", encoding="utf-8").write("".join(dump(r) + "\n" for r i
 open(path + ".last", "w").write(mine[-1]["uuid"])
 PYSA
 }
+
+# cap_lines <path> <session id> <from> <to> [unscannable]: made-up transcript lines
+# u<from>..u<to> of the session (odd a prompt, even a reply, each its parentUuid the
+# line before, gitBranch feature/retries), appended (a new file and .want from 1),
+# their bytes appended to <path>.want and the last uuid in <path>.last. The lines
+# whose numbers [unscannable], a comma list, names hold UNSCANNABLE <n>, the text
+# the stub's secret check refuses while <log>.refuse exists.
+cap_lines(){
+  python3 - "$1" "$2" "$3" "$4" "${5:-}" <<'PYCL'
+import json, sys
+path, sid, a, b, odd = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5]
+odd = {int(n) for n in odd.split(",") if n}
+rows = []
+for n in range(a, b + 1):
+    role = "user" if n % 2 else "assistant"
+    said = "UNSCANNABLE %d in the retry log" % n if n in odd else ("Does retry %d wait longer?" % n if n % 2 else "Retry %d waits twice as long." % n)
+    rows.append(json.dumps({"parentUuid": "%s-u%d" % (sid, n - 1) if n > 1 else None, "isSidechain": False,
+                            "userType": "external", "cwd": "/home/ana/shop", "sessionId": sid, "version": "2.1.337",
+                            "gitBranch": "feature/retries", "type": role, "message": {"role": role, "content": said},
+                            "uuid": "%s-u%d" % (sid, n), "timestamp": "2026-12-05T12:%02d:00.000Z" % (n % 60)},
+                           separators=(",", ":")) + "\n")
+mode = "w" if a == 1 else "a"
+open(path, mode, encoding="utf-8").write("".join(rows))
+open(path + ".want", mode, encoding="utf-8").write("".join(rows))
+open(path + ".last", "w").write("%s-u%d" % (sid, b))
+PYCL
+}
+
+# cap-took.py <payload file> -- cmd...: cmd with the payload on stdin; prints its
+# exit status and the milliseconds it took.
+cat >"$TMP/cap-took.py" <<'PYTK'
+import subprocess, sys, time
+t = time.monotonic()
+with open(sys.argv[1], "rb") as i:
+    rc = subprocess.run(sys.argv[3:], stdin=i, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+print(rc, int((time.monotonic() - t) * 1000))
+PYTK
+
+# cap_log_lines: how many lines the worker log holds; cap_wait_log <n>: waits, 20 s
+# at most, until it holds n.
+cap_log_lines(){
+  if [ -f "$chome/.local/state/blueprint/capture/worker.log" ]; then
+    wc -l <"$chome/.local/state/blueprint/capture/worker.log" | tr -d ' '
+  else
+    echo 0
+  fi
+}
+cap_wait_log(){
+  i=0
+  while [ "$( cap_log_lines )" -lt "$1" ] && [ "$i" -lt 200 ]; do
+    i=$(( i + 1 ))
+    sleep 0.1 2>/dev/null || sleep 1
+  done
+}
+# cap_outcomes <n>: the outcomes of the worker log's last n lines, one a line.
+cap_outcomes(){ python3 -c 'import json,sys; [print(json.loads(l).get("outcome", "")) for l in open(sys.argv[1]).read().splitlines()[-int(sys.argv[2]):]]' "$chome/.local/state/blueprint/capture/worker.log" "$1" 2>/dev/null; }
+# cap_state: the worker's state dir.
+cap_state(){ printf '%s' "$chome/.local/state/blueprint/capture"; }
 
 # cap_segs <transcript> <after>: "ok" when the request log holds one capture per
 # segment of the transcript's .segs, in order, each uploaded byte for byte
@@ -1874,6 +1998,23 @@ PYVEC
     else
       fail 'Blueprint stands at a line the transcript does not hold: nothing is checked or sent, and the status names the line' "requests [$creqs]; outcome: [$coutcome]"
     fi
+    cstatusf=$( python3 - "$( cap_state )/status/claude-lost.json" "$coutcome" <<'PYSF' 2>&1
+import json, re, sys
+try:
+    s = json.load(open(sys.argv[1]))
+except OSError:
+    s = {}
+want = {"conversation": "claude-lost", "repository": "github.com/acme/shop", "failed": True, "outcome": sys.argv[2],
+        "diverged": {"": "claude-lost-u99"}}
+ok = {k: s.get(k) for k in want} == want and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", s.get("at", "")) and sorted(s) == sorted(list(want) + ["at"])
+print("ok" if ok else "status %r" % s)
+PYSF
+)
+    if [ "$cstatusf" = ok ]; then
+      pass 'Blueprint'"'"'s line not in the file: the status file marks the main thread diverged at claude-lost-u99, failed, with the outcome'
+    else
+      fail 'Blueprint'"'"'s line not in the file: the status file marks the main thread diverged at claude-lost-u99, failed, with the outcome' "$cstatusf"
+    fi
 
     # ── Who is captured: lanes and claude -p are; Blueprint's own worktrees are not ──
     write_transcript "$TMP/claude-lane.jsonl" claude-lane plain
@@ -2003,6 +2144,419 @@ PYCR
         "exit $cstatus; captures $ccaps" "stdout: [$cout]; at the first: [$crefusedout]"
     fi
 
+    # ── A subagent stops while the main turn is stopping (CAH-1-F6): two workers never send the same lines ──
+    # Two hooks of claude-two fire together. The stub answers a capture only once two
+    # progress reads of the conversation were answered (or 3 s on), so two workers that
+    # both read where the thread stands before either captured would both upload.
+    write_transcript "$TMP/claude-two.jsonl" claude-two plain
+    : >"$TMP/creq"; rm -f "$TMP/cupload" "$TMP/cupload".*
+    : >"$TMP/creq.pair"
+    cbefore=$( cap_log_lines )
+    printf '{"session_id":"claude-two","transcript_path":"%s","cwd":"%s","hook_event_name":"Stop"}' "$TMP/claude-two.jsonl" "$cwork" |
+      cap_env "$HOOK_SH" "$( capture_args Stop )" >>"$TMP/cprinted" 2>&1 &
+    ctwo1=$!
+    printf '{"session_id":"claude-two","transcript_path":"%s","cwd":"%s","hook_event_name":"SubagentStop","agent_transcript_path":"%s"}' \
+      "$TMP/claude-two.jsonl" "$cwork" "$TMP/claude-two/subagents/agent-x9.jsonl" |
+      cap_env "$HOOK_SH" "$( capture_args SubagentStop )" >>"$TMP/cprinted" 2>&1 &
+    ctwo2=$!
+    wait "$ctwo1"; wait "$ctwo2"
+    rm -f "$TMP/creq.pair"
+    cbuckets=$( creq_paths | tr ' ' '\n' | grep -c '^/bucket$' )
+    cverdict=$( cap_sent "$TMP/claude-two.jsonl" '' )
+    ctwo=$( cap_outcomes 2 | sed 's/ to Blueprint.*//' | sort | tr '\n' '|' )
+    if [ "$( cap_log_lines )" = $(( cbefore + 2 )) ] && [ "$cbuckets" = 1 ] && [ "$cverdict" = ok ] &&
+       [ "$ctwo" = 'nothing new in claude-two|sent 5 lines of claude-two|' ]; then
+      pass 'two hooks of one conversation fired together: one worker waits for the other and sends only what it did not, so each line is uploaded once'
+    else
+      fail 'two hooks of one conversation fired together: one worker waits for the other and sends only what it did not, so each line is uploaded once' \
+        "uploads $cbuckets, expected 1; $cverdict" "outcomes [$ctwo], expected [nothing new in claude-two|sent 5 lines of claude-two|]"
+    fi
+
+    # ── Blueprint is down for ten minutes (CAH-1-F6): nothing is shown and nothing is lost ──
+    write_transcript "$TMP/claude-down.jsonl" claude-down plain
+    capture_hook Stop claude-down "$TMP/claude-down.jsonl"
+    : >"$TMP/creq.down"
+    cdownbad='' cbefore=$( cap_log_lines )
+    for cturn in 1 2 3; do
+      case $cturn in
+        1) write_transcript "$TMP/claude-down.jsonl" claude-down later ;;
+        2) cap_lines "$TMP/claude-down.jsonl" claude-down 8 9 ;;
+        3) cap_lines "$TMP/claude-down.jsonl" claude-down 10 11 ;;
+      esac
+      capture_hook Stop claude-down "$TMP/claude-down.jsonl" BLUEPRINT_CAPTURE_FOREGROUND=
+      [ "$cstatus" = 0 ] && [ ! -s "$TMP/cout" ] && [ ! -s "$TMP/cerr" ] || cdownbad="$cdownbad turn-$cturn"
+      cap_wait_log $(( cbefore + cturn ))
+    done
+    cdownsaid=$( cap_outcomes 3 | grep -c 'Blueprint is unreachable' )
+    rm -f "$TMP/creq.down"
+    capture_hook Stop claude-down "$TMP/claude-down.jsonl"
+    creqs=$( creq_paths ) cverdict=$( cap_sent "$TMP/claude-down.jsonl" claude-down-u5 )
+    if [ -z "$cdownbad" ] && [ "$cdownsaid" = 3 ] && [ "$creqs" = "$CAP_PROGRESS $CAP_SENDS" ] && [ "$cverdict" = ok ]; then
+      pass 'Blueprint down for three turns: each Stop exits 0 and prints nothing, and the first worker after it answers captures all three turns, in order, after claude-down-u5'
+    else
+      fail 'Blueprint down for three turns: each Stop exits 0 and prints nothing, and the first worker after it answers captures all three turns, in order, after claude-down-u5' \
+        "hooks that failed or printed:[$cdownbad]; unreachable outcomes $cdownsaid of 3" "then requests [$creqs]; $cverdict"
+    fi
+
+    # ── The worker's saved place is lost in the middle of a conversation (CAH-1-F7): Blueprint's line is the truth ──
+    cap_lines "$TMP/claude-place.jsonl" claude-place 1 9
+    capture_hook Stop claude-place "$TMP/claude-place.jsonl"
+    cfirst=$( cap_sent "$TMP/claude-place.jsonl" '' )
+    cplace=$( python3 - "$( cap_state )/places/claude-place.json" "$TMP/claude-place.jsonl" <<'PYPL' 2>&1
+import json, sys
+try:
+    p = json.load(open(sys.argv[1]))
+except OSError:
+    p = {}
+t = p.get("threads", {}).get("", {})
+raw = open(sys.argv[2], "rb").read()[t.get("at", 0):t.get("end", 0)]
+print("ok" if p.get("transcript") == sys.argv[2] and t.get("last") == "claude-place-u9" and raw.endswith(b"\n")
+      and json.loads(raw)["uuid"] == t["last"] and sorted(p) == ["threads", "transcript"] else "places %r, line at it %r" % (p, raw[:80]))
+PYPL
+)
+    rm -rf "$( cap_state )"
+    : >"$TMP/claude-place.jsonl.want"
+    cap_lines "$TMP/claude-place.jsonl" claude-place 10 12
+    capture_hook Stop claude-place "$TMP/claude-place.jsonl"
+    creqs=$( creq_paths ) cverdict=$( cap_sent "$TMP/claude-place.jsonl" claude-place-u9 )
+    if [ "$cfirst" = ok ] && [ "$cplace" = ok ] && [ "$creqs" = "$CAP_ALL" ] && [ "$cverdict" = ok ]; then
+      pass 'captured through claude-place-u9, its saved place (the line'"'"'s uuid and bytes) deleted with the state dir: the worker asks where the thread stands and sends what follows u9'
+    else
+      fail 'captured through claude-place-u9, its saved place (the line'"'"'s uuid and bytes) deleted with the state dir: the worker asks where the thread stands and sends what follows u9' \
+        "first $cfirst; saved place $cplace" "after the loss: requests [$creqs]; $cverdict"
+    fi
+    # The saved place is the shortcut: a line whose uuid is written twice (k1, k2, then k1
+    # again) is read past the place Blueprint's line was captured at, not its first copy.
+    python3 - "$TMP/claude-dup.jsonl" <<'PYDU'
+import json, sys
+path = sys.argv[1]
+def line(k, n):
+    return json.dumps({"parentUuid": None, "isSidechain": False, "userType": "external", "cwd": "/home/ana/shop",
+                       "sessionId": "claude-dup", "version": "2.1.337", "gitBranch": "feature/retries", "type": "user",
+                       "message": {"role": "user", "content": "line %d" % n}, "uuid": "claude-dup-k%d" % k,
+                       "timestamp": "2026-12-05T13:%02d:00.000Z" % n}, separators=(",", ":")) + "\n"
+open(path, "w").write(line(1, 1) + line(2, 2) + line(1, 3))
+PYDU
+    capture_hook Stop claude-dup "$TMP/claude-dup.jsonl"
+    python3 - "$TMP/claude-dup.jsonl" <<'PYDV'
+import json, sys
+row = json.dumps({"parentUuid": "claude-dup-k1", "isSidechain": False, "userType": "external", "cwd": "/home/ana/shop",
+                  "sessionId": "claude-dup", "version": "2.1.337", "gitBranch": "feature/retries", "type": "user",
+                  "message": {"role": "user", "content": "line 4"}, "uuid": "claude-dup-k4",
+                  "timestamp": "2026-12-05T13:04:00.000Z"}, separators=(",", ":")) + "\n"
+open(sys.argv[1], "a").write(row)
+open(sys.argv[1] + ".want", "w").write(row)
+open(sys.argv[1] + ".last", "w").write("claude-dup-k4")
+PYDV
+    capture_hook Stop claude-dup "$TMP/claude-dup.jsonl"
+    cverdict=$( cap_sent "$TMP/claude-dup.jsonl" claude-dup-k1 )
+    # The file rewritten shorter before the place (the k2 line gone): the bytes at the
+    # saved place are no longer k4's line, so the file is read from its start.
+    python3 - "$TMP/claude-dup.jsonl" <<'PYDW'
+import json, sys
+rows = [r for r in open(sys.argv[1], "rb").read().splitlines(True) if b'"claude-dup-k2"' not in r]
+k5 = json.dumps({"parentUuid": "claude-dup-k4", "isSidechain": False, "userType": "external", "cwd": "/home/ana/shop",
+                 "sessionId": "claude-dup", "version": "2.1.337", "gitBranch": "feature/retries", "type": "user",
+                 "message": {"role": "user", "content": "line 5"}, "uuid": "claude-dup-k5",
+                 "timestamp": "2026-12-05T13:05:00.000Z"}, separators=(",", ":")) + "\n"
+open(sys.argv[1], "wb").write(b"".join(rows) + k5.encode())
+open(sys.argv[1] + ".want", "w").write(k5)
+open(sys.argv[1] + ".last", "w").write("claude-dup-k5")
+PYDW
+    capture_hook Stop claude-dup "$TMP/claude-dup.jsonl"
+    cshorter=$( cap_sent "$TMP/claude-dup.jsonl" claude-dup-k4 )
+    [ "$cshorter" = ok ] || cverdict="$cverdict; rewritten shorter: $cshorter"
+    if [ "$cverdict" = ok ]; then
+      pass 'the saved place is where the read starts while its bytes are still Blueprint'"'"'s line: a uuid written twice sends only what follows the copy captured; a file rewritten shorter is read from its start'
+    else
+      fail 'the saved place is where the read starts while its bytes are still Blueprint'"'"'s line: a uuid written twice sends only what follows the copy captured; a file rewritten shorter is read from its start' "$cverdict"
+    fi
+
+    # ── A refused capture is corrected from Blueprint (design "The hook (plugin)" bullet 8) ──
+    # Blueprint stands at u9; the worker's read of where the thread stands says u14 (a
+    # read another send overtook), so it sends u15-u16 after u14 and is refused.
+    cap_lines "$TMP/claude-stale.jsonl" claude-stale 1 9
+    capture_hook Stop claude-stale "$TMP/claude-stale.jsonl"
+    : >"$TMP/claude-stale.jsonl.want"
+    cap_lines "$TMP/claude-stale.jsonl" claude-stale 10 16
+    printf '{"claude-stale": "claude-stale-u14"}\n' >"$TMP/creq.stale"
+    capture_hook Stop claude-stale "$TMP/claude-stale.jsonl"
+    rm -f "$TMP/creq.stale"
+    creqs=$( creq_paths )
+    cstale=$( python3 - "$TMP/creq" "$TMP/cupload" "$TMP/claude-stale.jsonl.want" <<'PYST' 2>&1
+import json, sys
+reqs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+caps = [(r["body"].get("after"), r["body"].get("last"), r["body"].get("lines")) for r in reqs if r["path"].endswith("capture-conversation")]
+want = [("claude-stale-u14", "claude-stale-u16", 2), ("claude-stale-u9", "claude-stale-u16", 7)]
+up = open(sys.argv[2], "rb").read() == open(sys.argv[3], "rb").read()
+print("ok" if caps == want and up else "captures %r, expected %r; last upload is u10-u16: %s" % (caps, want, up))
+PYST
+)
+    if [ "$creqs" = "$CAP_PROGRESS $CAP_SENDS $CAP_PROGRESS $CAP_SENDS" ] && [ "$cstale" = ok ]; then
+      pass 'a capture after u14 refused where Blueprint stands at u9: the worker asks where the thread stands and captures u10-u16 after u9'
+    else
+      fail 'a capture after u14 refused where Blueprint stands at u9: the worker asks where the thread stands and captures u10-u16 after u9' \
+        "requests [$creqs]" "$cstale"
+    fi
+    # It asks once a send: a second refusal (the read after the first also overtaken,
+    # u12) fails the thread, and the next wake goes on; a read that fails after a
+    # refusal says both.
+    cap_lines "$TMP/claude-twice.jsonl" claude-twice 1 9
+    capture_hook Stop claude-twice "$TMP/claude-twice.jsonl"
+    cap_lines "$TMP/claude-twice.jsonl" claude-twice 10 16
+    printf '{"claude-twice": ["claude-twice-u14", "claude-twice-u12"]}\n' >"$TMP/creq.stale"
+    capture_hook Stop claude-twice "$TMP/claude-twice.jsonl"
+    ctwice=$( creq_paths ) ctwicesaid=$( cap_outcome )
+    ctwicecaps=$( python3 -c 'import json,sys; print(" ".join(json.loads(l)["body"].get("after", "-") for l in open(sys.argv[1]) if l.strip() and json.loads(l)["path"].endswith("capture-conversation")))' "$TMP/creq" )
+    write_transcript "$TMP/claude-flaky.jsonl" claude-flaky plain
+    printf '{"claude-flaky": "claude-flaky-u2"}\n' >"$TMP/creq.stale"
+    : >"$TMP/creq.flaky"
+    capture_hook Stop claude-flaky "$TMP/claude-flaky.jsonl"
+    rm -f "$TMP/creq.stale" "$TMP/creq.flaky"
+    cflaky=$( creq_paths ) cflakysaid=$( cap_outcome )
+    case $ctwicesaid in 'CaptureConversation was refused (This thread is captured through line claude-twice-u9: send what follows it.); nothing was captured') csaid=1 ;; *) csaid=0 ;; esac
+    case $cflakysaid in "CaptureConversation was refused (This thread is captured through line : send what follows it.); nothing was captured; Blueprint's CaptureProgress answered 500; nothing was sent") ;; *) csaid=0 ;; esac
+    if [ "$ctwice" = "$CAP_PROGRESS $CAP_SENDS $CAP_PROGRESS $CAP_SENDS" ] && [ "$ctwicecaps" = 'claude-twice-u14 claude-twice-u12' ] &&
+       [ "$cflaky" = "$CAP_ASKED $CAP_PROGRESS $CAP_SENDS $CAP_PROGRESS" ] && [ "$csaid" = 1 ]; then
+      pass 'a send asks where the thread stands once after a refusal: refused again, the thread fails with Blueprint'"'"'s message; the read failing, the line says both'
+    else
+      fail 'a send asks where the thread stands once after a refusal: refused again, the thread fails with Blueprint'"'"'s message; the read failing, the line says both' \
+        "refused twice: requests [$ctwice], captures after [$ctwicecaps]; outcome [$ctwicesaid]" "read failing: requests [$cflaky]; outcome [$cflakysaid]"
+    fi
+
+    # ── An erased conversation is not uploaded again (fork CAH-1-F14) ──
+    write_transcript "$TMP/claude-erased.jsonl" claude-erased plain
+    printf '{"claude-erased": "claude-erased-u2", "claude-erasing": "claude-erasing-u2"}\n' >"$TMP/creq.seed"
+    printf 'claude-erased\nclaude-erasing\n' >"$TMP/creq.erased"
+    capture_hook Stop claude-erased "$TMP/claude-erased.jsonl"
+    cerased1=$( creq_paths ) cerasedsaid=$( cap_outcome )
+    capture_hook Stop claude-erased "$TMP/claude-erased.jsonl"
+    cerased2=$( creq_paths )
+    # Erased between the worker's read and its capture: refused, asked again, stopped.
+    write_transcript "$TMP/claude-erasing.jsonl" claude-erasing plain
+    printf '{"claude-erasing": "claude-erasing-u2"}\n' >"$TMP/creq.stale"
+    capture_hook Stop claude-erasing "$TMP/claude-erasing.jsonl"
+    cerasing1=$( creq_paths ) cerasingsaid=$( cap_outcome )
+    capture_hook Stop claude-erasing "$TMP/claude-erasing.jsonl"
+    cerasing2=$( creq_paths )
+    rm -f "$TMP/creq.seed" "$TMP/creq.erased" "$TMP/creq.stale"
+    case $cerasedsaid in 'Blueprint says claude-erased was erased; nothing of it is prepared or sent again') csaid=1 ;; *) csaid=0 ;; esac
+    case $cerasingsaid in 'Blueprint says claude-erasing was erased'*) ;; *) csaid=0 ;; esac
+    if [ "$cerased1" = "$CAP_ASKED $CAP_PROGRESS" ] && [ -z "$cerased2" ] && [ "$csaid" = 1 ] &&
+       [ "$cerasing1" = "$CAP_ASKED $CAP_PROGRESS $CAP_SENDS $CAP_PROGRESS" ] && [ -z "$cerasing2" ]; then
+      pass 'Blueprint says the conversation is erased: no secret check, upload-grant, upload or capture, then or on a later turn; erased after the read, the one refused capture is the last'
+    else
+      fail 'Blueprint says the conversation is erased: no secret check, upload-grant, upload or capture, then or on a later turn; erased after the read, the one refused capture is the last' \
+        "erased: [$cerased1], then [$cerased2]; outcome [$cerasedsaid]" "erased after the read: [$cerasing1], then [$cerasing2]; outcome [$cerasingsaid]"
+    fi
+
+    # ── A stretch that cannot be sent is skipped with its reason (fork CAH-1-F7) ──
+    # The secret check refuses the text of u3, u4 and u5 (422) every time.
+    cap_lines "$TMP/claude-skip.jsonl" claude-skip 1 7 3,4,5
+    : >"$TMP/creq.refuse"
+    capture_hook Stop claude-skip "$TMP/claude-skip.jsonl"
+    rm -f "$TMP/creq.refuse"
+    cskipsaid=$( cap_outcome )
+    cskip=$( python3 - "$TMP/creq" "$TMP/cupload" "$TMP/claude-skip.jsonl" <<'PYSK' 2>&1
+import json, sys
+reqs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+rows = open(sys.argv[3], "rb").read().splitlines(True)
+bad = []
+sent = [(r["path"].rsplit("/", 1)[1], r["body"]) for r in reqs if r["path"].endswith(("capture-conversation", "skip-capture"))]
+kinds = [k for k, _ in sent]
+if kinds != ["capture-conversation", "skip-capture", "capture-conversation"]:
+    bad.append("sent %r, expected a capture, a skip, a capture" % kinds)
+else:
+    (_, c1), (_, s), (_, c2) = sent
+    if (c1.get("after"), c1["last"], c1["lines"]) != (None, "claude-skip-u2", 2):
+        bad.append("first capture %r" % c1)
+    want = {"repository": "github.com/acme/shop", "conversation": "claude-skip", "after": "claude-skip-u2",
+            "last": "claude-skip-u5", "lines": 3, "reason": "the secret check refused it: the scanner cannot read this text"}
+    if s != want:
+        bad.append("skip %r, expected %r" % (s, want))
+    if (c2.get("after"), c2["last"], c2["lines"]) != ("claude-skip-u5", "claude-skip-u7", 2):
+        bad.append("second capture %r" % c2)
+for n, part in ((1, rows[0:2]), (2, rows[5:7])):
+    try:
+        got = open("%s.%d" % (sys.argv[2], n), "rb").read()
+    except OSError:
+        got = None
+    if got != b"".join(part):
+        bad.append("upload %d is %s, not the lines as written" % (n, "missing" if got is None else "%d bytes" % len(got)))
+texts = [r["body"]["text"] for r in reqs if r["path"] == "/secret-check"]
+for n in (3, 4, 5):
+    alone = sum(1 for t in texts if "UNSCANNABLE %d " % n in t and "UNSCANNABLE" not in t.replace("UNSCANNABLE %d " % n, ""))
+    if alone != 3:
+        bad.append("u%d checked alone %d times, expected 3" % (n, alone))
+print("; ".join(bad) or "ok")
+PYSK
+)
+    case $cskipsaid in 'sent 4 lines of claude-skip'*'; 3 lines skipped (the secret check refused it: the scanner cannot read this text); 0 secrets masked') csaid=1 ;; *) csaid=0 ;; esac
+    if [ "$cskip" = ok ] && [ "$csaid" = 1 ]; then
+      pass 'three lines the secret check refuses after three tries each: SkipCapture after u2 through u5 with the reason, and the next capture follows u5'
+    else
+      fail 'three lines the secret check refuses after three tries each: SkipCapture after u2 through u5 with the reason, and the next capture follows u5' \
+        "$cskip" "outcome [$cskipsaid]"
+    fi
+    # A 429 (too many requests) is the check's state, not the text's: nothing is sent or skipped.
+    cap_lines "$TMP/claude-later.jsonl" claude-later 1 3 2
+    printf '429' >"$TMP/creq.refuse"
+    capture_hook Stop claude-later "$TMP/claude-later.jsonl"
+    rm -f "$TMP/creq.refuse"
+    creqs=$( creq_paths ) clatersaid=$( cap_outcome )
+    if [ "$creqs" = "$CAP_ASKED $CAP_PROGRESS /secret-check" ] && [ "$clatersaid" = 'the secret check answered 429; nothing was sent' ]; then
+      pass 'the secret check answering 429: nothing is skipped or sent, and the next wake tries again'
+    else
+      fail 'the secret check answering 429: nothing is skipped or sent, and the next wake tries again' "requests [$creqs]; outcome [$clatersaid]"
+    fi
+
+    # ── An unwatched run waits for its send (fork CAH-1-F6): claude -p and a lane ──
+    # The stub answers each request 0.3 s late (<log>.slow), so a worker the hook did not
+    # wait for has not logged its capture when the hook returns.
+    : >"$TMP/creq.slow"
+    write_transcript "$TMP/claude-sdk.jsonl" claude-sdk plain
+    capture_hook Stop claude-sdk "$TMP/claude-sdk.jsonl" CLAUDE_CODE_ENTRYPOINT=sdk-cli BLUEPRINT_CAPTURE_FOREGROUND=
+    csdk=$( creq_paths ) csdkst=$cstatus
+    mkdir -p "$cwork/.work"; : >"$cwork/.work/lane.yaml"
+    write_transcript "$TMP/claude-lanew.jsonl" claude-lanew plain
+    capture_hook Stop claude-lanew "$TMP/claude-lanew.jsonl" BLUEPRINT_CAPTURE_FOREGROUND=
+    clanew=$( creq_paths ) clanest=$cstatus
+    rm -rf "$cwork/.work" "$TMP/creq.slow"
+    if [ "$csdk" = "$CAP_ALL" ] && [ "$clanew" = "$CAP_ALL" ] && [ "$csdkst$clanest" = 00 ]; then
+      pass 'claude -p (sdk-cli) and a lane: the Stop hook returns only after its worker'"'"'s capture is logged'
+    else
+      fail 'claude -p (sdk-cli) and a lane: the Stop hook returns only after its worker'"'"'s capture is logged' \
+        "sdk-cli: exit $csdkst, requests [$csdk]" "lane: exit $clanest, requests [$clanew]"
+    fi
+    # Bounded: with Blueprint holding every answer, the sdk-cli Stop gives up after
+    # BLUEPRINT_CAPTURE_STOP_WAIT_S (1 s here), and its SubagentStop does not wait.
+    write_transcript "$TMP/claude-bound.jsonl" claude-bound plain
+    : >"$TMP/creq"; rm -f "$TMP/creq.release"; : >"$TMP/creq.hold"
+    cbefore=$( cap_log_lines )
+    printf '{"session_id":"claude-bound","transcript_path":"%s","cwd":"%s","hook_event_name":"Stop"}' "$TMP/claude-bound.jsonl" "$cwork" >"$TMP/cpay"
+    cstopt=$( cap_env BLUEPRINT_CAPTURE_FOREGROUND= CLAUDE_CODE_ENTRYPOINT=sdk-cli BLUEPRINT_CAPTURE_STOP_WAIT_S=1 \
+      python3 "$TMP/cap-took.py" "$TMP/cpay" -- "$HOOK_SH" "$( capture_args Stop )" )
+    printf '{"session_id":"claude-bound","transcript_path":"%s","cwd":"%s","hook_event_name":"SubagentStop"}' "$TMP/claude-bound.jsonl" "$cwork" >"$TMP/cpay"
+    csubt=$( cap_env BLUEPRINT_CAPTURE_FOREGROUND= CLAUDE_CODE_ENTRYPOINT=sdk-cli BLUEPRINT_CAPTURE_STOP_WAIT_S=30 \
+      python3 "$TMP/cap-took.py" "$TMP/cpay" -- "$HOOK_SH" "$( capture_args SubagentStop )" )
+    : >"$TMP/creq.release"
+    cap_wait_log $(( cbefore + 2 ))
+    rm -f "$TMP/creq.hold" "$TMP/creq.release"
+    cstopms=${cstopt#* } csubms=${csubt#* }
+    if [ "${cstopt% *}" = 0 ] && [ "$cstopms" -ge 900 ] && [ "$cstopms" -lt 4000 ] && [ "${csubt% *}" = 0 ] && [ "$csubms" -lt 4000 ]; then
+      pass 'claude -p with Blueprint holding every answer: its Stop waits its 1 s bound and exits 0, its SubagentStop does not wait'
+    else
+      fail 'claude -p with Blueprint holding every answer: its Stop waits its 1 s bound and exits 0, its SubagentStop does not wait' \
+        "Stop: exit and ms [$cstopt], expected 0 in 900-3999" "SubagentStop: [$csubt], expected 0 in under 4000"
+    fi
+
+    # ── No retry outlives the worker: a send ends at its lifetime, a request at its deadline ──
+    : >"$TMP/creq"; rm -f "$TMP/creq.release"; : >"$TMP/creq.hold"
+    write_transcript "$TMP/claude-life.jsonl" claude-life plain
+    printf '{"session_id":"claude-life","transcript_path":"%s","cwd":"%s","hook_event_name":"Stop"}' "$TMP/claude-life.jsonl" "$cwork" >"$TMP/cpay"
+    clife=$( cap_env BLUEPRINT_CAPTURE_LIFETIME_S=1 python3 "$TMP/cap-took.py" "$TMP/cpay" -- "$HOOK_SH" "$( capture_args Stop )" )
+    clifesaid=$( cap_outcome )
+    write_transcript "$TMP/claude-slow.jsonl" claude-slow plain
+    printf '{"session_id":"claude-slow","transcript_path":"%s","cwd":"%s","hook_event_name":"Stop"}' "$TMP/claude-slow.jsonl" "$cwork" >"$TMP/cpay"
+    cslow=$( cap_env BLUEPRINT_CAPTURE_REQUEST_S=1 python3 "$TMP/cap-took.py" "$TMP/cpay" -- "$HOOK_SH" "$( capture_args Stop )" )
+    cslowsaid=$( cap_outcome )
+
+    # The socket's own timeout ending a request before the join does gives the same
+    # reason: a join made slower than the socket (3x its limit) still logs "no answer in 1s".
+    csock=$( python3 -B - "$PLUGIN/hooks/blueprint-capture.py" "http://127.0.0.1:$CAPTURE_PORT$CAP_ASKED" <<'PYSO' 2>&1
+import importlib.machinery, importlib.util, sys, threading
+loader = importlib.machinery.SourceFileLoader("blueprint_capture", sys.argv[1])
+m = importlib.util.module_from_spec(importlib.util.spec_from_loader("blueprint_capture", loader))
+loader.exec_module(m)
+class SlowJoin(threading.Thread):
+    def join(self, timeout=None):
+        return super().join(None if timeout is None else timeout * 3)
+m.threading = type("T", (), {"Thread": SlowJoin})
+m._request_s = 1.0
+try:
+    m.request(sys.argv[2], None, {}, method="GET")
+    print("answered")
+except m.Unreachable as e:
+    print(e)
+PYSO
+)
+    : >"$TMP/creq.release"
+    i=0
+    while [ "$( wc -l <"$TMP/creq" | tr -d ' ' )" -lt 3 ] && [ "$i" -lt 100 ]; do i=$(( i + 1 )); sleep 0.1 2>/dev/null || sleep 1; done
+    rm -f "$TMP/creq.hold" "$TMP/creq.release"
+    case $clifesaid in *"(the send's lifetime ran out)"*) csaid=1 ;; *) csaid=0 ;; esac
+    case $cslowsaid in *'(no answer in 1s)'*) ;; *) csaid=0 ;; esac
+    [ "$csock" = 'no answer in 1s' ] || csaid=0
+    if [ "${clife% *}" = 0 ] && [ "${clife#* }" -lt 4000 ] && [ "${cslow% *}" = 0 ] && [ "${cslow#* }" -lt 4000 ] && [ "$csaid" = 1 ]; then
+      pass 'Blueprint never answering: a worker with a 1 s lifetime ends at it, one with a 1 s request deadline ends at that (the socket timing out first too), and each logs why'
+    else
+      fail 'Blueprint never answering: a worker with a 1 s lifetime ends at it, one with a 1 s request deadline ends at that (the socket timing out first too), and each logs why' \
+        "lifetime: [$clife] [$clifesaid]" "request deadline: [$cslow] [$cslowsaid]" "socket timeout first: [$csock]"
+    fi
+    # Another send holding the conversation's lock past this worker's lifetime: it
+    # sends nothing and says so. A state dir it cannot write: nothing is sent.
+    write_transcript "$TMP/claude-busy.jsonl" claude-busy plain
+    mkdir -p "$( cap_state )/locks"; rm -f "$TMP/cbusy.ready"
+    python3 -c 'import fcntl, sys, time
+f = open(sys.argv[1], "a+b"); fcntl.flock(f.fileno(), fcntl.LOCK_EX); open(sys.argv[2], "w").close(); time.sleep(20)' \
+      "$( cap_state )/locks/claude-busy.lock" "$TMP/cbusy.ready" &
+    cbusypid=$!
+    i=0; while [ ! -f "$TMP/cbusy.ready" ] && [ "$i" -lt 100 ]; do i=$(( i + 1 )); sleep 0.1 2>/dev/null || sleep 1; done
+    capture_hook Stop claude-busy "$TMP/claude-busy.jsonl" BLUEPRINT_CAPTURE_LIFETIME_S=1
+    cbusy=$( creq_paths ) cbusysaid=$( cap_outcome )
+    kill "$cbusypid" 2>/dev/null; wait "$cbusypid" 2>/dev/null
+    : >"$TMP/cstatefile"
+    capture_send XDG_STATE_HOME="$TMP/cstatefile" -- --transcript "$TMP/claude-busy.jsonl"
+    cnostate=$( creq_paths ) cnostatesaid=$( cat "$TMP/cout" )
+    case $cbusysaid in 'another send of claude-busy still held its lock after 1s; nothing was sent') csaid=1 ;; *) csaid=0 ;; esac
+    case $cnostatesaid in 'blueprint-send: could not open the lock of claude-busy ('*'); nothing was sent') ;; *) csaid=0 ;; esac
+    if [ -z "$cbusy" ] && [ -z "$cnostate" ] && [ "$cstatus" = 1 ] && [ "$csaid" = 1 ]; then
+      pass 'another send holds the lock past the worker'"'"'s lifetime, or the state dir cannot be written: nothing is sent, and the line says why'
+    else
+      fail 'another send holds the lock past the worker'"'"'s lifetime, or the state dir cannot be written: nothing is sent, and the line says why' \
+        "lock held: requests [$cbusy]; outcome [$cbusysaid]" "state dir a file: exit $cstatus; requests [$cnostate]; [$cnostatesaid]"
+    fi
+    # A send killed while it holds the lock frees it (fork CAH-1-F6, option A): the system
+    # releases a dead holder's lock, so the conversation's next Stop sends.
+    rm -f "$TMP/creq.release" "$TMP/creq.arrived" "$TMP/cdead.pid"; : >"$TMP/creq.hold"
+    ( cap_env sh -c 'echo $$ >"$1"; shift; exec "$@"' sh "$TMP/cdead.pid" "$HOOK_SH" "$SEND_BIN" --transcript "$TMP/claude-busy.jsonl" \
+        >/dev/null 2>&1 </dev/null ) &
+    cdeadsh=$!
+    i=0; while [ ! -f "$TMP/creq.arrived" ] && [ "$i" -lt 100 ]; do i=$(( i + 1 )); sleep 0.1 2>/dev/null || sleep 1; done
+    kill -9 "$( cat "$TMP/cdead.pid" )" 2>/dev/null; wait "$cdeadsh" 2>/dev/null
+    : >"$TMP/creq.release"
+    i=0; while [ ! -s "$TMP/creq" ] && [ "$i" -lt 100 ]; do i=$(( i + 1 )); sleep 0.1 2>/dev/null || sleep 1; done
+    rm -f "$TMP/creq.hold" "$TMP/creq.release" "$TMP/creq.arrived"
+    capture_hook Stop claude-busy "$TMP/claude-busy.jsonl" BLUEPRINT_CAPTURE_LIFETIME_S=3
+    cdead=$( creq_paths ) cdeadsaid=$( cap_outcome )
+    cdeadok=0; [ "$cdead" = "$CAP_ALL" ] && [ "$cstatus" = 0 ] && cdeadok=1
+    case $cdeadsaid in *'still held its lock'*) cdeadok=0 ;; esac
+    if [ "$cdeadok" = 1 ]; then
+      pass 'a send killed (kill -9) while it holds the conversation'"'"'s lock frees it: the next Stop sends'
+    else
+      fail 'a send killed (kill -9) while it holds the conversation'"'"'s lock frees it: the next Stop sends' \
+        "exit $cstatus; requests [$cdead], expected [$CAP_ALL]; outcome [$cdeadsaid]"
+    fi
+    # Who waits at Stop: each entry point nobody watches, and a lane by project dir or cwd.
+    cunw=$( python3 -B - "$PLUGIN/hooks/blueprint-capture-worker.py" "$TMP/cunw-lane" <<'PYUW' 2>&1
+import importlib.machinery, importlib.util, os, sys
+loader = importlib.machinery.SourceFileLoader("capture_worker", sys.argv[1])
+m = importlib.util.module_from_spec(importlib.util.spec_from_loader("capture_worker", loader))
+loader.exec_module(m)
+lane = sys.argv[2]
+os.makedirs(os.path.join(lane, ".work"), exist_ok=True)
+open(os.path.join(lane, ".work", "lane.yaml"), "w").close()
+got = [m.unwatched({"CLAUDE_CODE_ENTRYPOINT": e}, {}) for e in ("sdk-cli", "sdk-ts", "sdk-py", "claude-code-github-action", "cli", "")]
+got += [m.unwatched({"CLAUDE_CODE_ENTRYPOINT": "cli"}, {"cwd": lane}), m.unwatched({"CLAUDE_CODE_ENTRYPOINT": "cli", "CLAUDE_PROJECT_DIR": lane}, {})]
+print(got)
+PYUW
+)
+    if [ "$cunw" = '[True, True, True, True, False, False, True, True]' ]; then
+      pass 'unwatched: sdk-cli, sdk-ts, sdk-py and the GitHub action are, cli and none are not, and a lane is by its cwd or its project dir'
+    else
+      fail 'unwatched: sdk-cli, sdk-ts, sdk-py and the GitHub action are, cli and none are not, and a lane is by its cwd or its project dir' "got $cunw"
+    fi
+
     # ── No path prints a question or a block decision (concern C3) ──
     case $( cat "$TMP/cprinted" ) in
       '') pass 'no capture hook run in this section printed anything: no question, no block decision' ;;
@@ -2052,9 +2606,10 @@ fi
 # at 10 s (status 124), and a line read afterwards was written after it returned.
 # A request log read before the release is empty by construction (the stub logs a
 # request when it answers it), so it is no evidence and no verdict reads it. The
-# worker's requests time out 5 s after it sends them (TIMEOUT in
-# blueprint-capture.py), so the release must come within 5 s of the hook
-# returning; only cap-detached.py runs in between.
+# worker's requests time out 30 s after it sends them (REQUEST_S in
+# blueprint-capture.py), so the release must come within 30 s of the hook
+# returning; only cap-detached.py runs in between. The suite's entry point is
+# cli (cap_env), an interactive session, whose Stop hook waits for nothing.
 # A hook that waits a while and then gives up passes both; a clock catches it,
 # read against a control rather than a fixed number so load moves no verdict:
 # each event also runs cap-control.sh, a stand-in that is none of the hook's code
@@ -3170,7 +3725,7 @@ PYW
   fi
   # The capture hook wakes the worker on each of its five events and returns at
   # once (CAH-1 F6): once each, no matcher, 5 s each, since the hook waits for
-  # nothing.
+  # nothing, but Stop's 60 s: in a run nobody watches it waits for its send, 50 s at most.
   cap_wiring=$( python3 - "$HOOKS_JSON" <<'PYCW' 2>&1
 import json, sys
 h = json.load(open(sys.argv[1], encoding="utf-8"))["hooks"]
@@ -3178,13 +3733,15 @@ print([(ev, entry.get("matcher"), x.get("timeout")) for ev in sorted(h) for entr
        if any(str(a) == "${CLAUDE_PLUGIN_ROOT}/hooks/blueprint-capture.sh" for a in x.get("args", []))])
 PYCW
 )
-  if [ "$cap_wiring" = "[('SessionEnd', None, 5), ('SessionStart', None, 5), ('Stop', None, 5), ('SubagentStop', None, 5), ('UserPromptSubmit', None, 5)]" ]; then
-    pass 'blueprint-capture.sh is registered once under UserPromptSubmit, Stop, SubagentStop, SessionEnd and SessionStart, 5s each, with no matcher'
+  if [ "$cap_wiring" = "[('SessionEnd', None, 5), ('SessionStart', None, 5), ('Stop', None, 60), ('SubagentStop', None, 5), ('UserPromptSubmit', None, 5)]" ]; then
+    pass 'blueprint-capture.sh is registered once under UserPromptSubmit, Stop, SubagentStop, SessionEnd and SessionStart, with no matcher, 5s each but Stop 60s'
   else
-    fail 'blueprint-capture.sh is registered once under UserPromptSubmit, Stop, SubagentStop, SessionEnd and SessionStart, 5s each, with no matcher' "got: $cap_wiring"
+    fail 'blueprint-capture.sh is registered once under UserPromptSubmit, Stop, SubagentStop, SessionEnd and SessionStart, with no matcher, 5s each but Stop 60s' "got: $cap_wiring"
   fi
   # The capture asks nobody (CAH-1 F1): its docs say so, name BLUEPRINT_CAPTURE=off
-  # as the switch and the mask, say a subagent is a thread of the same conversation (F7), and keep nothing of the ask, the always mode, the
+  # as the switch and the mask, say a subagent is a thread of the same conversation (F7),
+  # that one worker sends under a lock the system releases and that an unwatched Stop
+  # waits for its send (F6), and keep nothing of the ask, the always mode, the
   # consent, the pending record or BLUEPRINT_CAPTURE_REPOSITORY.
   cap_words=$( python3 - "$HOOKS_JSON" "$PLUGIN/README.md" "$PLUGIN/hooks/README.md" <<'PYNB' 2>&1
 import json, re, sys
@@ -3196,15 +3753,16 @@ start = hr.find("## blueprint-capture.sh")
 texts["hooks/README.md"] = hr[start:hr.find("\n## ", start + 1)] if start >= 0 else ""
 bad = ["%s: no capture text" % k for k, t in texts.items() if len(t) < 40]
 for k, t in texts.items():
-    bad += ["%s: does not say %r" % (k, w) for w in ("nobody is asked", "BLUEPRINT_CAPTURE=off", "[redacted: ", "a thread of the same conversation") if w.lower() not in t.lower()]
+    bad += ["%s: does not say %r" % (k, w) for w in ("nobody is asked", "BLUEPRINT_CAPTURE=off", "[redacted: ", "a thread of the same conversation",
+                                                "a lock the system releases", "the Stop hook waits for its send", "SkipCapture") if w.lower() not in t.lower()]
     bad += ["%s: still says %r" % (k, m.group(0)) for m in re.finditer(r"BLUEPRINT_CAPTURE_REPOSITORY|--consent|\balways\b|pending record|Send this conversation to Blueprint's memory\?|400 characters", t)]
 print("; ".join(bad) or "ok")
 PYNB
 )
   if [ "$cap_words" = ok ]; then
-    pass 'the capture'"'"'s docs say nobody is asked, BLUEPRINT_CAPTURE=off is the switch, a match is masked and a subagent is a thread of the same conversation, and keep nothing of the ask'
+    pass 'the capture'"'"'s docs say nobody is asked, BLUEPRINT_CAPTURE=off is the switch, a match is masked, a subagent is a thread of the same conversation, one worker sends under a lock, an unwatched Stop waits and a refused stretch is a SkipCapture, and keep nothing of the ask'
   else
-    fail 'the capture'"'"'s docs say nobody is asked, BLUEPRINT_CAPTURE=off is the switch, a match is masked and a subagent is a thread of the same conversation, and keep nothing of the ask' "$cap_words"
+    fail 'the capture'"'"'s docs say nobody is asked, BLUEPRINT_CAPTURE=off is the switch, a match is masked, a subagent is a thread of the same conversation, one worker sends under a lock, an unwatched Stop waits and a refused stretch is a SkipCapture, and keep nothing of the ask' "$cap_words"
   fi
   if python3 -c "import json,sys; json.load(open(sys.argv[1]))" "$HOOKS_JSON" 2>/dev/null; then
     pass 'hooks.json is valid JSON'

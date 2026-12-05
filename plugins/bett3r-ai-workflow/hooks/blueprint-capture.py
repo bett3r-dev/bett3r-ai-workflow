@@ -10,7 +10,10 @@ the worker at all (blueprint-capture-worker.py).
 
 One capture, in this order, every failure one line and nothing captured:
 
-1. Not in Blueprint's own worktrees (a path holding .blueprint-worktrees/).
+1. Not in Blueprint's own worktrees (a path holding .blueprint-worktrees/). Then one send of
+   a conversation at a time (fork CAH-1-F6): <state>/locks/<conversation>.lock, which the
+   system releases if the holder dies, waited for within the send's lifetime; every
+   request has a total deadline and none runs past the lifetime (LIFETIME_S, REQUEST_S).
 2. The repository is named from the clone's origin remote by blueprint-pv4's repository_of
    (Blueprint's PlainRepository rules; scripts/fixtures/plain-repository holds the server's
    vectors, byte for byte).
@@ -22,9 +25,12 @@ One capture, in this order, every failure one line and nothing captured:
 4. Once a session it asks Blueprint whether the repository is the organisation's
    (CapturedRepositories); the answer is kept in <state>/sessions/<session>.json, and a
    repository that is not sends nothing more.
-5. It asks where each thread stands (CaptureProgress) and, from each thread's own file,
-   takes the whole lines after that one (ending in a newline) that carry a uuid and the
-   conversation's sessionId. The threads (fork CAH-1-F7) are the main one, the transcript,
+5. It asks where each thread stands (CaptureProgress; a conversation it says is erased is
+   marked so in its saved places and never prepared or sent again, fork CAH-1-F14) and,
+   from each thread's own file, takes the whole lines after that one (ending in a newline)
+   that carry a uuid and the conversation's sessionId; the thread's saved place (the
+   line's byte offsets) is where the read starts while it still holds that line, and a
+   line the file does not hold marks the thread diverged in the status file. The threads (fork CAH-1-F7) are the main one, the transcript,
    and each subagent's, <transcript without .jsonl>/subagents/agent-<agent id>.jsonl,
    named by its agent id with the agentType of agent-<agent id>.meta.json; a subagent's
    lines carry the parent session's id. Steps 6-8 run per thread, the main one first;
@@ -33,7 +39,9 @@ One capture, in this order, every failure one line and nothing captured:
    many after it were not sent, and those wait for the next wake.
 6. Binary content (a {"type": "base64", "data": ...} source) becomes "[binary: <n> bytes]";
    every string value goes to POST /secret-check, the values joined by newlines into pieces
-   under 1 MiB, and a match is masked as [redacted: <rule>] in the values it covers. A line
+   under 1 MiB, and a match is masked as [redacted: <rule>] in the values it covers.
+   Text the check refuses is checked again line by line, TRIES times a line, and a run of
+   lines it still refuses is sent as SkipCapture with its answer (fork CAH-1-F7). A line
    neither changed is sent byte for byte; a changed one is written again as compact JSON.
 7. The lines go in segments, in file order (fork CAH-1-F12): a new one where a line's branch
    differs or the object would reach 1 MiB. A line's branch is its gitBranch; one naming
@@ -46,6 +54,9 @@ One capture, in this order, every failure one line and nothing captured:
    checksum, then CaptureConversation names them, with the thread and agent type for a
    subagent's, each after the one before's last. A
    failure stops there; the segments before it stay captured, and the line says how many.
+   A capture or skip Blueprint refuses has it ask once where the thread stands and, when
+   that is another line, go on from it.
+9. The outcome goes to <state>/status/<conversation>.json (write_status).
 """
 
 import base64
@@ -55,12 +66,21 @@ import importlib.util
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+
+try:
+    import fcntl
+except ImportError:  # Windows: msvcrt locks a byte of the file instead
+    fcntl = None
+    import msvcrt
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TIMEOUT = 5
@@ -82,13 +102,35 @@ KEPT = frozenset(("uuid", "parentUuid", "sessionId", "gitBranch", "type", "times
 REPOSITORIES_PATH = "/api/conversations/captured-repositories"
 PROGRESS_PATH = "/api/conversations/capture-progress"
 CAPTURE_PATH = "/api/conversations/capture-conversation"
+SKIP_PATH = "/api/conversations/skip-capture"
+# The send's bounds, in seconds (blueprint-pv4's seconds(): BLUEPRINT_CAPTURE_LIFETIME_S and
+# BLUEPRINT_CAPTURE_REQUEST_S shorten them in tests): a send, the wait for its lock
+# included, ends LIFETIME_S after it started; one request gets REQUEST_S in all, and never
+# past the send's end.
+LIFETIME_S = 300.0
+REQUEST_S = 30.0
+_deadline, _request_s = float("inf"), REQUEST_S
+# How many times the secret check is given a line it refused before the line is skipped.
+TRIES = 3
 DESIGN_RUN = re.compile(r"\.blueprint-worktrees/.")
 
-SENT, FAILED, SKIPPED = 0, 1, 2
+SENT, FAILED, SKIPPED, REFUSED = 0, 1, 2, 3
 
 
 class Unreachable(Exception):
     pass
+
+
+class Erased(Exception):
+    """Blueprint says the conversation is erased (CaptureProgress's erased)."""
+
+
+class Busy(Exception):
+    """Another send of the conversation still held its lock at the send's end."""
+
+
+class Unprepared(Exception):
+    """The secret check refused the text itself: a 4xx other than 401, 403, 408 or 429."""
 
 
 def _blueprint_pv4():
@@ -118,6 +160,69 @@ def state_dir(env):
 
 def slug(name):
     return re.sub(r"[^A-Za-z0-9._-]", "_", name)
+
+
+def lock_file(env, conversation):
+    folder = os.path.join(state_dir(env), "locks")
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    return open(os.path.join(folder, slug(conversation) + ".lock"), "a+b")
+
+
+def wait_for(lock, deadline):
+    """Takes the conversation's lock, one send of it at a time (fork CAH-1-F6): flock, or
+    msvcrt on Windows, which the system releases when the holder exits or dies. Busy when
+    another send still holds it at deadline."""
+    while True:
+        try:
+            if fcntl:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            else:
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            return
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise Busy()
+            time.sleep(0.05)
+
+
+def places_path(env, conversation):
+    return os.path.join(state_dir(env), "places", slug(conversation) + ".json")
+
+
+def load_places(env, conversation):
+    """The conversation's saved places: {"transcript", "threads": {thread: {"last", "at",
+    "end"}}, "erased"}, or {} when there are none."""
+    try:
+        with open(places_path(env, conversation), encoding="utf-8") as f:
+            places = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return places if isinstance(places, dict) and isinstance(places.get("threads", {}), dict) else {}
+
+
+def save_places(env, conversation, places):
+    write_json(places_path(env, conversation), places)
+
+
+def write_status(env, conversation, code, line, report):
+    """<state>/status/<conversation>.json, the conversation's last outcome: when it ended,
+    the repository, whether it failed, its one line, and each diverged thread's line
+    Blueprint stands at, which the transcript does not hold."""
+    write_json(os.path.join(state_dir(env), "status", slug(conversation) + ".json"), {
+        "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "conversation": conversation,
+        "repository": report["repository"], "failed": code == FAILED, "outcome": line, "diverged": report["diverged"]})
+
+
+def write_json(path, obj):
+    """obj written to path whole or not at all; a failure is the next send's to repair."""
+    try:
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        with open(path + ".new", "w", encoding="utf-8") as f:
+            json.dump(obj, f)
+        os.replace(path + ".new", path)
+    except OSError:
+        pass
 
 
 def git_dir(env, project):
@@ -232,14 +337,21 @@ def find_transcript(env, project, session_id):
 
 # ---- what is sent -----------------------------------------------------------
 
-def new_lines(path, conversation, after):
-    """[(raw line, entry)]: the whole lines after the one whose uuid is after (all, with
-    after ""), that carry a uuid and whose sessionId is the conversation; None when no
-    line carries after."""
+def new_lines(path, conversation, after, place=None):
+    """([(raw line, entry)], [their (start, end) byte offsets], the (start, end) of the line
+    after or None): the whole lines after the one whose uuid is after (all, with after ""),
+    that carry a uuid and whose sessionId is the conversation; None when no line carries
+    after. The thread's saved place ({last, at, end}) is a shortcut: when the bytes at it
+    are still the line after, the read starts past it; else the file is read from its start."""
+    here = None
     with open(path, "rb") as f:
+        if after and isinstance(place, dict) and place.get("last") == after and holds(f, place, after):
+            here = (place["at"], place["end"])
+        f.seek(here[1] if here else 0)
         data = f.read()
-    out, found = [], not after
+    out, spans, found, at = [], [], here is not None or not after, here[1] if here else 0
     for raw in data.split(b"\n")[:-1]:  # what follows the last newline is not a whole line yet
+        start, at = at, at + len(raw) + 1
         try:
             entry = json.loads(raw.decode("utf-8"))
         except ValueError:
@@ -248,9 +360,25 @@ def new_lines(path, conversation, after):
             continue
         if not found:
             found = entry["uuid"] == after
+            here = (start, at) if found else None
         elif entry.get("sessionId") == conversation:
             out.append((raw, entry))
-    return out if found else None
+            spans.append((start, at))
+    return (out, spans, here) if found else None
+
+
+def holds(f, place, after):
+    """True when the bytes of f at the saved place are a whole line whose uuid is after."""
+    at, end = place.get("at"), place.get("end")
+    if not isinstance(at, int) or not isinstance(end, int) or not 0 <= at < end:
+        return False
+    f.seek(at)
+    raw = f.read(end - at)
+    try:
+        entry = json.loads(raw[:-1].decode("utf-8")) if raw.endswith(b"\n") else None
+    except ValueError:
+        return False
+    return isinstance(entry, dict) and entry.get("uuid") == after
 
 
 def unbinary(node):
@@ -316,6 +444,9 @@ def secret_spans(host, token, text):
     spans = []
     for offset, piece in chunks(text):
         status, answer = post_json(host, token, "/secret-check", {"text": piece})
+        if 400 <= status < 500 and status not in (401, 403, 408, 429):
+            said = answer.get("error") or answer.get("message") if isinstance(answer, dict) else ""
+            raise Unprepared("the secret check refused it: %s" % (said or status))
         if status != 200 or not isinstance(answer, dict) or not isinstance(answer.get("spans"), list):
             return "the secret check answered %d; nothing was sent" % status
         found = [s for s in answer["spans"] if isinstance(s, dict)]
@@ -432,14 +563,36 @@ def captured(n, of):
 # ---- Blueprint --------------------------------------------------------------
 
 def request(url, body, headers, method="POST"):
-    req = urllib.request.Request(url, data=body, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT) as res:
-            return res.status, res.read()
-    except urllib.error.HTTPError as e:
-        return e.code, e.read()
-    except (urllib.error.URLError, OSError, ValueError) as e:
-        raise Unreachable(str(getattr(e, "reason", e)))
+    """(status, body): one request, given _request_s in all and never past _deadline; a
+    request that has no answer by then is Unreachable, for the one reason late names
+    whether the join or the socket's own timeout ends it first."""
+    left = _deadline - time.monotonic()
+    if left <= 0:
+        raise Unreachable("the send's lifetime ran out")
+    limit = min(_request_s, left)
+    late = "the send's lifetime ran out" if limit < _request_s else "no answer in %gs" % limit
+    got = []
+
+    def call():
+        req = urllib.request.Request(url, data=body, headers=headers, method=method)
+        try:
+            try:
+                with urllib.request.urlopen(req, timeout=limit) as res:
+                    got.append((res.status, res.read()))
+            except urllib.error.HTTPError as e:
+                got.append((e.code, e.read()))
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            reason = getattr(e, "reason", e)
+            got.append(Unreachable(late if isinstance(reason, socket.timeout) else str(reason)))
+
+    worker = threading.Thread(target=call, daemon=True)
+    worker.start()
+    worker.join(limit)
+    if not got:
+        raise Unreachable(late)
+    if isinstance(got[0], Exception):
+        raise got[0]
+    return got[0]
 
 
 def answer_of(raw):
@@ -529,8 +682,14 @@ def no_token(host):
     return "no Blueprint sign-in for %s: run `blueprint-pv4 login --host %s`; nothing was sent" % (host, host)
 
 
+def erased_line(conversation):
+    return "Blueprint says %s was erased; nothing of it is prepared or sent again" % conversation
+
+
 def capture(env, project, cwd, transcript, session_id):
-    """(SENT, FAILED or SKIPPED, one line): what is new of the conversation, sent."""
+    """(SENT, FAILED or SKIPPED, one line): what is new of the conversation, sent, one send
+    of a conversation at a time, within the send's lifetime."""
+    global _deadline, _request_s
     if any(d and DESIGN_RUN.search(d) for d in (project, cwd)):
         return SKIPPED, "a Blueprint design run (.blueprint-worktrees/) is not captured"
     if not transcript:
@@ -538,8 +697,28 @@ def capture(env, project, cwd, transcript, session_id):
     if not transcript or not os.path.isfile(transcript):
         return FAILED, "no transcript of this conversation was found; nothing was sent"
     conversation = session_id or os.path.splitext(os.path.basename(transcript))[0]
+    lifetime = PV4.seconds("BLUEPRINT_CAPTURE_LIFETIME_S", LIFETIME_S)
+    _deadline, _request_s = time.monotonic() + lifetime, PV4.seconds("BLUEPRINT_CAPTURE_REQUEST_S", REQUEST_S)
+    try:
+        lock = lock_file(env, conversation)
+    except OSError as e:
+        return FAILED, "could not open the lock of %s (%s); nothing was sent" % (conversation, e)
+    with lock:
+        try:
+            wait_for(lock, _deadline)
+        except Busy:
+            return FAILED, "another send of %s still held its lock after %gs; nothing was sent" % (conversation, lifetime)
+        report = {"repository": "", "diverged": {}}
+        code, line = send_conversation(env, project, transcript, conversation, report)
+        write_status(env, conversation, code, line, report)
+        return code, line
+
+
+def send_conversation(env, project, transcript, conversation, report):
+    """capture() under the conversation's lock: (SENT, FAILED or SKIPPED, one line)."""
     remote = origin(project)
     repository = repository_of(remote) if remote else ""
+    report["repository"] = repository
     if not repository:
         return SKIPPED, "this clone has no origin remote; nothing was sent"
     host, about = target(env, project)
@@ -548,23 +727,27 @@ def capture(env, project, cwd, transcript, session_id):
     token = token_of(env, host)
     if not token:
         return FAILED, no_token(host)
+    places = load_places(env, conversation)
+    if places.get("erased") is True:
+        return SKIPPED, erased_line(conversation)
+    places["transcript"] = transcript
+    to = Target(env, project, host, token, repository, conversation, about, places, report)
     try:
         ours = organisations(env, host, token, conversation, repository)
         if isinstance(ours, str):
             return FAILED, ours
         if not ours:
             return SKIPPED, "%s is not one of the organisation's repositories in Blueprint; nothing was sent" % repository
-        status, rows = get_rows(host, token, PROGRESS_PATH, {"repository": repository, "conversation": conversation})
-        if status != 200 or rows is None:
-            return FAILED, "Blueprint's CaptureProgress answered %d; nothing was sent" % status
+        stand = progress(to)
+        if isinstance(stand, str):
+            return FAILED, stand
         # The main thread, then each subagent's (fork CAH-1-F7): a thread of the same
         # conversation, its lines carrying the parent session's id, sent from its own file.
         code, line = SENT, ""
         todo = [("", "", transcript)] + threads(transcript)
         for i, (thread, kind, path) in enumerate(todo):
-            after = next((str(r.get("last") or "") for r in rows if (r.get("thread") or "") == thread), "")
             try:
-                got, said = send_thread(project, host, token, repository, conversation, about, thread, kind, path, after)
+                got, said = send_thread(to, thread, kind, path, stand.get(thread, ""))
             except Unreachable as e:
                 # Blueprint stopped answering: what was sent stays in the line, this
                 # thread is named, and the threads after it wait for the next wake.
@@ -582,62 +765,174 @@ def capture(env, project, cwd, transcript, session_id):
                 line += "; " + said
             if said.startswith("Blueprint is unreachable"):
                 break
+    except Erased:
+        # Fork CAH-1-F14: an erased conversation is not prepared or uploaded again.
+        places["erased"] = True
+        save_places(env, conversation, places)
+        return SKIPPED, erased_line(conversation)
     except Unreachable as e:
         return FAILED, "Blueprint is unreachable at %s (%s); nothing was sent" % (host, e.args[0])
     return code, line
 
 
-def send_thread(project, host, token, repository, conversation, about, thread, kind, path, after):
+class Target:
+    """Where one conversation's capture goes, and what it keeps on the way."""
+
+    def __init__(self, env, project, host, token, repository, conversation, about, places, report):
+        self.env, self.project, self.host, self.token = env, project, host, token
+        self.repository, self.conversation, self.about = repository, conversation, about
+        self.places, self.report = places, report
+
+    def keep(self, thread, last, span):
+        """The thread's saved place: Blueprint holds it through line last, at span in its file."""
+        if last and span:
+            self.places.setdefault("threads", {})[thread] = {"last": last, "at": span[0], "end": span[1]}
+            save_places(self.env, self.conversation, self.places)
+
+
+def progress(to):
+    """{thread: the last line Blueprint holds of it} (CaptureProgress), or a string saying
+    why Blueprint could not answer; Erased when it says the conversation is erased."""
+    status, rows = get_rows(to.host, to.token, PROGRESS_PATH, {"repository": to.repository, "conversation": to.conversation})
+    if status != 200 or rows is None:
+        return "Blueprint's CaptureProgress answered %d; nothing was sent" % status
+    if any(r.get("erased") is True for r in rows):
+        raise Erased()
+    return {(r.get("thread") or ""): str(r.get("last") or "") for r in rows}
+
+
+def prepare(host, token, lines):
+    """([("send", lines, their bytes) or ("skip", lines, why)] in file order, how many secrets
+    were masked), or a string saying why the secret check could not run. Text the check
+    refuses (Unprepared) is checked again line by line, TRIES times a line; a line it still
+    refuses is skipped with the check's answer (fork CAH-1-F7)."""
+    try:
+        got = masked(host, token, lines)
+        return got if isinstance(got, str) else ([("send", lines, got[0])], got[1])
+    except Unprepared:
+        pass
+    runs, secrets = [], 0
+    for line in lines:
+        why = ""
+        for _ in range(TRIES):
+            try:
+                got = masked(host, token, [(line[0], json.loads(line[0].decode("utf-8")))])
+            except Unprepared as e:
+                why = e.args[0]
+                continue
+            if isinstance(got, str):
+                return got
+            secrets += got[1]
+            why = ""
+            break
+        kind, item = ("skip", why) if why else ("send", got[0][0])
+        if runs and runs[-1][0] == kind:
+            runs[-1][1].append(line)
+            if kind == "send":
+                runs[-1][2].append(item)
+        else:
+            runs.append((kind, [line], [item] if kind == "send" else item))
+    return runs, secrets
+
+
+def send_thread(to, thread, kind, path, after):
     """(SENT or FAILED, one line): what is new of one thread (the main one, "", or a
-    subagent's, its agent id) after the line after, sent."""
-    name = "%s's thread %s" % (conversation, thread) if thread else conversation
+    subagent's, its agent id) after the line after, sent. A capture or skip Blueprint
+    refuses has it asked once where the thread stands; when that is another line, the
+    send starts again from it."""
+    name = "%s's thread %s" % (to.conversation, thread) if thread else to.conversation
+    asked = False
+    while True:
+        try:
+            found = new_lines(path, to.conversation, after, to.places.get("threads", {}).get(thread))
+        except OSError as e:
+            return FAILED, "could not read %s (%s); nothing was sent" % (name, e)
+        if found is None:
+            to.report["diverged"][thread] = after
+            return FAILED, "Blueprint has captured %s through line %s, which the transcript does not hold; nothing was sent" % (
+                name, after)
+        lines, spans, here = found
+        to.keep(thread, after, here)
+        if not lines:
+            return SENT, "nothing new in %s" % name
+        got = send_lines(to, thread, kind, name, lines, spans, after)
+        if got[0] != REFUSED:
+            return got
+        if asked:
+            return FAILED, got[1]
+        asked = True
+        stand = progress(to)
+        if isinstance(stand, str):
+            return FAILED, "%s; %s" % (got[1], stand)
+        if stand.get(thread, "") == got[2]:
+            return FAILED, got[1]
+        after = stand.get(thread, "")
+
+
+def send_lines(to, thread, kind, name, lines, spans, after):
+    """(SENT, line), (FAILED, line) or (REFUSED, line, the after Blueprint refused):
+    lines (each at its span) sent after the line after, segment by segment, a stretch
+    the secret check refuses as SkipCapture."""
+    at = {id(line): span for line, span in zip(lines, spans)}
+    n, units = 0, []
     try:
-        lines = new_lines(path, conversation, after)
-    except OSError as e:
-        return FAILED, "could not read %s (%s); nothing was sent" % (name, e)
-    if lines is None:
-        return FAILED, "Blueprint has captured %s through line %s, which the transcript does not hold; nothing was sent" % (
-            name, after)
-    if not lines:
-        return SENT, "nothing new in %s" % name
-    n, parts = 0, []
-    try:
-        prepared = masked(host, token, lines)
+        prepared = prepare(to.host, to.token, lines)
         if isinstance(prepared, str):
             return FAILED, prepared
-        data, secrets = prepared
-        parts = segments(project, lines, data)
-        for n, (branch, part, raw) in enumerate(parts):
-            url, why = upload(host, token, raw)
-            if why:
-                return FAILED, "%s; %s" % (why, captured(n, len(parts)))
-            # CaptureConversation's fields (blueprint-pv4 modules/conversations/module.yaml:221-241);
-            # thread, agent_type, after and branch are optional there, and left out when blank: the
-            # main thread, a subagent with no agent type, the thread's first segment, a segment on
-            # no branch (which tracks none: the server records CaptureReachedBranch only for a
-            # branch != "", capture_conversation_handle.go:54).
-            body = {"repository": repository, "conversation": conversation, "last": part[-1][1]["uuid"],
-                    "lines": len(part), "url": url, "sha": hashlib.sha256(raw).hexdigest(), "size": len(raw)}
+        runs, secrets = prepared
+        for run in runs:
+            if run[0] == "skip":
+                units.append(run)
+            else:
+                units += [("segment",) + part for part in segments(to.project, run[1], run[2])]
+        sent, skipped = 0, []
+        for n, unit in enumerate(units):
+            body = {"repository": to.repository, "conversation": to.conversation}
+            if unit[0] == "skip":
+                # SkipCapture's fields (blueprint-pv4 modules/conversations/module.yaml:242-256):
+                # thread and after optional, left out when blank as a capture's are.
+                part = unit[1]
+                body.update({"last": part[-1][1]["uuid"], "lines": len(part), "reason": unit[2]})
+                route = SKIP_PATH
+            else:
+                _, branch, part, raw = unit
+                url, why = upload(to.host, to.token, raw)
+                if why:
+                    return FAILED, "%s; %s" % (why, captured(n, len(units)))
+                # CaptureConversation's fields (blueprint-pv4 modules/conversations/module.yaml:221-241);
+                # thread, agent_type, after and branch are optional there, and left out when blank: the
+                # main thread, a subagent with no agent type, the thread's first segment, a segment on
+                # no branch (which tracks none: the server records CaptureReachedBranch only for a
+                # branch != "", capture_conversation_handle.go:54).
+                body.update({"last": part[-1][1]["uuid"], "lines": len(part), "url": url,
+                             "sha": hashlib.sha256(raw).hexdigest(), "size": len(raw)})
+                if kind:
+                    body["agent_type"] = kind
+                if branch:
+                    body["branch"] = branch
+                if to.about:
+                    body["session"] = to.about
+                route = CAPTURE_PATH
             if thread:
                 body["thread"] = thread
-            if kind:
-                body["agent_type"] = kind
             if after:
                 body["after"] = after
-            if branch:
-                body["branch"] = branch
-            if about:
-                body["session"] = about
-            status, answer = post_json(host, token, CAPTURE_PATH, body)
+            status, answer = post_json(to.host, to.token, route, body)
             if not 200 <= status < 300:
                 said = answer.get("message") or answer.get("error") if isinstance(answer, dict) else ""
-                return FAILED, "CaptureConversation was refused (%s); %s" % (said or status, captured(n, len(parts)))
+                what = "SkipCapture" if route == SKIP_PATH else "CaptureConversation"
+                return REFUSED, "%s was refused (%s); %s" % (what, said or status, captured(n, len(units))), after
             after = body["last"]
-        return SENT, "sent %d lines of %s to Blueprint's capture of %s; %d secret%s masked" % (
-            len(lines), name, repository, secrets, "" if secrets == 1 else "s")
+            to.keep(thread, after, at[id(part[-1])])
+            if unit[0] == "skip":
+                skipped.append("%d line%s skipped (%s)" % (len(part), "" if len(part) == 1 else "s", unit[2]))
+            else:
+                sent += len(part)
+        return SENT, "sent %d lines of %s to Blueprint's capture of %s; %s%d secret%s masked" % (
+            sent, name, to.repository, "".join(s + "; " for s in skipped), secrets, "" if secrets == 1 else "s")
     except Unreachable as e:
         # n is the segment it stopped at: the ones before it are captured.
-        raise Unreachable(e.args[0], captured(n, len(parts)))
+        raise Unreachable(e.args[0], captured(n, len(units)))
 
 
 def main(argv, env):

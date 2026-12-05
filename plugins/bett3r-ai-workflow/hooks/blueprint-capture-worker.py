@@ -7,7 +7,10 @@
 
 On UserPromptSubmit, Stop, SubagentStop, SessionEnd and SessionStart the hook only wakes
 the worker, in a session and process group of its own with stdin, stdout and stderr
-closed, and returns: the session never waits for Blueprint, and nobody is asked.
+closed, and returns: the session never waits for Blueprint, and nobody is asked. In a run
+nobody watches (claude -p or an SDK, or a lane: unwatched()), whose processes may be killed
+when it ends, the Stop hook waits for that worker, BLUEPRINT_CAPTURE_STOP_WAIT_S (50 s) at
+most.
 BLUEPRINT_CAPTURE_FOREGROUND=1 runs the worker to its end before the hook returns, on the
 hook's stdio; that is how the tests wait for it. BLUEPRINT_CAPTURE=off, the one personal
 setting, wakes nothing. The worker gets only the payload keys in KEYS, the ones it logs or
@@ -18,7 +21,8 @@ repository named from origin and asked about once a session, the lines after whe
 thread stands, the main one's and each subagent's from its own file, every value through
 the secret check, a match masked, then the upload and CaptureConversation of each segment:
 one branch, under 1 MiB unless one line stays over it with its large values replaced, in
-file order). It then appends one JSON line to <state>/blueprint/capture/worker.log
+file order; one send of a conversation at a time, under a lock the system releases if
+the worker dies, a later worker waiting for it and sending only what it did not). It then appends one JSON line to <state>/blueprint/capture/worker.log
 ($XDG_STATE_HOME, else ~/.local/state): when it ended, the event that woke it, the session,
 transcript_path, agent_transcript_path, source, reason, and the outcome, the send's one line.
 """
@@ -35,6 +39,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 KEYS = ("hook_event_name", "session_id", "transcript_path", "agent_transcript_path", "source", "reason",
         "cwd")
 LOGGED = ("session_id", "transcript_path", "agent_transcript_path", "source", "reason")
+# CLAUDE_CODE_ENTRYPOINT of a run nobody watches: claude -p and the SDKs, the GitHub action.
+UNWATCHED = ("sdk-cli", "sdk-ts", "sdk-py", "claude-code-github-action")
+STOP_WAIT_S = 50.0
 
 
 def state_dir(env):
@@ -55,13 +62,30 @@ def text(payload, key):
     return payload[key] if isinstance(payload.get(key), str) else ""
 
 
+def capture_module():
+    """hooks/blueprint-capture.py as a module (no bytecode written)."""
+    sys.dont_write_bytecode = True
+    loader = importlib.machinery.SourceFileLoader("blueprint_capture", os.path.join(HERE, "blueprint-capture.py"))
+    capture = importlib.util.module_from_spec(importlib.util.spec_from_loader("blueprint_capture", loader))
+    loader.exec_module(capture)
+    return capture
+
+
+def unwatched(env, payload):
+    """True in a run nobody watches, whose processes may be killed when it ends: claude -p or
+    an SDK (CLAUDE_CODE_ENTRYPOINT in UNWATCHED), or a lane (a project dir or cwd holding
+    .work/lane.yaml). Both are captured; a Blueprint design run is not captured at all
+    (blueprint-capture.py's DESIGN_RUN)."""
+    if (env.get("CLAUDE_CODE_ENTRYPOINT") or "") in UNWATCHED:
+        return True
+    return any(d and os.path.isfile(os.path.join(d, ".work", "lane.yaml"))
+               for d in (env.get("CLAUDE_PROJECT_DIR") or "", text(payload, "cwd")))
+
+
 def send(env, payload):
     """The capture's one line for this wake."""
     try:
-        sys.dont_write_bytecode = True
-        loader = importlib.machinery.SourceFileLoader("blueprint_capture", os.path.join(HERE, "blueprint-capture.py"))
-        capture = importlib.util.module_from_spec(importlib.util.spec_from_loader("blueprint_capture", loader))
-        loader.exec_module(capture)
+        capture = capture_module()
         cwd = text(payload, "cwd")
         _, line = capture.capture(env, env.get("CLAUDE_PROJECT_DIR") or cwd or os.getcwd(), cwd,
                                   text(payload, "transcript_path"), text(payload, "session_id"))
@@ -92,8 +116,15 @@ def hook(env, raw):
     if env.get("BLUEPRINT_CAPTURE_FOREGROUND") == "1":
         run(env, kept)
     else:
-        subprocess.Popen([sys.executable, os.path.abspath(__file__), "run", kept], stdin=subprocess.DEVNULL,
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        worker = subprocess.Popen([sys.executable, os.path.abspath(__file__), "run", kept], stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        if payload.get("hook_event_name") == "Stop" and unwatched(env, payload):
+            # The run may be killed when it ends (fork CAH-1-F6): its Stop waits for the send,
+            # STOP_WAIT_S at most (under hooks.json's 60 s for Stop), and the worker goes on after.
+            try:
+                worker.wait(timeout=capture_module().PV4.seconds("BLUEPRINT_CAPTURE_STOP_WAIT_S", STOP_WAIT_S))
+            except subprocess.TimeoutExpired:
+                pass
 
 
 def main(argv, env):
