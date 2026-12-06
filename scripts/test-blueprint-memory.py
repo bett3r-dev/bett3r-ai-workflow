@@ -502,6 +502,17 @@ missing = [w for w in ("Blueprint memory for this prompt", "bpm-", "data", "neve
 check("the blueprint-pv4 skill says what the memory lines are, how to weigh and cite them, and how to turn memory off; hooks.json's description names the hook and BLUEPRINT_MEMORY=off",
       sec and not missing and "blueprint-memory.sh" in desc and "BLUEPRINT_MEMORY=off" in desc, "missing %s" % missing)
 
+# ---- fix round: state written whole, by any number of sessions at once -------------------
+
+with lock:
+    answer.clear(); answer.update(status=500)
+h = home("tmpname")
+os.makedirs(state(h, "memory", "status.json.new"))
+r, _ = run_hook(UPS, prompt_payload(shop, PROMPT, "s-tmpname"), environ(h, shop))
+st = status(h)
+check("status.json is written through a temporary file of its own: a stray status.json.new in the way does not stop it",
+      r.returncode == 0 and st.get("ok") is False and st.get("retry_at"), json.dumps(st))
+
 # ---- end of cases ------------------------------------------------------------------------
 
 server.shutdown()

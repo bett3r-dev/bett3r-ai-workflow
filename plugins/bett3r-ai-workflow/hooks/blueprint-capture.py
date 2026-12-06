@@ -406,14 +406,25 @@ def status_line(env, project, conversation):
 
 
 def write_json(path, obj):
-    """obj written to path whole or not at all; a failure is the next send's to repair."""
+    """obj written to path whole or not at all, through a temporary file of this write's
+    own in the same folder renamed over it, so writers at once (two sessions, two hooks)
+    never share one; a failure is the next send's to repair."""
+    tmp = None
     try:
         os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-        with open(path + ".new", "w", encoding="utf-8") as f:
+        tmp = "%s.%s.new" % (path, uuid.uuid4().hex)
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
             json.dump(obj, f)
-        os.replace(path + ".new", path)
+        os.replace(tmp, path)
+        tmp = None
     except OSError:
         pass
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
 def git_dir(env, project):
