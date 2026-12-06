@@ -4830,6 +4830,27 @@ if [ "$checks_ran" = 0 ]; then
   fail 'the blueprint-checks suite ran' "$(tail -n 20 "$TMP/checks.out")"
 fi
 
+# ── Memory in every prompt (hooks/blueprint-memory.sh, BP.123) ──
+#
+# Each prompt in an organisation repository is searched against Blueprint's memory
+# and the lines it finds reach Claude beside the prompt, as data between marks; the
+# hook is silent wherever it must be and fails open. Cases in
+# scripts/test-blueprint-memory.py, against a pv4 stub.
+
+printf '\nblueprint-memory (memory in every prompt, BP.123)\n'
+
+python3 "$ROOT/scripts/test-blueprint-memory.py" "$PLUGIN" "$TMP/memory" "$HOOK_SH" >"$TMP/memory.out" 2>&1
+memory_ran=0
+while IFS= read -r line; do
+  case $line in
+    "PASS "*) memory_ran=1; pass "${line#PASS }" ;;
+    "FAIL "*) memory_ran=1; fail "${line#FAIL }" ;;
+  esac
+done <"$TMP/memory.out"
+if [ "$memory_ran" = 0 ]; then
+  fail 'the blueprint-memory suite ran' "$(tail -n 20 "$TMP/memory.out")"
+fi
+
 printf '\n'
 if [ "$failed" -gt 0 ]; then
   printf '\033[31m✗ %d failed\033[0m, %d passed\n\n' "$failed" "$passed"

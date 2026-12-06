@@ -53,6 +53,16 @@
             "timeout": 5
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh",
+            "args": ["${CLAUDE_PLUGIN_ROOT}/hooks/blueprint-memory.sh", "prompt"],
+            "timeout": 20
+          }
+        ]
       }
     ],
     "PreToolUse": [
