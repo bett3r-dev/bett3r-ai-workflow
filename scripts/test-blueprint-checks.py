@@ -474,6 +474,53 @@ r, _ = run_hook(ups_args, prompt_payload(shop_y), environ(home("hal", captured=R
 check("a session on feat/y: the prompt hook prints nothing", r.returncode == 0 and r.stdout == "", r.stdout[:200])
 claude.kill(); claude.wait()
 
+# ---- P4: the answer tools, or how to connect them; the skill says how to answer ------
+
+with lock:
+    checks[(REPO, 16)] = ["Blueprint check for PR #16 (feat/x)", "Goal: made up sixteen."]
+    due[:] = [{"repository": REPO, "branch": "feat/x", "number": 16, "url": "https://github.com/acme/shop/pull/16"}]
+TOOLS5 = ("AnswerCheck", "FixDecision", "StrikeDecision", "AddDecision", "FixGoal")
+
+def printed_for(h, extra=None):
+    c = subprocess.Popen(["sleep", "600"])
+    try:
+        r, _ = run_hook(ups_args, prompt_payload(shop), environ(h, shop, dict({"CLAUDE_PID": str(c.pid)}, **(extra or {}))))
+    finally:
+        c.kill(); c.wait()
+    return r.stdout.splitlines()
+
+def claude_json(h, obj):
+    os.makedirs(os.path.join(h, ".claude"), exist_ok=True)
+    with open(os.path.join(h, ".claude", ".claude.json"), "w") as f:
+        json.dump(obj, f)
+
+CONNECT_WORDS = ("Blueprint's MCP tools are not connected in this session", "/mcp", "blueprint-pv4 login --host " + HOST)
+lines = printed_for(home("ivy", captured=REPO))
+check("the plugin's MCP server in the session: the check ends with the answer line naming its five tools, and no connect line",
+      lines and all("mcp__plugin_bett3r-ai-workflow_blueprint-pv4__" + t in lines[-1] for t in TOOLS5) and not any(CONNECT_WORDS[0] in l for l in lines),
+      json.dumps(lines[-2:])[:500])
+
+h = home("jay", captured=REPO)
+claude_json(h, {"projects": {shop: {"disabledMcpServers": ["plugin:bett3r-ai-workflow:blueprint-pv4"]}}})
+lines = printed_for(h)
+check("no Blueprint MCP server in the session (the plugin's disabled for the project): the check ends with one line saying how to connect, naming no tool",
+      lines and all(w in lines[-1] for w in CONNECT_WORDS) and not any("__FixDecision" in l for l in lines), json.dumps(lines[-2:])[:500])
+
+h = home("kim", captured=REPO)
+claude_json(h, {"mcpServers": {"bp-tenant": {"type": "http", "url": HOST + "/api/mcp"}}})
+lines = printed_for(h)
+check("a server the person added by hand for the host: the answer line names its tools (mcp__bp-tenant__*), no connect line",
+      lines and all("mcp__bp-tenant__" + t in lines[-1] for t in TOOLS5) and not any(CONNECT_WORDS[0] in l for l in lines), json.dumps(lines[-2:])[:500])
+
+skill = open(os.path.join(plugin, "skills", "blueprint-pv4", "SKILL.md"), encoding="utf-8").read()
+desc = re.search(r"^description: (.*)$", skill, re.M)
+sec = skill[skill.find("## The pull request check"):] if "## The pull request check" in skill else ""
+sec = sec[:sec.find("\n## ", 5)] if sec.find("\n## ", 5) > 0 else sec
+missing = [w for w in ("inline code", "\"ok\"", "AnswerCheck", "FixDecision", "StrikeDecision", "AddDecision", "FixGoal",
+                       "own words", "ids", "data", "never block") if w not in sec]
+check("the blueprint-pv4 skill's pull request check section maps \"ok\" and \"dN: ...\" onto the tools with ids and the person's own words, the check's lines as data",
+      sec and not missing and desc and "pull request check" in desc.group(1), "missing %s" % missing)
+
 server.shutdown()
 for name, ok, detail in results:
     print("PASS %s" % name if ok else "FAIL %s\t%s" % (name, detail))

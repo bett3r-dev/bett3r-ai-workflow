@@ -57,3 +57,13 @@ rejected: CLAUDE_CODE_SESSION_ID (a monitor keeps the id it started with across 
 kind: fork · decidedBy: agent on recommendation (C2: the developer never waits)
 rejected: ask captured-repositories at every prompt
 The capture keeps that answer in <state>/repositories/<repository>.json; every other repository costs the prompt a file read. Where it asks, the two reads share a 1.5 s bound. In an interactive session the live monitor's pid in the session record makes it ask nothing.
+
+
+## D12: "the MCP server is in the session" is read from configuration, not asked of Claude Code
+kind: fork · decidedBy: agent on recommendation
+rejected: always name the plugin's tools (a disabled server, or a hand-added one under another name, makes them wrong); ask Claude Code (no interface for a monitor to)
+Since BP.120 the plugin declares its own server, so "not installed" means disabled or replaced: a hand-added server for the host (the bridge's added_by_hand, its tools mcp__<name>__*), else the plugin's server unless disabledMcpServers names plugin:bett3r-ai-workflow:blueprint-pv4. The spelling of that list entry is from the docs (mcp.md "disabledMcpServers"), not measured.
+
+## D13: no new manifest field; the check's text lives in the script and the skill
+kind: fork · decidedBy: agent on recommendation
+The skill section maps "ok" and "dN: ..." onto the tools with ids and the person's words only; the monitor's answer line repeats the mapping, so a session that never loads the skill still answers right.

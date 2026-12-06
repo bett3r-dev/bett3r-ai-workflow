@@ -48,6 +48,7 @@ import subprocess
 import sys
 import time
 
+STARTED = time.monotonic()  # the prompt hook's bound counts from here, module loads included
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPORT_PATH = "/api/branch_overrides/report-pull-request-opened"
 LIFETIME_S = 60.0  # one report, every request in it included
@@ -375,8 +376,23 @@ class Checks:
         return "\n".join(out) + "\n"
 
     def tools(self):
-        """The prefix of Blueprint's MCP tool names in this session."""
-        return self.prefix if self.prefix is not None else PLUGIN_TOOLS
+        """The prefix of Blueprint's MCP tool names in this session, or "" when no Blueprint
+        MCP server is in it: a server the person added by hand for this host (any scope, any
+        name; the plugin's bridge then serves nothing, BP.120) is mcp__<name>__; else the
+        plugin's own blueprint-pv4 (.mcp.json), unless the project's disabledMcpServers
+        names it."""
+        if self.prefix is not None:
+            return self.prefix
+        self.prefix = ""
+        try:
+            by_hand = bridge_module().added_by_hand(self.env, self.project, self.host)
+        except Exception:
+            by_hand = ""
+        if by_hand:
+            self.prefix = "mcp__%s__" % by_hand
+        elif plugin_server() and not disabled(self.env, self.project):
+            self.prefix = PLUGIN_TOOLS
+        return self.prefix
 
     def show(self, timeout, out):
         """Prints each due check once, the whole block in one write (one notification)."""
@@ -391,8 +407,54 @@ class Checks:
         return checks is not None
 
 
-PLUGIN_TOOLS = "mcp__plugin_bett3r-ai-workflow_blueprint-pv4__"
-CONNECT = ""
+PLUGIN = os.path.dirname(HERE)
+SERVER = "blueprint-pv4"  # the plugin's .mcp.json server, bin/blueprint-mcp (BP.120)
+PLUGIN_NAME = "bett3r-ai-workflow"
+PLUGIN_TOOLS = "mcp__plugin_%s_%s__" % (PLUGIN_NAME, SERVER)
+# The one line where no Blueprint MCP server is in the session: the check still shows, and
+# the person learns how to answer it.
+CONNECT = ("Blueprint's MCP tools are not connected in this session, so the answer cannot be recorded here "
+           "yet. Tell the person: sign this laptop in with blueprint-pv4 login --host {host}, enable "
+           "plugin:" + PLUGIN_NAME + ":" + SERVER + " in /mcp, then answer the check; the "
+           "bett3r-ai-workflow:blueprint-pv4 skill has the rest.")
+
+
+def bridge_module():
+    """bin/blueprint-mcp as a module: its added_by_hand is the bridge's own test."""
+    sys.dont_write_bytecode = True
+    loader = importlib.machinery.SourceFileLoader("blueprint_mcp", os.path.join(PLUGIN, "bin", "blueprint-mcp"))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("blueprint_mcp", loader))
+    loader.exec_module(module)
+    return module
+
+
+def plugin_server():
+    """True when this plugin's .mcp.json declares the blueprint-pv4 server (BP.120)."""
+    try:
+        with open(os.path.join(PLUGIN, ".mcp.json"), encoding="utf-8") as f:
+            servers = json.load(f).get("mcpServers")
+    except (OSError, ValueError, AttributeError):
+        return False
+    return isinstance(servers, dict) and SERVER in servers
+
+
+def disabled(env, project):
+    """True when Claude Code's .claude.json ($CLAUDE_CONFIG_DIR's, else ~'s) lists the
+    plugin's server in disabledMcpServers, for the project or at the top."""
+    folder = env.get("CLAUDE_CONFIG_DIR") or env.get("HOME") or os.path.expanduser("~")
+    try:
+        with open(os.path.join(folder, ".claude.json"), encoding="utf-8") as f:
+            config = json.load(f)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(config, dict):
+        return False
+    projects = config.get("projects") if isinstance(config.get("projects"), dict) else {}
+    names = []
+    for scope in [config] + [projects.get(p) for p in sorted({project, os.path.realpath(project)})]:
+        listed = scope.get("disabledMcpServers") if isinstance(scope, dict) else None
+        names += [n for n in listed if isinstance(n, str)] if isinstance(listed, list) else []
+    return any(n == "plugin:%s:%s" % (PLUGIN_NAME, SERVER) for n in names)
 
 
 def stream(checks, on_push, read_s):
@@ -487,7 +549,8 @@ def prompt(env, raw):
     printed in this session, as the monitor prints them, and keeps them as printed. Asks
     nothing while this session's monitor is alive (its pid in the session's record), nor
     in a repository the capture has not learned is the organisation's (its local record);
-    otherwise one ChecksDue read and one PullRequestCheck read per check, PROMPT_S in all,
+    otherwise one ChecksDue read and one PullRequestCheck read per check, within PROMPT_S
+    of the script's start (its module loads, the git call and the reads all count),
     failing open."""
     payload = payload_of(raw)
     env = dict(env)
@@ -502,7 +565,7 @@ def prompt(env, raw):
     record = checks.capture.read_json(checks.capture.repository_path(env, checks.repository))
     if record.get("captured") is not True:
         return
-    checks.until = time.monotonic() + seconds(env, "BLUEPRINT_CHECKS_PROMPT_S", PROMPT_S)
+    checks.until = STARTED + seconds(env, "BLUEPRINT_CHECKS_PROMPT_S", PROMPT_S)
     try:
         checks.show(PROMPT_S, sys.stdout)
     except Exception:
