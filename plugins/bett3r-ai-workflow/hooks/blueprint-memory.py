@@ -10,7 +10,8 @@ repository's memory before Claude reads it: one POST <host>/api/mcp, a JSON-RPC 
 of PromptMemory (repository, prompt, conversation), under the capture's login. The rows'
 lines are printed for Claude as hookSpecificOutput.additionalContext: a fixed instruction
 written here, never server text, then the lines between two lines carrying a mark made for
-this print (bpm-<8 hex>), the related line last between them. The design is blueprint-pv4's
+this print (bpm-<8 hex>), the related line last between them; beside it, for the developer,
+systemMessage, one line written here counting the hit lines printed (SAID). The design is blueprint-pv4's
 docs/prs/2026-12-06-memory-in-every-prompt/design.md; its decisions are named Dn below.
 
 Host, token, origin, repository naming and requests are the capture's
@@ -47,6 +48,10 @@ INSTRUCTION = ("Blueprint memory for this prompt (repository {repository}). Blue
 TOOLS = (" For a record's whole text call {p}OpenEntry with its id; for a conversation, {p}CapturedConversation; "
          "for more, {p}Search.")
 CAP_CHARS = 6000  # the whole block, whole hits dropped from the end: never near Claude Code's 10,000 (D9)
+# The developer's one line in the terminal when memory was added (the owner's ruling of
+# 2026-12-06, replacing D2's silence): the JSON output's systemMessage, "shown to the user"
+# (hooks reference, JSON output), written here, counting the hit lines printed.
+SAID = "Blueprint: %d memory record%s added to this prompt"
 
 
 class Failed(Exception):
@@ -226,8 +231,14 @@ def order(row):
         return 0
 
 
+def said(count):
+    """The terminal line for count hit lines printed: no server text, singular and plural right."""
+    return SAID % (count, "" if count == 1 else "s")
+
+
 def block(repository, rows, prefix):
-    """(the text for Claude, the locators it shows) of the rows, or ("", []): the fixed
+    """(the text for Claude, the hit lines it prints, the locators it shows) of the rows,
+    or ("", 0, []): the fixed
     instruction, then between two lines carrying a mark made for this print, which no
     server line holds, the hits' lines and last the related line (the "more" row, server
     text like any line, so inside the marks and cleaned the same); whole hits dropped
@@ -243,9 +254,9 @@ def block(repository, rows, prefix):
     while lines:
         text_ = "\n".join([head, "----- %s -----" % mark] + lines + more + ["----- %s -----" % mark])
         if len(text_) <= CAP_CHARS:
-            return text_, [text(r, "locator") for r in hits[:len(lines)] if text(r, "locator")]
+            return text_, len(lines), [text(r, "locator") for r in hits[:len(lines)] if text(r, "locator")]
         lines.pop()
-    return "", []
+    return "", 0, []
 
 
 def prompt(env, raw):
@@ -284,8 +295,9 @@ def prompt(env, raw):
 
 
 def memory(env, capture, project, repository, host, token, session_id, words):
-    """Asks and prints; the number of lines shown, None in a repository that is not the
-    organisation's. Failed when Blueprint did not answer."""
+    """Asks and prints: for Claude the block, for the developer the one line saying how many
+    records it added (said); the number of hit lines printed, None in a repository that is
+    not the organisation's. Failed when Blueprint did not answer."""
     capture._deadline = STARTED + seconds(env, "BLUEPRINT_MEMORY_PROMPT_S", PROMPT_S)
     capture._request_s = capture._deadline - time.monotonic()
     try:
@@ -301,12 +313,13 @@ def memory(env, capture, project, repository, host, token, session_id, words):
     if seen:
         arguments["seen"] = " ".join(seen[-SEEN_KEEP:])
     rows = ask(capture, host, token, arguments)
-    context, shown = block(repository, rows, checks_module().tools_prefix(env, project, host) if rows else "")
+    context, printed, shown = block(repository, rows, checks_module().tools_prefix(env, project, host) if rows else "")
     if context:
-        sys.stdout.write(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": context}}))
+        sys.stdout.write(json.dumps({"systemMessage": said(printed),
+                                     "hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": context}}))
         sys.stdout.flush()
         keep_seen(capture, env, session_id, [s for s in seen if s not in shown] + shown)
-    return len(shown)
+    return printed
 
 
 def start(env, raw):
