@@ -50,6 +50,8 @@ OBJECTS = {}
 BODIES = []
 FAIL_AFTER = {}
 SECRET = "sk-test-0000"
+# conversation -> its transcript, touched (written now) when Blueprint is asked its progress.
+TOUCH = {}
 
 def log(entry):
     with lock:
@@ -78,6 +80,9 @@ class H(BaseHTTPRequestHandler):
             if failing["progress"]:
                 return self.reply(500, {"message": "made-up failure"})
             conv = q.get("conversation")
+            if conv in TOUCH:
+                # The transcript is written to again between the look and the send.
+                os.utime(TOUCH.pop(conv), None)
             if conv in progress:
                 return self.reply(200, progress[conv])
             with lock:
@@ -314,8 +319,12 @@ write(state(h, "places", "s-live.json"), {"transcript": paths["s-live"], "thread
 paths["s-ledger"] = transcript(h, "s-ledger", shop, ["main"])
 write(state(h, "backfill", "s-ledger.json"), {"conversation": "s-ledger"})
 paths["s-ledger-held"] = transcript(h, "s-ledger-held", shop, ["main"])
-write(state(h, "backfill", "s-ledger-held.json"), {"conversation": "s-ledger-held"})
+write(state(h, "backfill", "s-ledger-held.json"), {"conversation": "s-ledger-held", "fresh": True})
 progress["s-ledger-held"] = [{"thread": "", "last": "s-ledger-held-a0"}]
+# A ledger that does not say Blueprint held nothing when it started: Blueprint's rows win.
+paths["s-ledger-stale"] = transcript(h, "s-ledger-stale", shop, ["main"])
+write(state(h, "backfill", "s-ledger-stale.json"), {"conversation": "s-ledger-stale"})
+progress["s-ledger-stale"] = [{"thread": "", "last": "s-ledger-stale-a0"}]
 paths["s-erased-here"] = transcript(h, "s-erased-here", shop, ["main"])
 write(state(h, "places", "s-erased-here.json"), {"transcript": paths["s-erased-here"], "threads": {}, "erased": True})
 paths["s-held"] = transcript(h, "s-held", shop, ["main"])
@@ -365,13 +374,13 @@ want_states = {
     "s-feat": "to send", "s-main": "to send", "s-mixed": "to send", "s1": "to send", "s2": "to send", "s3": "to send",
     "s-head": "to send", "s-head-lost": "to send", "s-nofield": "to send", "s-first-cwd": "folder gone",
     "s-live": "captured live", "s-ledger": "backfilling", "s-ledger-held": "backfilling",
-    "s-erased-here": "erased", "s-held": "captured live", "s-erased": "erased", "s-open": "still open",
+    "s-erased-here": "erased", "s-held": "held by Blueprint", "s-ledger-stale": "held by Blueprint", "s-erased": "erased", "s-open": "still open",
     "s-other": "not the organisation's", "s-gone": "folder gone", "s-plain": "no repository",
     "s-noorigin": "no repository", "s-design": "design run",
 }
 wrong = {c: (field(c, "state"), s) for c, s in want_states.items() if field(c, "state") != s}
-check("each session's state: to send, captured live (a saved place, or Blueprint holds it and no ledger), backfilling "
-      "(a ledger), erased (here or in Blueprint), still open, not the organisation's, folder gone, no repository, design run",
+check("each session's state: to send, captured live (a saved place), held by Blueprint (it holds lines and no ledger "
+      "says it held none when the backfill started), backfilling (a ledger), erased (here or in Blueprint), still open, not the organisation's, folder gone, no repository, design run",
       not wrong, json.dumps(wrong))
 
 check("repository from the first line's cwd through origin; none for a gone folder, a plain one, a clone with no origin",
@@ -432,7 +441,7 @@ check("the text look: its first line says nothing is sent, then the repository a
 check("the text look: sessions on no branch have a row of their own, to send on no branch",
       re.search(r"\(no branch\)\s+3 sessions\s+[0-9.]+ MB\s+to send, on no branch$", row("(no branch)")), out[-1500:])
 check("the text look: what is not sent is counted, and the total to send",
-      re.search(r"2 sessions captured live", out) and re.search(r"2 erased", out)
+      re.search(r"1 session captured live, 2 held by Blueprint", out) and re.search(r"2 erased", out)
       and re.search(r"Not sent: .*2 sessions in folders that are gone", out) and "1 not the organisation's" in out
       and "1 still open" in out and "2 in folders with no repository" in out and "1 design run" in out
       and re.search(r"^To send: 11 sessions \(2 resume a backfill\), [0-9.]+ MB\.", out, re.M), out[-1500:])
@@ -659,6 +668,72 @@ peak = subprocess.run([sys.executable, "-c", probe, "sh", LAUNCHER, "--json"], c
 peak_mb = float(peak or 0) / 1024
 check("a %.0f MB session is looked at in bounded memory (peak under 100 MB)" % mb_file,
       0 < peak_mb < 100, "peak %.0f MB" % peak_mb)
+
+# ---- the send's own defects (a P2 verifier's and an integration run's findings) --------------
+
+h5 = home("fixround")
+with lock:
+    reqs.clear()
+NOW = time.time()
+# 1. A leftover ledger and a transcript written seconds ago: still open, never sent.
+transcript(h5, "f-open", shop, ["main"], mtime=NOW)
+write(state(h5, "backfill", "f-open.json"), {"conversation": "f-open", "done": False, "fresh": True})
+# 1b. Old at the look, written to between the look and the send: send_one checks again.
+TOUCH["f-touched"] = transcript(h5, "f-touched", shop, ["main"])
+# 2. A leftover ledger that does not say Blueprint held nothing, and Blueprint holds lines.
+transcript(h5, "f-stale", shop, ["main", "main"])
+write(state(h5, "backfill", "f-stale.json"), {"conversation": "f-stale", "done": False})
+progress["f-stale"] = [{"thread": "", "last": "f-stale-a0"}]
+# 2b. A run whose every capture fails (Blueprint down): it must leave no ledger.
+transcript(h5, "f-down", shop, ["main", "main"])
+FAIL_AFTER["f-down"] = 0
+r = run(h5, "--send", "--session", "f-open", "--session", "f-touched", "--session", "f-stale", "--session", "f-down")
+FAIL_AFTER.clear()
+sent5 = {b["conversation"] for b in captures()}
+check("a leftover ledger does not send a transcript that is still open; the look says still open",
+      "f-open" not in sent5 and re.search(r"^skipped f-open: still open$", r.stdout, re.M), r.stdout[-1200:])
+check("a transcript written between the look and the send is not sent: the send checks its age again under the lock",
+      "f-touched" not in sent5 and re.search(r"^skipped f-touched .*still open", r.stdout, re.M), r.stdout[-1200:])
+check("a leftover ledger that does not say Blueprint held nothing does not outrank Blueprint's lines: held by Blueprint, not sent",
+      "f-stale" not in sent5 and re.search(r"^skipped f-stale: held by Blueprint$", r.stdout, re.M), r.stdout[-1200:])
+check("a run with no capture accepted leaves no ledger",
+      re.search(r"^failed f-down ", r.stdout, re.M) and not os.path.exists(state(h5, "backfill", "f-down.json")),
+      r.stdout[-1200:] + json.dumps(C_read(state(h5, "backfill", "f-down.json"))))
+progress["f-down"] = [{"thread": "", "last": "f-down-a0"}]
+r = run(h5, "--json")
+check("after that failed run, a session Blueprint now holds live is held by Blueprint, never backfilling",
+      records(r).get("f-down", {}).get("state") == "held by Blueprint", json.dumps(records(r).get("f-down")))
+
+# 3. Backfilled whole, then resumed while logged out: the new lines are listed and sent.
+pg = transcript(h5, "f-grew", shop, ["main"])
+r = run(h5, "--send", "--session", "f-grew")
+done_first = C_read(state(h5, "backfill", "f-grew.json")).get("done")
+with open(pg, "a", encoding="utf-8") as f:
+    f.write(json.dumps(user("f-grew", 7, shop, "main", 40)) + "\n")
+os.utime(pg, (OLD + 60, OLD + 60))
+st_grew = records(run(h5, "--json")).get("f-grew", {}).get("state")
+r = run(h5, "--send", "--session", "f-grew")
+check("a backfilled session with lines added after it is backfilling again, and --send sends only those lines",
+      done_first is True and st_grew == "backfilling" and LAST.get(("f-grew", "")) == "f-grew-u7"
+      and [b.get("after") for b in captures() if b["conversation"] == "f-grew"][-1] == "f-grew-a0"
+      and C_read(state(h5, "backfill", "f-grew.json")).get("done") is True,
+      "done=%s state=%s last=%s %s" % (done_first, st_grew, LAST.get(("f-grew", "")), r.stdout[-600:]))
+st_after = records(run(h5, "--json")).get("f-grew", {}).get("state")
+check("once those lines are sent the session is backfilled again", st_after == "backfilled", str(st_after))
+
+# 4. Every session placed by this machine: Blueprint is not asked, and no "Not signed in" line.
+h6 = home("placed")
+p6 = transcript(h6, "f-placed", shop, ["main"])
+write(state(h6, "places", "f-placed.json"), {"transcript": p6, "threads": {}})
+r = run(h6)
+check("with a login and every session placed here, the look does not say it is not signed in",
+      r.returncode == 0 and "Not signed in" not in r.stdout and "captured live" in r.stdout, r.stdout[-800:])
+h7 = home("placed-nologin", token=None)
+shutil.copytree(projects(h6), projects(h7))
+shutil.copytree(state(h6, "places"), state(h7, "places"))
+r = run(h7)
+check("with no login and every session placed here, the look still says it is not signed in",
+      "Not signed in" in r.stdout, r.stdout[-800:])
 
 # ---- end of cases ------------------------------------------------------------------------
 

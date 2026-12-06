@@ -17,7 +17,7 @@ Empty sends, once the person says so, every session the look marked "to send". `
 blueprint-backfill
 ```
 
-Show its output to the person whole, as it printed it: each repository with a row per branch (sessions, subagents, size, state), what is not sent and why (folder gone, no repository, not the organisation's, still open, captured live, already backfilled, erased), and the total to send. If she wants the session ids, run `blueprint-backfill --json` and show them. Then say, in your own words:
+Show its output to the person whole, as it printed it: each repository with a row per branch (sessions, subagents, size, state), what is not sent and why (folder gone, no repository, not the organisation's, still open, captured live, held by Blueprint, already backfilled, erased), and the total to send. If she wants the session ids, run `blueprint-backfill --json` and show them. Then say, in your own words:
 
 - Nothing has been sent. Sending stores, masks and indexes these conversations in Blueprint's memory, readable by everybody in the organisation.
 - Backfilled branches are not read by the reader and not tracked: a branch is read only when new live work reaches it (a new conversation on it, or its pull request), and that read covers the backfilled text too. A session on no branch is stored under its repository and never read.

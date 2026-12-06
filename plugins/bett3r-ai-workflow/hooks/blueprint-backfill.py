@@ -30,12 +30,16 @@ Its state (D11), the first that holds:
   folder gone             its first line's folder is no longer there (a ledger too, D5)
   no repository           that folder is no git work tree, or has no origin
   captured live           the hook has a saved place of it (<state>/places/; it beats a
-                          ledger: --send keeps its places in the ledger), or Blueprint
-                          holds lines of it and no backfill started it
-  backfilled              a backfill sent it whole: its ledger says done
-  backfilling             a backfill started it: <state>/backfill/<conversation>.json
+                          ledger: --send keeps its places in the ledger)
+  held by Blueprint       Blueprint holds lines of it (CaptureProgress, which does not say
+                          who captured them) and no ledger says Blueprint held nothing of
+                          it when its backfill started (fresh)
+  backfilled              a backfill sent it whole: its ledger says done, and no file of it
+                          holds a line past what the backfill read (unsent)
   not the organisation's  Blueprint's CapturedRepositories does not list its repository
-  still open              its transcript was written in the last OPEN_S seconds
+  still open              its transcript was written in the last OPEN_S seconds (a
+                          ledger notwithstanding; --send checks it again under the lock)
+  backfilling             a backfill started it: <state>/backfill/<conversation>.json
   unreadable              its transcript cannot be read
   to send                 the rest; on no branch when no line of it names one (OQ-331)
 
@@ -52,9 +56,9 @@ taking each line's branch from branch_of(entry, record["inherited"]).
 --send (design "Key flow", D11, D12) sends the sessions to send or backfilling (SENDABLE),
 only those --session names when it is given, oldest first, a session's /clear predecessor
 before it, one at a time, each under the conversation's lock the hook takes. Before a
-session is sent its ledger is written ({conversation, started_at, repository, done:
-false}, the places the send keeps beside them); once every thread is sent through its
-last line, done is true. Each goes through the capture's own path (send_conversation:
+session's first capture or skip is accepted its ledger is written ({conversation,
+started_at, repository, fresh, done: false}, the places the send keeps beside them); once
+every thread is sent through its last line, done is true, with each file's size. Each goes through the capture's own path (send_conversation:
 the organisation check, CaptureProgress, the secret check and masking, the upload, the
 per-thread capture and skip, a refusal asking once where the thread stands, the /clear
 link on the first capture) with a Backfill as its Target's backfill: every capture and
@@ -270,6 +274,7 @@ def look_at(env, path, now):
             continue
         sizes.append(st.st_size)
         mtimes.append(st.st_mtime)
+    record_open = bool(mtimes) and now - max(mtimes) < OPEN_S
     follows = ""
     if main["froms"]:
         lin = C.lineage(env, path, conversation)
@@ -280,7 +285,7 @@ def look_at(env, path, now):
         "first_at": min(firsts)[1] if firsts else "", "last_at": max(lasts)[1] if lasts else "",
         "follows": follows, "lines": sum(p["lines"] for p in parts),
         "transcript": path, "threads": subs, "inherited": inherited, "branch": last_named,
-        "open": bool(mtimes) and now - max(mtimes) < OPEN_S, "checked": False,
+        "open": record_open, "checked": False,
     }
     record["state"] = local_state(env, record)
     return record
@@ -319,11 +324,44 @@ def local_state(env, record):
     if places:
         return "captured live"
     if os.path.isfile(ledger_path(env, conversation)):
-        if C.read_json(ledger_path(env, conversation)).get("done") is True:
+        ledger = C.read_json(ledger_path(env, conversation))
+        if ledger.get("done") is True and not unsent(record, ledger):
             return "backfilled"
         record["ledger"] = True
+        # Trusted over Blueprint's rows only when it says Blueprint held nothing of the
+        # session when the backfill started (the rows are then the backfill's own).
+        record["fresh"] = ledger.get("fresh") is True
         return ""
     return ""
+
+
+def is_open(transcript, now):
+    """True when the transcript or a subagent's file beside it was written in the last OPEN_S."""
+    mtimes = []
+    for p in [transcript] + [p for _, _, p in C.threads(transcript)]:
+        try:
+            mtimes.append(os.stat(p).st_mtime)
+        except OSError:
+            continue
+    return bool(mtimes) and now - max(mtimes) < OPEN_S
+
+
+def unsent(record, ledger):
+    """True when a file of the session holds a line with a uuid past what the backfill read
+    (C.unsent_after): each thread from its place's "read" (else its "end"), a thread with no
+    place from the size the ledger kept of it at done, a thread the ledger never saw from 0."""
+    saved = ledger.get("places", {}).get("threads", {}) if isinstance(ledger.get("places"), dict) else {}
+    saved = saved if isinstance(saved, dict) else {}
+    sizes = ledger.get("sizes") if isinstance(ledger.get("sizes"), dict) else {}
+    for thread, path in [("", record["transcript"])] + [(t, p) for t, _, p in record["threads"]]:
+        place = saved.get(thread) if isinstance(saved.get(thread), dict) else {}
+        offset = next((v for v in (place.get("read"), place.get("end"), sizes.get(thread)) if isinstance(v, int)), 0)
+        try:
+            if C.unsent_after(path, offset):
+                return True
+        except OSError:
+            continue
+    return False
 
 
 # ---- what Blueprint says ----------------------------------------------------------
@@ -396,6 +434,7 @@ def check(blueprint, record):
     if record["state"]:
         return
     ledger = record.get("ledger") is True
+    trusted = ledger and record.get("fresh") is True
     host, token = blueprint.login(record["folder"]) if record["repository"] else ("", "")
     if host:
         ours = blueprint.organisations(host, token, record["repository"])
@@ -407,13 +446,16 @@ def check(blueprint, record):
         if stand == "erased":
             record["state"] = "erased"
             return
-        if stand and not ledger:
-            record["state"] = "captured live"
+        record["held"] = bool(stand)
+        if stand and not trusted:
+            # Blueprint holds lines of it and no backfill that found it empty started it:
+            # captured live elsewhere, or a backfill whose ledger is gone (it does not say who).
+            record["state"] = "held by Blueprint"
             return
-    if ledger:
-        record["state"] = "backfilling"
-    elif record["open"]:
+    if record["open"]:
         record["state"] = "still open"
+    elif ledger:
+        record["state"] = "backfilling"
     else:
         record["state"] = "to send"
 
@@ -427,6 +469,11 @@ def sessions(env, blueprint=None):
     out = [r for r in (look_at(env, p, now) for p in transcripts(env)) if r]
     for record in out:
         check(blueprint, record)
+    if not blueprint.signed_in:
+        # Every session placed here asks Blueprint nothing: whether there is a login is
+        # still this machine's to say (no request is made).
+        for folder in [""] + sorted({r["folder"] for r in out if r["repository"]}):
+            blueprint.login(folder)
     out.sort(key=lambda r: (C.epoch(r["first_at"]) or 0, r["conversation"]))
     return out, blueprint
 
@@ -446,7 +493,7 @@ def look(records, blueprint, env):
     out = ['blueprint-backfill: what this machine holds (nothing sent; --send sends the sessions marked "to send")']
     by_repo = {}
     for r in records:
-        if r["repository"] and r["state"] in SENDABLE + ("captured live", "backfilled", "erased"):
+        if r["repository"] and r["state"] in SENDABLE + ("captured live", "held by Blueprint", "backfilled", "erased"):
             by_repo.setdefault(r["repository"], []).append(r)
     for repository in sorted(by_repo):
         out.append(repository)
@@ -465,11 +512,14 @@ def look(records, blueprint, env):
                                                           plural(subs, "subagent") if subs else "",
                                                           mb(sum(r["bytes"] for r in group)), said))
         live = sum(r["state"] == "captured live" for r in by_repo[repository])
+        theirs = sum(r["state"] == "held by Blueprint" for r in by_repo[repository])
         erased = sum(r["state"] == "erased" for r in by_repo[repository])
         done = sum(r["state"] == "backfilled" for r in by_repo[repository])
-        held = [s for s in (plural(live, "session") + " captured live" if live else "",
-                            "%d backfilled" % done if done else "",
-                            "%d erased" % erased if erased else "") if s]
+        held = []
+        for n, what in ((live, "captured live"), (theirs, "held by Blueprint"), (done, "backfilled"), (erased, "erased")):
+            if n:
+                lead = plural(n, "session") if not held and what in ("captured live", "held by Blueprint") else str(n)
+                held.append("%s %s" % (lead, what))
         if held:
             out.append("  " + ", ".join(held))
     parts = []
@@ -507,10 +557,14 @@ class Backfill:
     def __init__(self, env, record):
         self.path = ledger_path(env, record["conversation"])
         self.inherited = record["inherited"]
+        self.transcript = record["transcript"]
         kept = C.read_json(self.path)
+        # fresh: Blueprint held nothing of the session when this backfill started, so the
+        # rows it holds later are this backfill's own (check trusts the ledger over them).
+        fresh = kept.get("fresh") is True or (record["checked"] and not record.get("held"))
         self.data = {"conversation": record["conversation"], "repository": record["repository"],
                      "started_at": kept.get("started_at") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                     "done": False}
+                     "fresh": fresh, "done": False}
         places = kept.get("places")
         self.places = places if isinstance(places, dict) and isinstance(places.get("threads", {}), dict) else {}
         self.data["places"] = self.places
@@ -519,8 +573,12 @@ class Backfill:
         return branch_of(entry, self.inherited)
 
     def save(self, places):
+        """Kept in the ledger once Blueprint has accepted a capture or skip of the session
+        (a thread has a place) or the ledger is already there: a run that sent nothing
+        leaves no ledger."""
         self.places = self.data["places"] = places
-        self.write()
+        if places.get("threads") or os.path.isfile(self.path):
+            self.write()
 
     def write(self):
         C.write_json(self.path, self.data)
@@ -528,6 +586,14 @@ class Backfill:
             raise OSError("could not write %s" % self.path)
 
     def finish(self):
+        # What was read of each file, for a thread with no place (unsent: lines added later).
+        sizes = {}
+        for thread, path in [("", self.transcript)] + [(t, p) for t, _, p in C.threads(self.transcript)]:
+            try:
+                sizes[thread] = os.path.getsize(path)
+            except OSError:
+                continue
+        self.data["sizes"] = sizes
         self.data["done"] = True
         self.data["done_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         self.write()
@@ -535,8 +601,8 @@ class Backfill:
 
 def send_one(env, record):
     """(C.SENT, C.FAILED or C.SKIPPED, one line): one session sent through the capture's path,
-    under the conversation's lock, its ledger written first and marked done once every
-    thread is sent through its last line."""
+    under the conversation's lock, its ledger written once Blueprint accepts its first capture
+    or skip and marked done once every thread is sent through its last line."""
     conversation = record["conversation"]
     try:
         lock = C.lock_file(env, conversation)
@@ -552,15 +618,19 @@ def send_one(env, record):
         # The hook may have started it since the look (a session resumed meanwhile): it is the hook's.
         if C.load_places(env, conversation):
             return C.SKIPPED, "captured live (the hook started it); not sent"
-        if record["state"] == "to send" and not record["checked"]:
+        # Written to since the look (resumed meanwhile): still open, D11.
+        if is_open(record["transcript"], time.time()):
+            return C.SKIPPED, "still open (written in the last %d minutes); not sent" % (OPEN_S // 60)
+        if not record["checked"] and not (record.get("ledger") and record.get("fresh")):
             return C.FAILED, "what Blueprint holds of it could not be checked; nothing was sent"
         backfill = Backfill(env, record)
-        try:
-            backfill.write()
-        except OSError as e:
-            return C.FAILED, "%s; nothing was sent" % e.args[0]
         report = {"repository": "", "diverged": {}, "captured": None, "masked": 0}
-        code, line = C.send_conversation(env, record["folder"], record["transcript"], conversation, report, backfill)
+        try:
+            code, line = C.send_conversation(env, record["folder"], record["transcript"], conversation, report, backfill)
+        except OSError as e:
+            # The ledger could not be written (Backfill.write): what Blueprint accepted stays,
+            # and the next run resumes where it stands.
+            return C.FAILED, "%s; the rest was not sent" % e.args[0]
         if code == C.SENT:
             try:
                 backfill.finish()
