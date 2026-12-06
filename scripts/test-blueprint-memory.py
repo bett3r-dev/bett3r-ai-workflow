@@ -233,6 +233,60 @@ check("the stub logged one POST /api/mcp, the contract's tools/call of PromptMem
       and not any(isinstance(q.get("body"), dict) and q["body"].get("method") == "initialize" for q in reqs[before:]),
       json.dumps(reqs[before:])[:800])
 
+# ---- P2: silent where it must be: nothing sent, nothing printed ------------------------
+
+def silent(name, payload, env, project_sent=False):
+    """The hook exits 0 and prints nothing; with project_sent False no request at all."""
+    before = len(reqs)
+    r, _ = run_hook(UPS, payload, env)
+    with lock:
+        made = reqs[before:]
+    ok = r.returncode == 0 and r.stdout == "" and (not made if not project_sent else True)
+    check(name, ok, "exit %s out %r requests %s" % (r.returncode, r.stdout[:200], json.dumps(made)[:400]))
+    return made
+
+with lock:
+    answer.clear(); answer["rows"] = TWO
+silent("BLUEPRINT_MEMORY=off: no request at all, nothing printed", prompt_payload(shop, PROMPT, "s-off"),
+       environ(home("bo"), shop, {"BLUEPRINT_MEMORY": "off"}))
+silent("a subagent's or teammate's prompt (agent_id in the input): no request at all, nothing printed",
+       prompt_payload(shop, PROMPT, "s-agent", {"agent_id": "a-made-up", "agent_type": "Explore"}), environ(home("cy"), shop))
+design = repo(os.path.join("shop.blueprint-worktrees", "made-up-session"))
+silent("a Blueprint design worktree (.blueprint-worktrees/<id>): no request at all, nothing printed",
+       prompt_payload(design, PROMPT, "s-design"), environ(home("di"), design))
+bare = repo("bare", origin=None)
+silent("a checkout with no origin remote: no request at all, nothing printed", prompt_payload(bare, PROMPT, "s-bare"), environ(home("ed"), bare))
+silent("no Blueprint login on this laptop (no host): no request at all, nothing printed",
+       prompt_payload(shop, PROMPT, "s-nohost"), environ(home("flo", token=None), shop))
+silent("a host but no token for it: no request at all, nothing printed",
+       prompt_payload(shop, PROMPT, "s-notoken"), environ(home("gil", token=None), shop, {"BLUEPRINT_HOST_URL": HOST}))
+other = repo("other", origin="git@github.com:someone/personal.git")
+made = silent("a repository CapturedRepositories does not list: nothing printed", prompt_payload(other, PROMPT, "s-personal"),
+              environ(home("hu"), other), project_sent=True)
+check("a repository CapturedRepositories does not list: the stub logged the organisation question and no request carrying the prompt (C5)",
+      [q["path"] for q in made] == ["/api/conversations/captured-repositories"] and PROMPT not in json.dumps(made), json.dumps(made)[:400])
+
+nopy = os.path.join(work, "bin-no-python")
+os.makedirs(nopy, exist_ok=True)
+for tool in (hook_sh, "dirname"):
+    found = shutil.which(tool)
+    if found and not os.path.exists(os.path.join(nopy, os.path.basename(found))):
+        os.symlink(found, os.path.join(nopy, os.path.basename(found)))
+silent("no python3 on PATH: the .sh alone exits 0, no request, nothing printed", prompt_payload(shop, PROMPT, "s-nopy"),
+       environ(home("io"), shop, {"PATH": nopy}))
+
+with lock:
+    answer.clear(); answer["rows"] = []
+made = silent("an empty answer list: nothing printed", prompt_payload(shop, PROMPT, "s-empty"), environ(home("jo"), shop), project_sent=True)
+check("an empty answer list: PromptMemory was asked once", len([q for q in made if q["path"] == "/api/mcp"]) == 1, json.dumps(made)[:300])
+
+with lock:
+    answer.clear(); answer["rows"] = TWO
+before = len(reqs)
+r, _ = run_hook(UPS, prompt_payload(shop, PROMPT, "s-capoff"), environ(home("ki"), shop, {"BLUEPRINT_CAPTURE": "off"}))
+check("BLUEPRINT_CAPTURE=off alone still gets memory (D1): the lines are printed", r.returncode == 0 and "[1] " + L1 in (context_of(r) or ""),
+      "out %r" % r.stdout[:300])
+
 # ---- end of cases ------------------------------------------------------------------------
 
 server.shutdown()

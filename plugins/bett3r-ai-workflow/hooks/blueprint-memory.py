@@ -19,11 +19,13 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
 import sys
 import time
 
 STARTED = time.monotonic()  # the deadline counts from here, module loads included (D14)
 HERE = os.path.dirname(os.path.abspath(__file__))
+DESIGN_RUN = re.compile(r"\.blueprint-worktrees/.")
 MCP_PATH = "/api/mcp"
 TOOL = "PromptMemory"
 PROMPT_S = 15.0  # every step counted; hooks.json's timeout is 20 s (D14)
@@ -67,6 +69,16 @@ def seconds(env, name, default):
     except ValueError:
         return default
     return value if value > 0 else default
+
+
+def off(env):
+    """The person's own switch (D1): BLUEPRINT_MEMORY=off. BLUEPRINT_CAPTURE=off does not
+    turn memory off."""
+    return (env.get("BLUEPRINT_MEMORY") or "").strip().lower() == "off"
+
+
+def design_run(path):
+    return bool(DESIGN_RUN.search(path.replace(os.sep, "/") + "/"))
 
 
 def one_line(line):
@@ -116,20 +128,38 @@ def block(repository, rows):
 
 
 def prompt(env, raw):
-    """UserPromptSubmit: prints Blueprint's memory for the prompt, or nothing."""
+    """UserPromptSubmit: prints Blueprint's memory for the prompt, or nothing.
+    The gates of D16, in order, each silent: the switch, a subagent's or teammate's
+    prompt (agent_id), a Blueprint design worktree, a checkout with no origin, no host or
+    no token, a repository that is not the organisation's (the capture's question, asked
+    once a session and kept, D18). The prompt is sent only after the last gate."""
+    if off(env):
+        return
     payload = payload_of(raw)
     words = text(payload, "prompt")
     session_id = text(payload, "session_id")
+    if payload.get("agent_id") or not words.strip():
+        return
     project = text(payload, "cwd") or env.get("CLAUDE_PROJECT_DIR") or os.getcwd()
+    if design_run(project):
+        return  # a design run has its own memory flow (D24)
     capture = capture_module()
     remote = capture.origin(project)
     repository = capture.repository_of(remote) if remote else ""
     host = capture.target(env, project)[0] if repository else ""
     token = capture.token_of(env, host) if host else ""
-    if not token or not words.strip():
+    if not token:
         return
     capture._deadline = STARTED + seconds(env, "BLUEPRINT_MEMORY_PROMPT_S", PROMPT_S)
     capture._request_s = capture._deadline - time.monotonic()
+    try:
+        ours = capture.organisations(env, host, token, session_id or "memory", repository)
+    except capture.Unreachable as e:
+        raise Failed("Blueprint is unreachable at %s (%s)" % (host, e.args[0]))
+    if isinstance(ours, str):
+        raise Failed(ours)
+    if not ours:
+        return  # a personal project: its prompt never leaves the laptop (R6, C5)
     rows = ask(capture, host, token, {"repository": repository, "prompt": words[:PROMPT_CHARS], "conversation": session_id})
     context, _ = block(repository, rows)
     if context:
