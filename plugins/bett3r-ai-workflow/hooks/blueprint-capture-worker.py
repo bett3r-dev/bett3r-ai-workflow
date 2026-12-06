@@ -150,7 +150,8 @@ def session_start(env, payload):
             # repository, a masked secret), read from local files, no request made: the
             # session's only output.
             cwd = text(payload, "cwd")
-            lines, keep = capture.notices(env, env.get("CLAUDE_PROJECT_DIR") or cwd or os.getcwd(), cwd)
+            lines, keep = capture.notices(env, env.get("CLAUDE_PROJECT_DIR") or cwd or os.getcwd(), cwd,
+                                          text(payload, "session_id"))
             found.append(lines)
             done.set()
             if printed.wait(START_S):

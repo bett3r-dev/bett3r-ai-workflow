@@ -144,6 +144,10 @@ class Unreachable(Exception):
     pass
 
 
+class TimedOut(Unreachable):
+    """Unreachable because no answer came in time (the request's bound or the deadline)."""
+
+
 class Erased(Exception):
     """Blueprint says the conversation is erased (CaptureProgress's erased)."""
 
@@ -306,12 +310,44 @@ def trouble(record, now):
     return ""
 
 
-def notices(env, project, cwd=""):
+MEMORY_FAILING_S = 600  # SessionStart says memory is failing once it has failed this long (BP.123 D21)
+# The failures hooks/blueprint-memory.py names in status.json's outcome, the plugin's own
+# words: only these reach Claude's context, never text a server wrote.
+MEMORY_OUTCOME = re.compile(r"(not reached|timed out|not signed in|answered an error|refused the search|"
+                            r"unreadable answer|refused: HTTP [0-9]{3})\Z")
+
+
+def memory_trouble(env, now):
+    """The line saying the prompt hook's memory (hooks/blueprint-memory.py) has failed for
+    MEMORY_FAILING_S, from its <state>/memory/status.json, with the failing_since that
+    identifies the failure, else ("", "")."""
+    if (env.get("BLUEPRINT_MEMORY") or "").strip().lower() == "off":
+        return "", ""
+    status = read_json(os.path.join(state_dir(env), "memory", "status.json"))
+    since = status.get("failing_since")
+    if status.get("ok") is not False or not isinstance(since, str):
+        return "", ""
+    try:
+        if now - calendar.timegm(time.strptime(since, "%Y-%m-%dT%H:%M:%SZ")) < MEMORY_FAILING_S:
+            return "", ""
+    except ValueError:
+        return "", ""
+    outcome = status.get("outcome")
+    outcome = outcome if isinstance(outcome, str) and MEMORY_OUTCOME.match(outcome) else "failed"
+    return ("memory has not been reached since %s (%s): Claude works without it; BLUEPRINT_MEMORY=off turns it off"
+            % (status.get("last_success") or since, outcome), since)
+
+
+def notices(env, project, cwd="", session_id=""):
     """(SessionStart's lines, keep) (design "The hook (plugin)"; user story 8, fork
     CAH-1-F1), read from the repository's record, no request made: one when capture is
     failing or hours behind; one, once per repository, once a send learned Blueprint
     captures it, saying its conversations go to Blueprint and how to turn that off; one
-    when secrets were masked since the last one said so. keep() writes what they told to
+    when secrets were masked since the last one said so; one, once per session and
+    failure, when memory in every prompt has failed for MEMORY_FAILING_S (memory_trouble,
+    its mark in <state>/memory/told/<session>.json, a file of its own: the session's seen
+    set, which the memory hook empties at a compaction, is never read or written here).
+    keep() writes what they told to
     <state>/notices/<repository>.json; the caller calls it once the lines are printed
     (blueprint-capture-worker.py's session_start), so a line never printed is said later."""
     nothing = ([], lambda: None)
@@ -336,10 +372,18 @@ def notices(env, project, cwd=""):
         out.append("capture masked %d secret%s in %s's conversations since this was last said; /blueprint-send shows "
                    "the status" % (masked - said, "" if masked - said == 1 else "s", repository))
         told["masked"] = masked
+    memory, since = memory_trouble(env, time.time()) if record.get("captured") is True and session_id else ("", "")
+    told_memory = os.path.join(state_dir(env), "memory", "told", slug(session_id or "unknown") + ".json")
+    if memory and read_json(told_memory).get("told") != since:
+        out.append(memory)
+    else:
+        memory = ""
 
     def keep():
-        if len(out) > bool(bad):
+        if len(out) > bool(bad) + bool(memory):
             write_json(told_path, told)
+        if memory:
+            write_json(told_memory, {"told": since})
     return ["Blueprint: " + line for line in out], keep
 
 
@@ -371,14 +415,25 @@ def status_line(env, project, conversation):
 
 
 def write_json(path, obj):
-    """obj written to path whole or not at all; a failure is the next send's to repair."""
+    """obj written to path whole or not at all, through a temporary file of this write's
+    own in the same folder renamed over it, so writers at once (two sessions, two hooks)
+    never share one; a failure is the next send's to repair."""
+    tmp = None
     try:
         os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-        with open(path + ".new", "w", encoding="utf-8") as f:
+        tmp = "%s.%s.new" % (path, uuid.uuid4().hex)
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
             json.dump(obj, f)
-        os.replace(path + ".new", path)
+        os.replace(tmp, path)
+        tmp = None
     except OSError:
         pass
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
 def git_dir(env, project):
@@ -951,7 +1006,7 @@ def request(url, body, headers, method="POST"):
     whether the join or the socket's own timeout ends it first."""
     left = _deadline - time.monotonic()
     if left <= 0:
-        raise Unreachable("the send's lifetime ran out")
+        raise TimedOut("the send's lifetime ran out")
     limit = min(_request_s, left)
     late = "the send's lifetime ran out" if limit < _request_s else "no answer in %gs" % limit
     got = []
@@ -966,13 +1021,13 @@ def request(url, body, headers, method="POST"):
                 got.append((e.code, e.read()))
         except (urllib.error.URLError, OSError, ValueError) as e:
             reason = getattr(e, "reason", e)
-            got.append(Unreachable(late if isinstance(reason, socket.timeout) else str(reason)))
+            got.append(TimedOut(late) if isinstance(reason, socket.timeout) else Unreachable(str(reason)))
 
     worker = threading.Thread(target=call, daemon=True)
     worker.start()
     worker.join(limit)
     if not got:
-        raise Unreachable(late)
+        raise TimedOut(late)
     if isinstance(got[0], Exception):
         raise got[0]
     return got[0]
@@ -1002,17 +1057,26 @@ def get_rows(host, token, path, query):
 def organisations(env, host, token, conversation, repository):
     """True when the repository is one of the organisation's, asked once a session; False
     when not; a string saying why Blueprint could not answer."""
+    captured, status = organisations_asked(env, host, token, conversation, repository)
+    if captured is None:
+        return "Blueprint's CapturedRepositories answered %d; nothing was sent" % status
+    return captured
+
+
+def organisations_asked(env, host, token, conversation, repository):
+    """(organisations' True or False, the status), or (None, the status) when Blueprint
+    could not answer: the status, 200 when kept from earlier in the session."""
     path = os.path.join(state_dir(env), "sessions", slug(conversation) + ".json")
     try:
         with open(path, encoding="utf-8") as f:
             kept = json.load(f)
         if kept.get("repository") == repository and isinstance(kept.get("captured"), bool):
-            return kept["captured"]
+            return kept["captured"], 200
     except (OSError, ValueError, AttributeError):
         pass
     status, rows = get_rows(host, token, REPOSITORIES_PATH, {"repository": repository})
     if status != 200 or rows is None:
-        return "Blueprint's CapturedRepositories answered %d; nothing was sent" % status
+        return None, status
     captured = any(r.get("repository") == repository for r in rows)
     try:
         os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
@@ -1020,7 +1084,7 @@ def organisations(env, host, token, conversation, repository):
             json.dump({"repository": repository, "captured": captured}, f)
     except OSError:
         pass
-    return captured
+    return captured, status
 
 
 def multipart(fields, data):
