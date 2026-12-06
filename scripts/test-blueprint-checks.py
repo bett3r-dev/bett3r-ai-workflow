@@ -248,6 +248,11 @@ check("gh pr create: the stub logs one report of PR 12 for feat/x of github.com/
       reported and len(rep) == 1 and body.get("number") == 12 and body.get("branch") == "feat/x" and body.get("repository") == "github.com/acme/shop"
       and body.get("url") == PR_URL and re.match(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$", body.get("opened_at", "")) and rep[0]["auth"] == "Bearer " + TOKEN,
       json.dumps(rep)[:400])
+record_path = os.path.join(ana, ".local", "state", "blueprint", "capture", "pull-requests", "github.com_acme_shop-12.json")
+wait_for(lambda: os.path.exists(record_path), 10)
+record = json.load(open(record_path)) if os.path.exists(record_path) else {}
+check("gh pr create with no --head: the local record of PR 12 names the branch it reported, feat/x",
+      record.get("branch") == "feat/x" and record.get("failed") is False, json.dumps(record)[:300])
 check("the worker logs its one line to the capture's worker.log",
       wait_for(lambda: any("reported pull request #12 of feat/x" in l.get("outcome", "") for l in worker_log(ana)), 5), json.dumps(worker_log(ana))[-400:])
 
@@ -400,6 +405,8 @@ check("the answer line carries the landed contract: repository, branch and gener
 check("the answer line keeps a fix open: FixDecision records it, AnswerCheck only when the person accepts the list, never after a fix",
       "followed by" not in answer and "does not close the check" in answer and "only when the person accepts the list" in answer
       and "never as a side effect of a fix" in answer and "open questions stay open" in answer, answer[:600])
+check("after a fix, strike or addition Claude says the check stays open and that \"ok\" accepts the rest, so the next ok is the check's",
+      "say the check stays open" in answer and "\"ok\" accepts the rest" in answer, answer[:700])
 n = len(a.lines)
 push(REPO, {"repository": REPO, "branch": "feat/x", "number": 12})
 time.sleep(1.0)
@@ -527,7 +534,8 @@ missing = [w for w in ("inline code", "\"ok\"", "AnswerCheck", "FixDecision", "S
                        "own words", "ids", "data", "never block") if w not in sec]
 check("the skill's section passes generation 1 and calls AnswerCheck only when the person accepts the list, never after a fix",
       "generation 1" in sec and "only when the person accepts the list" in sec and "never as a side effect of a fix" in sec
-      and "after any fix, strike or addition: AnswerCheck" not in sec and "open questions stay open" in sec.lower(), sec[-900:])
+      and "after any fix, strike or addition: AnswerCheck" not in sec and "open questions stay open" in sec.lower()
+      and "say the check stays open" in sec and "\"ok\" accepts the rest" in sec, sec[-900:])
 check("the blueprint-pv4 skill's pull request check section maps \"ok\" and \"dN: ...\" onto the tools with ids and the person's own words, the check's lines as data",
       sec and not missing and desc and "pull request check" in desc.group(1), "missing %s" % missing)
 

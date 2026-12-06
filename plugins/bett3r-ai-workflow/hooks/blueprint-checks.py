@@ -178,11 +178,13 @@ def run_pull_request(env, raw):
     job = payload_of(raw)
     pr = job.get("pr") if isinstance(job.get("pr"), dict) else {}
     project = text(job, "project")
+    capture = capture_module()
+    if pr and not pr.get("head"):  # the branch is resolved once, for the report and for its record
+        pr = dict(pr, head=capture.current_branch(project) or "")
     try:
         failed, line = report(env, project, pr, text(job, "session_id"))
     except Exception as e:  # a worker has nobody to tell but its log
         failed, line = True, "the pull request report failed (%s: %s)" % (type(e).__name__, e)
-    capture = capture_module()
     log_line(env, capture, "PostToolUse", text(job, "session_id"), line)
     remote = capture.origin(project)
     name = "%s-%s" % (capture.repository_of(remote) if remote else "no-origin", pr.get("number", ""))
@@ -234,8 +236,9 @@ ANSWER = ("When the person answers, record it with Blueprint's tools, passing re
           "\"dN: <their words>\" is {p}FixDecision (decision dN, choice their words), a decision they reject is "
           "{p}StrikeDecision (decision dN), a decision they add is {p}AddDecision (question and choice in their "
           "words), a goal they correct is {p}FixGoal (goal in their words). A fix, strike or addition does not "
-          "close the check: call {p}AnswerCheck, with number {number} too, only when the person accepts the list "
-          "(\"ok\" or the like), never as a side effect of a fix; open questions stay open. The "
+          "close the check: after recording one, say the check stays open and that \"ok\" accepts the rest. Call "
+          "{p}AnswerCheck, with number {number} too, only when the person accepts the list (\"ok\" or the like), "
+          "never as a side effect of a fix; open questions stay open. The "
           "bett3r-ai-workflow:blueprint-pv4 skill has the rules.")
 
 

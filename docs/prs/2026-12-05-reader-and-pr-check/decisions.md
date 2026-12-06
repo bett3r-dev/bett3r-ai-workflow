@@ -72,3 +72,11 @@ The skill section maps "ok" and "dN: ..." onto the tools with ids and the person
 kind: deviation · decidedBy: coordinator ruling (owner question on fix-and-close), server D37/D38
 supersedes: D13's "each followed by AnswerCheck"
 The server half landed (blueprint-pv4 feat/reader-and-pr-check 9db6f925e). FixGoal, FixDecision, StrikeDecision, AddDecision and AnswerCheck each take repository, branch and generation (int; 1 until a branch name is reused, D38), AnswerCheck also number (int); FixDecision takes decision, choice, question?; StrikeDecision decision; AddDecision question, choice; FixGoal goal. Answering never accepts an open question and FixDecision alone leaves the check ready. The answer line and the skill now name those arguments, pass generation 1, and say AnswerCheck runs only when the person accepts the list ("ok" or the like), never as a side effect of a fix. The test stub serves the landed row shapes: ChecksDue rows carry id and ready_at, PullRequestCheck rows carry repository and number as text; the plugin reads neither extra field and sorts check lines by n only.
+
+## D15: after a fix Claude says the check stays open and what "ok" does
+kind: shipped-finding · decidedBy: agent, from the integrated run
+In the integrated run (real server at 9db6f925e, Haiku) the person fixed d1, Claude recorded FixDecision and ended with "d2 and d5 are still open"; the person's next "ok" read as an acknowledgement of that reply and no AnswerCheck ran. Root cause: after a fix nothing in the conversation said what "ok" would now mean. The answer line and the skill now tell Claude, after recording a fix, strike or addition, to say the check stays open and that "ok" accepts the rest. Rerun in a fresh session: fix of d5 (FixDecision only, the check stayed ready), Claude said the check stays open and "ok" accepts the rest, the next "ok" ran AnswerCheck once.
+
+## D16: the pull request's local record names the branch it reported
+kind: shipped-finding · decidedBy: agent, from the integrated run
+The report resolved the branch (--head, else git's current branch) inside report() and the worker wrote its record from --head alone, so a plain gh pr create left "branch": "" in <state>/pull-requests/<repo>-<n>.json while the outcome named the branch. The worker now resolves the branch once and hands it to both.

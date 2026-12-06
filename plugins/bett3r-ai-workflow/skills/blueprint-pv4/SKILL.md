@@ -38,7 +38,7 @@ When Claude opens a pull request, Blueprint reads the branch's captured conversa
    - a goal they correct: FixGoal, goal in their words.
    - `ok` (or `"ok"` or the like): AnswerCheck, with the pull request number too. It accepts the decisions not fixed, struck or added; open questions stay open.
 
-   A fix, strike or addition does not close the check. Call AnswerCheck only when the person accepts the list, never as a side effect of a fix.
+   A fix, strike or addition does not close the check: after recording one, say the check stays open and that "ok" accepts the rest. Call AnswerCheck only when the person accepts the list, never as a side effect of a fix.
 4. A refusal names why; tell the person. With no answer tools in the session, the check's last line says how to connect them: pass it on when the person wants to answer.
 
 ## Vocabulary
