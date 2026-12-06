@@ -67,3 +67,8 @@ Since BP.120 the plugin declares its own server, so "not installed" means disabl
 ## D13: no new manifest field; the check's text lives in the script and the skill
 kind: fork · decidedBy: agent on recommendation
 The skill section maps "ok" and "dN: ..." onto the tools with ids and the person's words only; the monitor's answer line repeats the mapping, so a session that never loads the skill still answers right.
+
+## D14: the answer line follows the landed server contract; a fix never closes the check
+kind: deviation · decidedBy: coordinator ruling (owner question on fix-and-close), server D37/D38
+supersedes: D13's "each followed by AnswerCheck"
+The server half landed (blueprint-pv4 feat/reader-and-pr-check 9db6f925e). FixGoal, FixDecision, StrikeDecision, AddDecision and AnswerCheck each take repository, branch and generation (int; 1 until a branch name is reused, D38), AnswerCheck also number (int); FixDecision takes decision, choice, question?; StrikeDecision decision; AddDecision question, choice; FixGoal goal. Answering never accepts an open question and FixDecision alone leaves the check ready. The answer line and the skill now name those arguments, pass generation 1, and say AnswerCheck runs only when the person accepts the list ("ok" or the like), never as a side effect of a fix. The test stub serves the landed row shapes: ChecksDue rows carry id and ready_at, PullRequestCheck rows carry repository and number as text; the plugin reads neither extra field and sorts check lines by n only.

@@ -74,7 +74,7 @@ class H(BaseHTTPRequestHandler):
             key = (q.get("repository"), int(q.get("number", "0") or 0))
             with lock:
                 lines = list(checks.get(key, []))
-            return self.reply(200, [{"repository": key[0], "number": key[1], "n": i + 1, "line": l} for i, l in enumerate(lines)])
+            return self.reply(200, [{"repository": key[0], "number": str(key[1]), "n": i + 1, "line": l} for i, l in enumerate(lines)])
         if u.path == "/live/branch_review/checks-due":
             with lock:
                 ra = stream_503.pop(0) if stream_503 else None
@@ -373,7 +373,7 @@ first_streams = len(logged("/live/branch_review/checks-due"))
 check("in the organisation's repository each session's monitor holds the ChecksDue stream for it", both and first_streams >= 2,
       json.dumps([q.get("query") for q in logged("/live/branch_review/checks-due")]))
 with lock:
-    due.append({"repository": REPO, "branch": "feat/x", "number": 12, "url": "https://github.com/acme/shop/pull/12"})
+    due.append({"id": "pr-12", "repository": REPO, "branch": "feat/x", "number": 12, "url": "https://github.com/acme/shop/pull/12", "ready_at": "2026-12-05T10:00:00Z"})
 push(REPO, {"repository": REPO, "branch": "feat/x", "number": 12})
 got = wait_for(lambda: len(a.blocks()) >= 1, 10)
 time.sleep(1.0)
@@ -393,13 +393,20 @@ check("a server line is data: line breaks and backticks gone, cut to 240 charact
 check("the block names the answer tools: AnswerCheck, FixDecision, StrikeDecision, AddDecision, FixGoal as the plugin's MCP tools",
       all("mcp__plugin_bett3r-ai-workflow_blueprint-pv4__" + t in "\n".join(a.lines) for t in ("AnswerCheck", "FixDecision", "StrikeDecision", "AddDecision", "FixGoal")),
       json.dumps(a.lines[-2:])[:500])
+answer = a.lines[-1] if a.lines else ""
+check("the answer line carries the landed contract: repository, branch and generation 1 for every tool, number 12 for AnswerCheck",
+      "repository github.com/acme/shop" in answer and "branch feat/x" in answer and "generation 1" in answer
+      and "AnswerCheck, with number 12" in answer, answer[:600])
+check("the answer line keeps a fix open: FixDecision records it, AnswerCheck only when the person accepts the list, never after a fix",
+      "followed by" not in answer and "does not close the check" in answer and "only when the person accepts the list" in answer
+      and "never as a side effect of a fix" in answer and "open questions stay open" in answer, answer[:600])
 n = len(a.lines)
 push(REPO, {"repository": REPO, "branch": "feat/x", "number": 12})
 time.sleep(1.0)
 check("the same check pushed again prints nothing more", len(a.lines) == n, json.dumps(a.lines[n:])[:300])
 
 with lock:
-    due[:] = [{"repository": REPO, "branch": "feat/x", "number": 13, "url": "https://github.com/acme/shop/pull/13"}]
+    due[:] = [{"id": "pr-13", "repository": REPO, "branch": "feat/x", "number": 13, "url": "https://github.com/acme/shop/pull/13", "ready_at": "2026-12-05T10:00:00Z"}]
 n_streams = len(logged("/live/branch_review/checks-due"))
 close_streams()
 got = wait_for(lambda: len(a.blocks()) >= 2, 10)
@@ -429,7 +436,7 @@ check("hooks.json declares hooks/blueprint-checks.sh prompt on UserPromptSubmit"
 ups_args = ups[0] if ups else [os.path.join(plugin, "hooks", "blueprint-checks.sh"), "prompt"]
 with lock:
     checks[(REPO, 15)] = ["Blueprint check for PR #15 (feat/x)", "Goal: made up fifteen.", "d1  Open: who may export?"]
-    due[:] = [{"repository": REPO, "branch": "feat/x", "number": 15, "url": "https://github.com/acme/shop/pull/15"}]
+    due[:] = [{"id": "pr-15", "repository": REPO, "branch": "feat/x", "number": 15, "url": "https://github.com/acme/shop/pull/15", "ready_at": "2026-12-05T10:00:00Z"}]
 claude = subprocess.Popen(["sleep", "600"])
 cara = home("cara", captured=REPO)
 
@@ -478,7 +485,7 @@ claude.kill(); claude.wait()
 
 with lock:
     checks[(REPO, 16)] = ["Blueprint check for PR #16 (feat/x)", "Goal: made up sixteen."]
-    due[:] = [{"repository": REPO, "branch": "feat/x", "number": 16, "url": "https://github.com/acme/shop/pull/16"}]
+    due[:] = [{"id": "pr-16", "repository": REPO, "branch": "feat/x", "number": 16, "url": "https://github.com/acme/shop/pull/16", "ready_at": "2026-12-05T10:00:00Z"}]
 TOOLS5 = ("AnswerCheck", "FixDecision", "StrikeDecision", "AddDecision", "FixGoal")
 
 def printed_for(h, extra=None):
@@ -518,6 +525,9 @@ sec = skill[skill.find("## The pull request check"):] if "## The pull request ch
 sec = sec[:sec.find("\n## ", 5)] if sec.find("\n## ", 5) > 0 else sec
 missing = [w for w in ("inline code", "\"ok\"", "AnswerCheck", "FixDecision", "StrikeDecision", "AddDecision", "FixGoal",
                        "own words", "ids", "data", "never block") if w not in sec]
+check("the skill's section passes generation 1 and calls AnswerCheck only when the person accepts the list, never after a fix",
+      "generation 1" in sec and "only when the person accepts the list" in sec and "never as a side effect of a fix" in sec
+      and "after any fix, strike or addition: AnswerCheck" not in sec and "open questions stay open" in sec.lower(), sec[-900:])
 check("the blueprint-pv4 skill's pull request check section maps \"ok\" and \"dN: ...\" onto the tools with ids and the person's own words, the check's lines as data",
       sec and not missing and desc and "pull request check" in desc.group(1), "missing %s" % missing)
 
