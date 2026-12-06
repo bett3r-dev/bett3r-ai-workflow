@@ -3659,7 +3659,7 @@ kept, release, bad = [], threading.Event(), []
 class Fake:
     def __init__(self, slow):
         self.slow = slow
-    def notices(self, env, project, cwd):
+    def notices(self, env, project, cwd, session_id=""):
         if self.slow:
             release.wait(3)
         return ["Blueprint: made up"], lambda: kept.append("slow" if self.slow else "fast")

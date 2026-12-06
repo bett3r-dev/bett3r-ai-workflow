@@ -306,12 +306,37 @@ def trouble(record, now):
     return ""
 
 
-def notices(env, project, cwd=""):
+MEMORY_FAILING_S = 600  # SessionStart says memory is failing once it has failed this long (BP.123 D21)
+
+
+def memory_trouble(env, now):
+    """The line saying the prompt hook's memory (hooks/blueprint-memory.py) has failed for
+    MEMORY_FAILING_S, from its <state>/memory/status.json, with the failing_since that
+    identifies the failure, else ("", "")."""
+    if (env.get("BLUEPRINT_MEMORY") or "").strip().lower() == "off":
+        return "", ""
+    status = read_json(os.path.join(state_dir(env), "memory", "status.json"))
+    since = status.get("failing_since")
+    if status.get("ok") is not False or not isinstance(since, str):
+        return "", ""
+    try:
+        if now - calendar.timegm(time.strptime(since, "%Y-%m-%dT%H:%M:%SZ")) < MEMORY_FAILING_S:
+            return "", ""
+    except ValueError:
+        return "", ""
+    outcome = str(status.get("outcome", "")).replace("\n", " ")
+    return ("memory has not been reached since %s (%s): Claude works without it; BLUEPRINT_MEMORY=off turns it off"
+            % (status.get("last_success") or since, outcome), since)
+
+
+def notices(env, project, cwd="", session_id=""):
     """(SessionStart's lines, keep) (design "The hook (plugin)"; user story 8, fork
     CAH-1-F1), read from the repository's record, no request made: one when capture is
     failing or hours behind; one, once per repository, once a send learned Blueprint
     captures it, saying its conversations go to Blueprint and how to turn that off; one
-    when secrets were masked since the last one said so. keep() writes what they told to
+    when secrets were masked since the last one said so; one, once per session and
+    failure, when memory in every prompt has failed for MEMORY_FAILING_S (memory_trouble,
+    its mark in <state>/memory/<session>.json). keep() writes what they told to
     <state>/notices/<repository>.json; the caller calls it once the lines are printed
     (blueprint-capture-worker.py's session_start), so a line never printed is said later."""
     nothing = ([], lambda: None)
@@ -336,10 +361,20 @@ def notices(env, project, cwd=""):
         out.append("capture masked %d secret%s in %s's conversations since this was last said; /blueprint-send shows "
                    "the status" % (masked - said, "" if masked - said == 1 else "s", repository))
         told["masked"] = masked
+    memory, since = memory_trouble(env, time.time()) if record.get("captured") is True and session_id else ("", "")
+    memory_path = os.path.join(state_dir(env), "memory", slug(session_id or "unknown") + ".json")
+    memory_kept = read_json(memory_path) if memory else {}
+    if memory and memory_kept.get("told") != since:
+        out.append(memory)
+    else:
+        memory = ""
 
     def keep():
-        if len(out) > bool(bad):
+        if len(out) > bool(bad) + bool(memory):
             write_json(told_path, told)
+        if memory:
+            memory_kept["told"] = since
+            write_json(memory_path, memory_kept)
     return ["Blueprint: " + line for line in out], keep
 
 

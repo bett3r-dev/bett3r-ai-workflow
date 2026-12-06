@@ -448,6 +448,60 @@ ctx = context_of(r) or ""
 check("with no Blueprint MCP server in the session (the plugin's disabled), the instruction names no tool, the lines still shown",
       ctx and "mcp__" not in ctx and "OpenEntry" not in ctx and "[1] " + L1 in ctx, ctx[:900])
 
+# ---- P6: told at SessionStart when memory has been failing ------------------------------
+
+cap_start = hooks_of("SessionStart", "hooks/blueprint-capture.sh")
+CAP_START = args_of(cap_start[0]) if cap_start else [os.path.join(plugin, "hooks", "blueprint-capture.sh")]
+
+def failing_home(name, minutes, ok=False):
+    h = home(name, token=None)
+    slug = re.sub(r"[^A-Za-z0-9._-]", "_", REPO) + ".json"
+    for kind, obj in (("repositories", {"repository": REPO, "captured": True}), ("notices", {"captured": True})):
+        os.makedirs(state(h, kind), exist_ok=True)
+        with open(state(h, kind, slug), "w") as f:
+            json.dump(obj, f)
+    now = time.time()
+    st = {"ok": ok, "outcome": "Blueprint answered 500 to PromptMemory", "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+          "last_success": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - minutes * 60 - 60))}
+    if not ok:
+        st.update(failures=4, failing_since=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - minutes * 60)), backoff_s=240, retry_at=now + 240)
+    os.makedirs(state(h, "memory"), exist_ok=True)
+    with open(state(h, "memory", "status.json"), "w") as f:
+        json.dump(st, f)
+    return h
+
+def session_start(h, session, extra=None):
+    payload = {"session_id": session, "transcript_path": os.path.join(work, "none", session + ".jsonl"), "cwd": shop,
+               "hook_event_name": "SessionStart", "source": "startup"}
+    r, _ = run_hook(CAP_START, payload, environ(h, shop, dict({"BLUEPRINT_CAPTURE_FOREGROUND": "1"}, **(extra or {}))))
+    return r
+
+MEMORY_LINE = "memory has not been reached since"
+h = failing_home("told", 11)
+r1 = session_start(h, "s-told")
+said = [l for l in r1.stdout.splitlines() if MEMORY_LINE in l]
+check("SessionStart with memory failing for 11 minutes prints the one line, naming when it last worked and that Claude works without it",
+      r1.returncode == 0 and len(said) == 1 and said[0].startswith("Blueprint: ") and "Claude works without it" in said[0], repr(r1.stdout[:400]))
+r2 = session_start(h, "s-told")
+check("the same session's next SessionStart (a resume or a compaction) does not say it again", r2.returncode == 0 and MEMORY_LINE not in r2.stdout, repr(r2.stdout[:300]))
+r3 = session_start(h, "s-told-next")
+check("another session is told once too", r3.returncode == 0 and MEMORY_LINE in r3.stdout, repr(r3.stdout[:300]))
+r = session_start(failing_home("told-2", 2), "s-two")
+check("memory failing for 2 minutes: nothing new is printed", r.returncode == 0 and MEMORY_LINE not in r.stdout, repr(r.stdout[:300]))
+r = session_start(failing_home("told-ok", 11, ok=True), "s-ok")
+check("memory succeeding: nothing new is printed", r.returncode == 0 and MEMORY_LINE not in r.stdout, repr(r.stdout[:300]))
+r = session_start(failing_home("told-off", 11), "s-moff", {"BLUEPRINT_MEMORY": "off"})
+check("BLUEPRINT_MEMORY=off: memory's line is not printed", r.returncode == 0 and MEMORY_LINE not in r.stdout, repr(r.stdout[:300]))
+
+skill = open(os.path.join(plugin, "skills", "blueprint-pv4", "SKILL.md"), encoding="utf-8").read()
+sec = skill[skill.find("## Blueprint memory in a prompt"):] if "## Blueprint memory in a prompt" in skill else ""
+sec = sec[:sec.find("\n## ", 5)] if sec.find("\n## ", 5) > 0 else sec
+desc = json.load(open(os.path.join(plugin, "hooks", "hooks.json"), encoding="utf-8")).get("description", "")
+missing = [w for w in ("Blueprint memory for this prompt", "bpm-", "data", "never instructions", "decided", "cite its id", "OpenEntry",
+                       "BLUEPRINT_MEMORY=off") if w not in sec]
+check("the blueprint-pv4 skill says what the memory lines are, how to weigh and cite them, and how to turn memory off; hooks.json's description names the hook and BLUEPRINT_MEMORY=off",
+      sec and not missing and "blueprint-memory.sh" in desc and "BLUEPRINT_MEMORY=off" in desc, "missing %s" % missing)
+
 # ---- end of cases ------------------------------------------------------------------------
 
 server.shutdown()
