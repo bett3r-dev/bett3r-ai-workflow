@@ -287,6 +287,76 @@ r, _ = run_hook(UPS, prompt_payload(shop, PROMPT, "s-capoff"), environ(home("ki"
 check("BLUEPRINT_CAPTURE=off alone still gets memory (D1): the lines are printed", r.returncode == 0 and "[1] " + L1 in (context_of(r) or ""),
       "out %r" % r.stdout[:300])
 
+# ---- P3: failing open: deadline, backoff, older server ---------------------------------
+
+def status(h):
+    try:
+        return json.load(open(state(h, "memory", "status.json"), encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+with lock:
+    answer.clear(); answer.update(rows=TWO, delay=5)
+h = home("slow")
+r, took = run_hook(UPS, prompt_payload(shop, PROMPT, "s-slow"), environ(h, shop))
+check("Blueprint answering after 5 s: the lines are still printed (no time budget skips memory, C2)",
+      r.returncode == 0 and "[1] " + L1 in (context_of(r) or "") and took >= 5, "took %.2fs out %r" % (took, r.stdout[:200]))
+st = status(h)
+check("a success: status.json says so (ok, no backoff)", st.get("ok") is True and not st.get("retry_at"), json.dumps(st))
+
+with lock:
+    answer.clear(); answer.update(rows=TWO, hang=True)
+h = home("hang")
+r, took = run_hook(UPS, prompt_payload(shop, PROMPT, "s-hang"), environ(h, shop, {"BLUEPRINT_MEMORY_PROMPT_S": "2"}))
+check("Blueprint never answering, BLUEPRINT_MEMORY_PROMPT_S=2: the hook ends in under 3 s, exit 0, nothing printed",
+      r.returncode == 0 and r.stdout == "" and took < 3.0, "took %.2fs out %r" % (took, r.stdout[:200]))
+st = status(h)
+check("the deadline: status.json names the failure and a backoff of 30 s from now",
+      st.get("ok") is False and "unreachable" in st.get("outcome", "") and st.get("backoff_s") == 30
+      and 25 <= st.get("retry_at", 0) - time.time() <= 31, json.dumps(st))
+before = len(reqs)
+r, took = run_hook(UPS, prompt_payload(shop, PROMPT, "s-hang"), environ(h, shop, {"BLUEPRINT_MEMORY_PROMPT_S": "2"}))
+check("the next prompt within the backoff: no request, nothing printed, back at once (under 1.5 s)",
+      r.returncode == 0 and r.stdout == "" and len(reqs) == before and took < 1.5, "took %.2fs requests %s" % (took, json.dumps(reqs[before:])[:300]))
+
+with lock:
+    answer.clear(); answer.update(rows=TWO, hang=True)
+h = home("back")
+fast = {"BLUEPRINT_MEMORY_PROMPT_S": "1", "BLUEPRINT_MEMORY_BACKOFF_S": "1"}
+run_hook(UPS, prompt_payload(shop, PROMPT, "s-back"), environ(h, shop, fast))
+time.sleep(1.2)
+run_hook(UPS, prompt_payload(shop, PROMPT, "s-back"), environ(h, shop, fast))
+st2 = status(h)
+check("two failures in a row: the backoff doubles", st2.get("backoff_s") == 2 and st2.get("failures") == 2, json.dumps(st2))
+with lock:
+    answer.clear(); answer.update(rows=TWO)
+time.sleep(2.2)
+r, _ = run_hook(UPS, prompt_payload(shop, PROMPT, "s-back"), environ(h, shop, fast))
+st = status(h)
+check("after the backoff a success prints the lines and clears it",
+      "[1] " + L1 in (context_of(r) or "") and st.get("ok") is True and not st.get("retry_at") and not st.get("failures"), json.dumps(st))
+
+h = home("refused")
+r, took = run_hook(UPS, prompt_payload(shop, PROMPT, "s-refused"),
+                   environ(h, shop, {"BLUEPRINT_HOST_URL": "http://127.0.0.1:9", "BLUEPRINT_ACCESS_TOKEN": TOKEN}))
+check("a port refusing connections: exit 0 at once (under 1.5 s), nothing printed, status.json says unreachable",
+      r.returncode == 0 and r.stdout == "" and r.stderr == "" and took < 1.5 and status(h).get("ok") is False
+      and "unreachable" in status(h).get("outcome", ""), "took %.2fs %s" % (took, json.dumps(status(h))))
+
+for name, setting, said in (("HTTP 401 (the login ended)", {"status": 401}, "401"),
+                            ("HTTP 500", {"status": 500}, "500"),
+                            ("a JSON-RPC error, unknown tool PromptMemory (an older server)", {"rpc_error": "unknown tool PromptMemory"}, "unknown tool PromptMemory"),
+                            ("result.isError true (the read refused)", {"is_error": True}, "refused"),
+                            ("a text that is not a JSON list", {"text": "{\"rows\": 1}"}, "no rows")):
+    with lock:
+        answer.clear(); answer.update(setting)
+    h = home("fail-" + said.split()[0])
+    r, _ = run_hook(UPS, prompt_payload(shop, PROMPT, "s-" + said.split()[0]), environ(h, shop))
+    st = status(h)
+    check(name + ": nothing printed, exit 0, status.json names it and starts the backoff",
+          r.returncode == 0 and r.stdout == "" and st.get("ok") is False and said in st.get("outcome", "") and st.get("retry_at"),
+          "out %r status %s" % (r.stdout[:200], json.dumps(st)))
+
 # ---- end of cases ------------------------------------------------------------------------
 
 server.shutdown()
