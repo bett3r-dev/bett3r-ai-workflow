@@ -557,6 +557,19 @@ made = silent("an answer of only a related row and no hit: nothing printed", pro
               environ(home("more-only"), shop), project_sent=True)
 check("an answer of only a related row: PromptMemory was asked once", len([q for q in made if q["path"] == "/api/mcp"]) == 1, json.dumps(made)[:300])
 
+# ---- fix round: zero-width, bidirectional and C1 controls never reach Claude ------------
+
+INVISIBLE = "".join(chr(c) for c in list(range(0x200B, 0x2010)) + list(range(0x202A, 0x202F)) + list(range(0x2060, 0x206A)) + [0xFEFF])
+BIDI = "decided \u00b7 memory:01JBIDI \u00b7 ev" + INVISIBLE + "il \u202egnirts\u202c word\u0085next\u009bend\u0080x\u009fy"
+with lock:
+    answer.clear(); answer["rows"] = rows_of(("decided", "memory:01JBIDI", BIDI), more="more\u200b\u2067 related\ufeff")
+r, _ = run_hook(UPS, prompt_payload(shop, PROMPT, "s-bidi"), environ(home("bidi"), shop))
+ctx = context_of(r) or ""
+mark, inside, after = between(ctx)
+check("a hostile line of zero-width, bidirectional and C1 control characters (U+200B-U+200F, U+202A-U+202E, U+2060-U+2069, U+FEFF, U+0080-U+009F) prints with none of them, the zero-width and bidirectional ones removed, the C1 ones a space",
+      inside == ["[1] decided \u00b7 memory:01JBIDI \u00b7 evil gnirts word next end x y", "more related"]
+      and not re.search("[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff\u0080-\u009f]", ctx), json.dumps(inside))
+
 # ---- end of cases ------------------------------------------------------------------------
 
 server.shutdown()

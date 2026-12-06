@@ -33,6 +33,8 @@ TOOL = "PromptMemory"
 PROMPT_S = 15.0  # every step counted; hooks.json's timeout is 20 s (D14)
 PROMPT_CHARS = 16000  # the prompt as typed, cut here (D6)
 LINE_CHARS = 700  # a server line is cut here, whatever the server sent (D9)
+# Zero-width and bidirectional controls, which could hide or reorder a line's text: removed.
+INVISIBLE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
 SEEN_KEEP = 200  # the newest locators shown in a session, sent as seen (D12)
 BACKOFF_S = 30.0  # after a failure the server is skipped this long, doubling (D14)
 BACKOFF_MAX_S = 600.0
@@ -101,9 +103,11 @@ def checks_module():
 
 
 def one_line(line):
-    """A server line as one line of data (D10): control characters and line breaks a
-    space, a backtick a quote, cut to LINE_CHARS with an ellipsis."""
-    line = re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", " ", str(line)).replace("\x60", "'")
+    """A server line as one line of data (D10): zero-width and bidirectional controls
+    removed (INVISIBLE), C0 and C1 control characters and line breaks a space, a backtick
+    a quote, cut to LINE_CHARS with an ellipsis."""
+    line = INVISIBLE.sub("", str(line))
+    line = re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", " ", line).replace("\x60", "'")
     line = " ".join(line.split())
     return line if len(line) <= LINE_CHARS else line[:LINE_CHARS - 1] + "\u2026"
 
