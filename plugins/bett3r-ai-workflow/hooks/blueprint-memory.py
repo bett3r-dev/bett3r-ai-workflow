@@ -2,6 +2,8 @@
 """Memory in every prompt (BP.123, unit 4 of developer-driven Blueprint).
 
   blueprint-memory.py prompt   hooks/blueprint-memory.sh prompt (UserPromptSubmit)
+  blueprint-memory.py start    hooks/blueprint-memory.sh start (SessionStart): after a
+                               compaction, empties the session's seen set
 
 In a repository the organisation has in Blueprint, each prompt is searched against the
 repository's memory before Claude reads it: one POST <host>/api/mcp, a JSON-RPC tools/call
@@ -31,6 +33,7 @@ TOOL = "PromptMemory"
 PROMPT_S = 15.0  # every step counted; hooks.json's timeout is 20 s (D14)
 PROMPT_CHARS = 16000  # the prompt as typed, cut here (D6)
 LINE_CHARS = 700  # a server line is cut here, whatever the server sent (D9)
+SEEN_KEEP = 200  # the newest locators shown in a session, sent as seen (D12)
 BACKOFF_S = 30.0  # after a failure the server is skipped this long, doubling (D14)
 BACKOFF_MAX_S = 600.0
 INSTRUCTION = ("Blueprint memory for this prompt (repository {repository}). Blueprint searched its memory with "
@@ -88,6 +91,23 @@ def one_line(line):
     to LINE_CHARS with an ellipsis."""
     line = " ".join(str(line).split())
     return line if len(line) <= LINE_CHARS else line[:LINE_CHARS - 1] + "\u2026"
+
+
+def seen_path(capture, env, session_id):
+    return os.path.join(capture.state_dir(env), "memory", capture.slug(session_id or "unknown") + ".json")
+
+
+def seen_of(capture, env, session_id):
+    """The locators this session has been shown, oldest first (D12)."""
+    seen = capture.read_json(seen_path(capture, env, session_id)).get("seen")
+    return [s for s in seen if isinstance(s, str) and s] if isinstance(seen, list) else []
+
+
+def keep_seen(capture, env, session_id, seen):
+    path = seen_path(capture, env, session_id)
+    kept = capture.read_json(path)
+    kept["seen"] = seen[-SEEN_KEEP:]
+    capture.write_json(path, kept)
 
 
 def utc(at):
@@ -221,18 +241,37 @@ def memory(env, capture, project, repository, host, token, session_id, words):
         raise Failed(ours)
     if not ours:
         return None  # a personal project: its prompt never leaves the laptop (R6, C5)
-    rows = ask(capture, host, token, {"repository": repository, "prompt": words[:PROMPT_CHARS], "conversation": session_id})
+    seen = seen_of(capture, env, session_id)
+    arguments = {"repository": repository, "prompt": words[:PROMPT_CHARS], "conversation": session_id}
+    if seen:
+        arguments["seen"] = " ".join(seen[-SEEN_KEEP:])
+    rows = ask(capture, host, token, arguments)
     context, shown = block(repository, rows)
     if context:
         sys.stdout.write(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": context}}))
         sys.stdout.flush()
+        keep_seen(capture, env, session_id, [s for s in seen if s not in shown] + shown)
     return len(shown)
+
+
+def start(env, raw):
+    """SessionStart: a compaction cut Claude's context, so what it was shown is gone from
+    it: the session's seen set is emptied (D12). A /clear starts a new session id, and so a
+    new set. Prints nothing."""
+    payload = payload_of(raw)
+    if payload.get("source") != "compact" or not text(payload, "session_id"):
+        return
+    capture = capture_module()
+    if os.path.exists(seen_path(capture, env, text(payload, "session_id"))):
+        keep_seen(capture, env, text(payload, "session_id"), [])
 
 
 def main(argv, env):
     try:
         if argv[:1] == ["prompt"]:
             prompt(env, sys.stdin.read())
+        elif argv[:1] == ["start"]:
+            start(env, sys.stdin.read())
     except Exception:  # a hook never blocks work: nothing printed, exit 0
         pass
     return 0

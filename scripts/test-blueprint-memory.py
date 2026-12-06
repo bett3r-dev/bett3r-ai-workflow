@@ -357,6 +357,50 @@ for name, setting, said in (("HTTP 401 (the login ended)", {"status": 401}, "401
           r.returncode == 0 and r.stdout == "" and st.get("ok") is False and said in st.get("outcome", "") and st.get("retry_at"),
           "out %r status %s" % (r.stdout[:200], json.dumps(st)))
 
+# ---- P4: not repeating: the seen set, emptied at compaction ----------------------------
+
+starts = hooks_of("SessionStart", "hooks/blueprint-memory.sh")
+check("hooks.json declares sh hooks/blueprint-memory.sh start on SessionStart, timeout 5",
+      len(starts) == 1 and starts[0].get("command") == "sh" and args_of(starts[0])[1:] == ["start"] and starts[0].get("timeout") == 5,
+      json.dumps(starts))
+START = args_of(starts[0]) if starts else [os.path.join(plugin, "hooks", "blueprint-memory.sh"), "start"]
+LOC1, LOC2 = "memory:01JF3QMADEUP", "repository:github.com/acme/shop#log:5c1e//3/2"
+
+def seen_sent(h, session, extra=None):
+    before = len(reqs)
+    r, _ = run_hook(UPS, prompt_payload(shop, PROMPT, session), environ(h, shop, extra))
+    mc = calls(before)
+    args = ((mc[0]["body"].get("params") or {}).get("arguments") or {}) if mc else {}
+    return r, len(mc), args.get("seen")
+
+with lock:
+    answer.clear(); answer["rows"] = TWO
+h = home("seen")
+_, n1, first = seen_sent(h, "s-seen")
+_, n2, second = seen_sent(h, "s-seen")
+check("the first prompt of a session sends no seen; the second sends the first answer's two locators, space-separated",
+      n1 == 1 and not first and n2 == 1 and isinstance(second, str) and second.split(" ") == [LOC1, LOC2], "first %r second %r" % (first, second))
+_, n3, third = seen_sent(h, "s-seen-other")
+check("another session id sends none", n3 == 1 and not third, repr(third))
+r, took = run_hook(START, {"session_id": "s-seen", "hook_event_name": "SessionStart", "source": "resume", "cwd": shop}, environ(h, shop))
+_, _, resumed = seen_sent(h, "s-seen")
+check("a SessionStart of source resume keeps the set", r.returncode == 0 and r.stdout == "" and isinstance(resumed, str) and LOC1 in resumed, repr(resumed))
+r, took = run_hook(START, {"session_id": "s-seen", "hook_event_name": "SessionStart", "source": "compact", "cwd": shop}, environ(h, shop))
+_, n4, compacted = seen_sent(h, "s-seen")
+check("after a SessionStart of source compact for the session (exit 0, nothing printed), the next prompt sends none",
+      r.returncode == 0 and r.stdout == "" and took < 5 and n4 == 1 and not compacted, "exit %s out %r seen %r" % (r.returncode, r.stdout, compacted))
+
+h = home("many")
+os.makedirs(state(h, "memory"), exist_ok=True)
+old = ["memory:old-%03d" % i for i in range(199)]
+with open(state(h, "memory", "s-many.json"), "w") as f:
+    json.dump({"seen": old}, f)
+_, _, sent = seen_sent(h, "s-many")
+_, _, kept = seen_sent(h, "s-many")
+kept = (kept or "").split(" ")
+check("the set keeps the newest 200: 199 kept and two shown leave the oldest out, the two newest last",
+      sent == " ".join(old) and len(kept) == 200 and kept[0] == "memory:old-001" and kept[-2:] == [LOC1, LOC2], "%d %r" % (len(kept), kept[:2] + kept[-2:]))
+
 # ---- end of cases ------------------------------------------------------------------------
 
 server.shutdown()
