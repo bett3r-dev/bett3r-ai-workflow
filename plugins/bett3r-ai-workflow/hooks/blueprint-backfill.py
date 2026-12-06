@@ -2,8 +2,9 @@
 """Backfill of past local conversations (BP.126, unit 7's first half): the look.
 
   blueprint-backfill.py look [--json]     bin/blueprint-backfill: what this machine holds
+  blueprint-backfill.py look --send [--session ID ...]   bin/blueprint-backfill --send: send them
 
-It only reads. Every Claude Code session on this machine (each <projects>/<folder>/<session
+The look only reads. Every Claude Code session on this machine (each <projects>/<folder>/<session
 id>.jsonl under $CLAUDE_CONFIG_DIR/projects, else ~/.claude/projects, the folder
 blueprint-capture.py's transcripts_folder names, with its subagents' files beside it) is
 listed with its repository, its branches, its sizes and its state, grouped by repository
@@ -26,13 +27,16 @@ Its state (D11), the first that holds:
 
   design run              its folder is one of Blueprint's own worktrees (DESIGN_RUN)
   erased                  its saved place says so, or Blueprint does (CaptureProgress)
-  backfilling             a backfill started it: <state>/backfill/<conversation>.json
-  captured live           the hook has a saved place of it (<state>/places/), or
-                          Blueprint holds lines of it and no backfill started it
-  folder gone             its first line's folder is no longer there
+  folder gone             its first line's folder is no longer there (a ledger too, D5)
   no repository           that folder is no git work tree, or has no origin
+  captured live           the hook has a saved place of it (<state>/places/; it beats a
+                          ledger: --send keeps its places in the ledger), or Blueprint
+                          holds lines of it and no backfill started it
+  backfilled              a backfill sent it whole: its ledger says done
+  backfilling             a backfill started it: <state>/backfill/<conversation>.json
   not the organisation's  Blueprint's CapturedRepositories does not list its repository
   still open              its transcript was written in the last OPEN_S seconds
+  unreadable              its transcript cannot be read
   to send                 the rest; on no branch when no line of it names one (OQ-331)
 
 Blueprint is asked only with a login (blueprint-capture.py's target and token_of):
@@ -44,6 +48,21 @@ while capture is off (D3).
 
 sessions(env) is the list the look prints, oldest first; a send walks the same list,
 taking each line's branch from branch_of(entry, record["inherited"]).
+
+--send (design "Key flow", D11, D12) sends the sessions to send or backfilling (SENDABLE),
+only those --session names when it is given, oldest first, a session's /clear predecessor
+before it, one at a time, each under the conversation's lock the hook takes. Before a
+session is sent its ledger is written ({conversation, started_at, repository, done:
+false}, the places the send keeps beside them); once every thread is sent through its
+last line, done is true. Each goes through the capture's own path (send_conversation:
+the organisation check, CaptureProgress, the secret check and masking, the upload, the
+per-thread capture and skip, a refusal asking once where the thread stands, the /clear
+link on the first capture) with a Backfill as its Target's backfill: every capture and
+skip says backfilled, each line's branch is branch_of's, never git's current branch, and
+no Blueprint session of today's checkout is named. A run stopped half way resumes where
+Blueprint stands (CaptureProgress). It prints one line per session (sent, failed and why,
+skipped and why) and the count; exit 0 when none failed, else 1. BLUEPRINT_CAPTURE=off,
+or no login, sends nothing, says why and exits 1 (D3).
 """
 
 import importlib.machinery
@@ -56,13 +75,17 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OPEN_S = 600  # a transcript written in the last 10 minutes is still open (D11)
+# A session's send may run this long (BLUEPRINT_CAPTURE_LIFETIME_S overrides it): a past
+# session can be far larger than one turn's lines, which the hook's LIFETIME_S bounds.
+BACKFILL_LIFETIME_S = 3600.0
 # The states a send takes (D11): the rest are listed and never sent.
 SENDABLE = ("to send", "backfilling")
 NOT_SENT = (("folder gone", "%d session%s in folders that are gone", "%d in folders that are gone"),
             ("no repository", "%d session%s in folders with no repository", "%d in folders with no repository"),
             ("not the organisation's", "%d session%s not the organisation's", "%d not the organisation's"),
             ("still open", "%d session%s still open", "%d still open"),
-            ("design run", "%d design run%s", "%d design run%s"))
+            ("design run", "%d design run%s", "%d design run%s"),
+            ("unreadable", "%d session%s unreadable", "%d unreadable"))
 FIELDS = ("conversation", "repository", "folder", "state", "branches", "no_branch", "bytes", "subagents",
           "first_at", "last_at", "follows", "lines")
 LOGIN = "\x60blueprint-pv4 login --host <url>\x60"
@@ -117,10 +140,16 @@ def branch_of(entry, inherited):
     return named(entry) or inherited
 
 
-def entries(path, conversation):
-    """The lines of path that carry a uuid and the conversation's sessionId (what a capture
-    sends), and the derived-from entries, in file order: ([entry], [{id, via}])."""
-    lines, froms = [], []
+def summary(path, conversation):
+    """What the look needs of one file, read line by line and never held whole (a session
+    can be hundreds of MB): {"names": the branches its lines name, in the order they first
+    come; "last": the one named last in file order, and "last_at" that line's timestamp;
+    "cwd": the first line's; "first", "last_stamp": the earliest and latest (epoch,
+    timestamp); "lines": how many; "froms": the derived-from entries [{id, via}]}. Only the
+    lines that carry a uuid and the conversation's sessionId count (what a capture sends).
+    None when the file cannot be read."""
+    out = {"names": [], "last": "", "last_at": None, "cwd": None, "first": None, "last_stamp": None, "lines": 0,
+           "froms": []}
     try:
         with open(path, "rb") as f:
             for raw in f:
@@ -131,30 +160,51 @@ def entries(path, conversation):
                 if not isinstance(entry, dict):
                     continue
                 if entry.get("type") == "derived-from" and isinstance(entry.get("sessions"), list):
-                    froms += [s for s in entry["sessions"] if isinstance(s, dict) and isinstance(s.get("id"), str)
-                              and s["id"] and s["id"] != conversation]
-                elif isinstance(entry.get("uuid"), str) and entry["uuid"] and entry.get("sessionId") == conversation:
-                    lines.append(entry)
+                    out["froms"] += [s for s in entry["sessions"] if isinstance(s, dict) and isinstance(s.get("id"), str)
+                                     and s["id"] and s["id"] != conversation]
+                    continue
+                if not (isinstance(entry.get("uuid"), str) and entry["uuid"] and entry.get("sessionId") == conversation):
+                    continue
+                out["lines"] += 1
+                at = C.epoch(entry.get("timestamp"))
+                name = named(entry)
+                if name:
+                    if name not in out["names"]:
+                        out["names"].append(name)
+                    out["last"], out["last_at"] = name, at
+                if out["cwd"] is None and isinstance(entry.get("cwd"), str):
+                    out["cwd"] = entry["cwd"]
+                if at is not None:
+                    stamp = (at, entry["timestamp"])
+                    out["first"] = stamp if out["first"] is None or stamp < out["first"] else out["first"]
+                    out["last_stamp"] = stamp if out["last_stamp"] is None or stamp > out["last_stamp"] else out["last_stamp"]
     except OSError:
-        pass
-    return lines, froms
+        return None
+    return out
 
 
-def predecessor_branch(env, path, conversation, seen=None):
+def predecessor_branch(env, path, conversation, seen=None, froms=None):
     """The last branch named by the conversation's /clear predecessor whose transcript is on
     this machine (C.parent_transcript: beside it, else in any project folder), through its
-    own predecessor when it named none; "" when there is none."""
+    own predecessor when it named none; a predecessor that leads to none is passed over for
+    the next clear entry; "" when none leads to one. froms: the conversation's derived-from
+    entries, when already read."""
     seen = (seen or set()) | {conversation}
-    _, froms = entries(path, conversation)
+    if froms is None:
+        got = summary(path, conversation)
+        froms = got["froms"] if got else []
     for s in froms:
         if s.get("via") != "clear" or s["id"] in seen:
             continue
         found = C.parent_transcript(env, os.path.dirname(path), s["id"])
         if not found:
             continue
-        lines, _ = entries(found, s["id"])
-        names = [named(e) for e in lines if named(e)]
-        return names[-1] if names else predecessor_branch(env, found, s["id"], seen)
+        theirs = summary(found, s["id"])
+        if theirs is None:
+            continue
+        branch = theirs["last"] or predecessor_branch(env, found, s["id"], seen | {s["id"]}, theirs["froms"])
+        if branch:
+            return branch
     return ""
 
 
@@ -186,25 +236,31 @@ def look_at(env, path, now):
     """One session's record from this machine alone, or None when its file holds no line of
     its own: the public FIELDS, and transcript, threads ([(thread, agent type, path)] of
     its subagents), inherited (the branch a line naming none takes), branch (the one its
-    last attributed line is on, where the look counts it) and open."""
+    last attributed line is on, where the look counts it) and open. A transcript that
+    cannot be read is "unreadable"."""
     conversation = os.path.splitext(os.path.basename(path))[0]
-    lines, froms = entries(path, conversation)
+    main = summary(path, conversation)
+    if main is None:
+        return unreadable(path, conversation)
     subs = C.threads(path)
-    sub_lines = [e for _, _, p in subs for e in entries(p, conversation)[0]]
-    if not lines and not sub_lines:
+    parts = [main] + [p for p in (summary(sp, conversation) for _, _, sp in subs) if p is not None]
+    if not sum(p["lines"] for p in parts):
         return None
-    first = next((e for e in lines + sub_lines if isinstance(e.get("cwd"), str)), {})
-    folder = first.get("cwd", "") if first else ""
+    folder = next((p["cwd"] for p in parts if p["cwd"] is not None), "")
     names = []
-    for e in lines + sub_lines:
-        if named(e) and named(e) not in names:
-            names.append(named(e))
-    inherited = "" if names else predecessor_branch(env, path, conversation)
+    for p in parts:
+        names += [n for n in p["names"] if n not in names]
+    inherited = "" if names else predecessor_branch(env, path, conversation, froms=main["froms"])
     branches = names or ([inherited] if inherited else [])
-    last_named = next((branch_of(e, inherited) for e in reversed(lines) if branch_of(e, inherited)), "") or (
-        branches[-1] if branches else "")
-    stamps = sorted((C.epoch(e.get("timestamp")), e["timestamp"]) for e in lines + sub_lines
-                    if C.epoch(e.get("timestamp")) is not None)
+    if main["lines"] and (main["last"] or inherited):
+        last_named = main["last"] or inherited
+    else:
+        # No main line names one: the branch a subagent named last in time.
+        named_subs = [(p["last_at"] if p["last_at"] is not None else float("-inf"), k, p["last"])
+                      for k, p in enumerate(parts[1:]) if p["last"]]
+        last_named = max(named_subs)[2] if named_subs else (branches[-1] if branches else "")
+    firsts = [p["first"] for p in parts if p["first"]]
+    lasts = [p["last_stamp"] for p in parts if p["last_stamp"]]
     files = [path] + [p for _, _, p in subs]
     sizes, mtimes = [], []
     for p in files:
@@ -215,19 +271,31 @@ def look_at(env, path, now):
         sizes.append(st.st_size)
         mtimes.append(st.st_mtime)
     follows = ""
-    if froms:
+    if main["froms"]:
         lin = C.lineage(env, path, conversation)
         follows = lin["follows"] if lin else ""
     record = {
         "conversation": conversation, "repository": "", "folder": folder, "state": "", "branches": branches,
         "no_branch": not branches, "bytes": sum(sizes), "subagents": len(subs),
-        "first_at": stamps[0][1] if stamps else "", "last_at": stamps[-1][1] if stamps else "",
-        "follows": follows, "lines": len(lines) + len(sub_lines),
+        "first_at": min(firsts)[1] if firsts else "", "last_at": max(lasts)[1] if lasts else "",
+        "follows": follows, "lines": sum(p["lines"] for p in parts),
         "transcript": path, "threads": subs, "inherited": inherited, "branch": last_named,
         "open": bool(mtimes) and now - max(mtimes) < OPEN_S, "checked": False,
     }
     record["state"] = local_state(env, record)
     return record
+
+
+def unreadable(path, conversation):
+    """The record of a transcript this machine cannot read: listed, counted, never sent."""
+    try:
+        size = os.stat(path).st_size
+    except OSError:
+        size = 0
+    return {"conversation": conversation, "repository": "", "folder": "", "state": "unreadable", "branches": [],
+            "no_branch": True, "bytes": size, "subagents": 0, "first_at": "", "last_at": "", "follows": "",
+            "lines": 0, "transcript": path, "threads": [], "inherited": "", "branch": "", "open": False,
+            "checked": False}
 
 
 def ledger_path(env, conversation):
@@ -236,7 +304,9 @@ def ledger_path(env, conversation):
 
 
 def local_state(env, record):
-    """The state this machine settles alone, else "" (Blueprint's to say, or to send)."""
+    """The state this machine settles alone, else "" (Blueprint's to say, or to send). A
+    live place beats a ledger (the hook owns the session, D11: --send keeps its places in
+    the ledger, never in places/), and a gone folder or no repository beats both (D5)."""
     conversation = record["conversation"]
     if record["folder"] and C.DESIGN_RUN.search(record["folder"]):
         return "design run"
@@ -244,12 +314,16 @@ def local_state(env, record):
     places = C.load_places(env, conversation)
     if places.get("erased") is True:
         return "erased"
-    if os.path.isfile(ledger_path(env, conversation)):
-        record["ledger"] = True
-        return ""
+    if why:
+        return why
     if places:
         return "captured live"
-    return why
+    if os.path.isfile(ledger_path(env, conversation)):
+        if C.read_json(ledger_path(env, conversation)).get("done") is True:
+            return "backfilled"
+        record["ledger"] = True
+        return ""
+    return ""
 
 
 # ---- what Blueprint says ----------------------------------------------------------
@@ -372,7 +446,7 @@ def look(records, blueprint, env):
     out = ['blueprint-backfill: what this machine holds (nothing sent; --send sends the sessions marked "to send")']
     by_repo = {}
     for r in records:
-        if r["repository"] and r["state"] in SENDABLE + ("captured live", "erased"):
+        if r["repository"] and r["state"] in SENDABLE + ("captured live", "backfilled", "erased"):
             by_repo.setdefault(r["repository"], []).append(r)
     for repository in sorted(by_repo):
         out.append(repository)
@@ -392,7 +466,9 @@ def look(records, blueprint, env):
                                                           mb(sum(r["bytes"] for r in group)), said))
         live = sum(r["state"] == "captured live" for r in by_repo[repository])
         erased = sum(r["state"] == "erased" for r in by_repo[repository])
+        done = sum(r["state"] == "backfilled" for r in by_repo[repository])
         held = [s for s in (plural(live, "session") + " captured live" if live else "",
+                            "%d backfilled" % done if done else "",
                             "%d erased" % erased if erased else "") if s]
         if held:
             out.append("  " + ", ".join(held))
@@ -420,6 +496,130 @@ def look(records, blueprint, env):
     return out
 
 
+# ---- the send ---------------------------------------------------------------------------
+
+class Backfill:
+    """A session's backfill, as its capture's Target sees it (Target.backfill): branch(entry)
+    names each line's branch (branch_of, D6), places are kept in the ledger
+    (<state>/backfill/<conversation>.json) and never in <state>/places/, which is the live
+    hook's."""
+
+    def __init__(self, env, record):
+        self.path = ledger_path(env, record["conversation"])
+        self.inherited = record["inherited"]
+        kept = C.read_json(self.path)
+        self.data = {"conversation": record["conversation"], "repository": record["repository"],
+                     "started_at": kept.get("started_at") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                     "done": False}
+        places = kept.get("places")
+        self.places = places if isinstance(places, dict) and isinstance(places.get("threads", {}), dict) else {}
+        self.data["places"] = self.places
+
+    def branch(self, entry):
+        return branch_of(entry, self.inherited)
+
+    def save(self, places):
+        self.places = self.data["places"] = places
+        self.write()
+
+    def write(self):
+        C.write_json(self.path, self.data)
+        if not os.path.isfile(self.path):
+            raise OSError("could not write %s" % self.path)
+
+    def finish(self):
+        self.data["done"] = True
+        self.data["done_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        self.write()
+
+
+def send_one(env, record):
+    """(C.SENT, C.FAILED or C.SKIPPED, one line): one session sent through the capture's path,
+    under the conversation's lock, its ledger written first and marked done once every
+    thread is sent through its last line."""
+    conversation = record["conversation"]
+    try:
+        lock = C.lock_file(env, conversation)
+    except OSError as e:
+        return C.FAILED, "could not open the lock of %s (%s); nothing was sent" % (conversation, e)
+    with lock:
+        C._deadline = time.monotonic() + C.PV4.seconds("BLUEPRINT_CAPTURE_LIFETIME_S", C.LIFETIME_S)
+        try:
+            C.wait_for(lock, C._deadline)
+        except C.Busy:
+            return C.FAILED, "another send of %s still held its lock; nothing was sent" % conversation
+        C._deadline = time.monotonic() + C.PV4.seconds("BLUEPRINT_CAPTURE_LIFETIME_S", BACKFILL_LIFETIME_S)
+        # The hook may have started it since the look (a session resumed meanwhile): it is the hook's.
+        if C.load_places(env, conversation):
+            return C.SKIPPED, "captured live (the hook started it); not sent"
+        if record["state"] == "to send" and not record["checked"]:
+            return C.FAILED, "what Blueprint holds of it could not be checked; nothing was sent"
+        backfill = Backfill(env, record)
+        try:
+            backfill.write()
+        except OSError as e:
+            return C.FAILED, "%s; nothing was sent" % e.args[0]
+        report = {"repository": "", "diverged": {}, "captured": None, "masked": 0}
+        code, line = C.send_conversation(env, record["folder"], record["transcript"], conversation, report, backfill)
+        if code == C.SENT:
+            try:
+                backfill.finish()
+            except OSError as e:
+                return C.FAILED, "%s; could not mark it done (%s)" % (line, e.args[0])
+        return code, line
+
+
+def in_order(todo, by_id):
+    """todo, each session after its /clear predecessor when that one is sent too (D12)."""
+    out, placed = [], set()
+
+    def place(r, seen):
+        if r["conversation"] in placed or r["conversation"] in seen:
+            return
+        before = by_id.get(r["follows"])
+        if before is not None:
+            place(before, seen | {r["conversation"]})
+        placed.add(r["conversation"])
+        out.append(r)
+
+    for r in todo:
+        place(r, set())
+    return out
+
+
+def send(env, records, blueprint, only):
+    """--send: the per-session lines and the count, and the exit code."""
+    out = []
+    if capture_off(env):
+        return ["blueprint-backfill: BLUEPRINT_CAPTURE=off: capture is off, so nothing was sent; "
+                "run it with BLUEPRINT_CAPTURE unset to send"], 1
+    if not blueprint.signed_in:
+        return ["blueprint-backfill: no Blueprint login on this laptop: run %s, then --send again; "
+                "nothing was sent" % LOGIN], 1
+    by_id = {r["conversation"]: r for r in records}
+    wanted = [r for r in records if not only or r["conversation"] in only]
+    counts = {"sent": 0, "failed": 0, "skipped": 0}
+    for conversation in only:
+        if conversation not in by_id:
+            out.append("failed %s: no session of that id on this machine" % conversation)
+            counts["failed"] += 1
+    sendable = {r["conversation"]: r for r in wanted if r["state"] in SENDABLE}
+    for r in wanted:
+        if r["conversation"] not in sendable:
+            why = "already backfilled; nothing to send" if r["state"] == "backfilled" else r["state"]
+            out.append("skipped %s: %s" % (r["conversation"], why))
+            counts["skipped"] += 1
+    for r in in_order(list(sendable.values()), sendable):
+        code, line = send_one(env, r)
+        word = {C.SENT: "sent", C.SKIPPED: "skipped"}.get(code, "failed")
+        where = ", ".join(x for x in (r["repository"], r["branch"] or "no branch") if x)
+        out.append("%s %s (%s): %s" % (word, r["conversation"], where, line))
+        counts[word] += 1
+    out += blueprint.notes
+    out.append("blueprint-backfill: %d sent, %d failed, %d skipped" % (counts["sent"], counts["failed"], counts["skipped"]))
+    return out, 1 if counts["failed"] else 0
+
+
 def capture_off(env):
     return (env.get("BLUEPRINT_CAPTURE") or "").strip().lower() == "off"
 
@@ -430,15 +630,34 @@ def public(record):
 
 def main(argv, env):
     if argv[:1] != ["look"]:
-        print("usage: blueprint-backfill [--json]", file=sys.stderr)
+        print("usage: blueprint-backfill [--json | --send [--session ID ...]]", file=sys.stderr)
         return 2
-    as_json = False
-    for a in argv[1:]:
+    as_json, sending, only, args = False, False, [], argv[1:]
+    while args:
+        a = args.pop(0)
         if a == "--json":
             as_json = True
+        elif a == "--send":
+            sending = True
+        elif a == "--session" and args:
+            only.append(args.pop(0))
         else:
             print("blueprint-backfill: unknown argument %s" % a, file=sys.stderr)
             return 2
+    if only and not sending:
+        print("blueprint-backfill: --session names what --send sends", file=sys.stderr)
+        return 2
+    if sending:
+        if capture_off(env):
+            print("blueprint-backfill: BLUEPRINT_CAPTURE=off: capture is off, so nothing was sent; "
+                  "run it with BLUEPRINT_CAPTURE unset to send")
+            return 1
+        blueprint = Blueprint(env)
+        blueprint.login("")
+        records, blueprint = sessions(env, blueprint)
+        lines, code = send(env, records, blueprint, only)
+        print("\n".join(lines))
+        return code
     records, blueprint = sessions(env)
     if as_json:
         for r in records:

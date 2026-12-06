@@ -968,16 +968,20 @@ def current_branch(project):
     return out.stdout.strip() if out.returncode == 0 else ""
 
 
-def segments(project, lines, data):
+def segments(project, lines, data, branch_of=None):
     """[(branch, [(raw line, entry)], bytes)] in file order (fork CAH-1-F12): a new segment
     where the line's branch differs from the segment's or its bytes would reach
     SEGMENT_BYTES. A line's branch is its gitBranch; one naming none takes git's current
     branch, else "". A line naming HEAD, as Claude Code writes one on a detached HEAD, has
-    "": git's branch at send time is not the one it was written on (fork CAH-1-F12)."""
+    "": git's branch at send time is not the one it was written on (fork CAH-1-F12).
+    branch_of(entry), when given (a backfill, BP.126 D6), names every line's branch
+    instead, and git's current branch is never asked."""
     out, here = [], None
     for line, raw in zip(lines, data):
         branch = line[1].get("gitBranch")
-        if branch == "HEAD":
+        if branch_of is not None:
+            branch = branch_of(line[1])
+        elif branch == "HEAD":
             branch = ""
         elif not isinstance(branch, str) or branch == "":
             if here is None:
@@ -1211,8 +1215,10 @@ def unsent_after(path, offset):
     return False
 
 
-def send_conversation(env, project, transcript, conversation, report):
-    """capture() under the conversation's lock: (SENT, FAILED or SKIPPED, one line)."""
+def send_conversation(env, project, transcript, conversation, report, backfill=None):
+    """capture() under the conversation's lock: (SENT, FAILED or SKIPPED, one line). With
+    backfill (Target's), a past session sent by blueprint-backfill.py: its places are the
+    backfill's, and no Blueprint session the checkout is connected to today is named."""
     remote = origin(project)
     repository = repository_of(remote) if remote else ""
     report["repository"] = repository
@@ -1227,8 +1233,10 @@ def send_conversation(env, project, transcript, conversation, report):
     places = load_places(env, conversation)
     if places.get("erased") is True:
         return SKIPPED, erased_line(conversation)
+    if backfill is not None:
+        places, about = backfill.places, ""
     places["transcript"] = transcript
-    to = Target(env, project, host, token, repository, conversation, about, places, report)
+    to = Target(env, project, host, token, repository, conversation, about, places, report, backfill)
     try:
         ours = organisations(env, host, token, conversation, repository)
         if isinstance(ours, str):
@@ -1276,16 +1284,27 @@ def send_conversation(env, project, transcript, conversation, report):
 class Target:
     """Where one conversation's capture goes, and what it keeps on the way."""
 
-    def __init__(self, env, project, host, token, repository, conversation, about, places, report):
+    def __init__(self, env, project, host, token, repository, conversation, about, places, report, backfill=None):
         self.env, self.project, self.host, self.token = env, project, host, token
         self.repository, self.conversation, self.about = repository, conversation, about
         self.places, self.report = places, report
+        # A backfill (blueprint-backfill.py, BP.126): its branch(entry) names each line's
+        # branch, its save(places) keeps the places in its ledger, not in <state>/places/
+        # (so finish_started never takes it for a live one), and every capture and skip
+        # says backfilled. None for the live capture.
+        self.backfill = backfill
+
+    def save(self):
+        if self.backfill is not None:
+            self.backfill.save(self.places)
+        else:
+            save_places(self.env, self.conversation, self.places)
 
     def keep(self, thread, last, span):
         """The thread's saved place: Blueprint holds it through line last, at span in its file."""
         if last and span:
             self.places.setdefault("threads", {})[thread] = {"last": last, "at": span[0], "end": span[1]}
-            save_places(self.env, self.conversation, self.places)
+            self.save()
 
     def read_to(self, thread, offset):
         """The thread's saved place also says its file was read to offset with nothing left
@@ -1293,7 +1312,7 @@ class Target:
         place = self.places.get("threads", {}).get(thread)
         if isinstance(place, dict) and place.get("read") != offset:
             place["read"] = offset
-            save_places(self.env, self.conversation, self.places)
+            self.save()
 
     def lineage(self, path):
         """The conversation's lineage (lineage()), worked out once, from the first file that
@@ -1305,7 +1324,7 @@ class Target:
         if got is None:
             return {"follows": "", "follows_at": "", "through": "", "parent": ""}
         self.places["lineage"] = got
-        save_places(self.env, self.conversation, self.places)
+        self.save()
         return got
 
 
@@ -1420,7 +1439,8 @@ def send_lines(to, thread, kind, name, lines, spans, after, link=("", "")):
             if run[0] == "skip":
                 units.append(run)
             else:
-                units += [("segment",) + part for part in segments(to.project, run[1], run[2])]
+                units += [("segment",) + part for part in segments(
+                    to.project, run[1], run[2], to.backfill.branch if to.backfill is not None else None)]
         sent, skipped = 0, []
         for n, unit in enumerate(units):
             body = {"repository": to.repository, "conversation": to.conversation}
@@ -1460,6 +1480,8 @@ def send_lines(to, thread, kind, name, lines, spans, after, link=("", "")):
                 body["thread"] = thread
             if after:
                 body["after"] = after
+            if to.backfill is not None:
+                body["backfilled"] = True
             status, answer = post_json(to.host, to.token, route, body)
             if not 200 <= status < 300:
                 said = answer.get("message") or answer.get("error") if isinstance(answer, dict) else ""

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Backfill of past local conversations, the look (BP.126 slice P1):
+"""Backfill of past local conversations, the look and --send (BP.126 slices P1, P2):
     python3 scripts/test-blueprint-backfill.py [<plugin dir> <work dir>]
 run alone or from scripts/test-hooks.sh, prints one PASS or FAIL line per case and exits 1
 when one fails.
@@ -9,8 +9,13 @@ folder: transcripts in Claude Code's JSONL shape, written by this file, beside g
 repositories with an origin remote, a folder that is gone, one that is no repository, a
 design run, a /clear predecessor, a saved place, a backfill ledger and a transcript still
 being written; against a pv4 stub on an ephemeral port that answers CapturedRepositories
-and CaptureProgress and logs every request. Every line of every transcript here is made up.
+and CaptureProgress and logs every request; for --send it also answers the secret check
+(masking the made-up key sk-test-0000), the upload grant and its bucket, CaptureConversation
+and SkipCapture as the server does (a capture after the thread's last line is taken; the
+same one again is a no-op; any other is refused). Every line of every transcript here is
+made up.
 """
+import base64, email.parser, email.policy, hashlib
 import json, os, re, shutil, subprocess, sys, tempfile, threading, time
 from urllib.parse import urlsplit, parse_qs
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -36,6 +41,15 @@ lock = threading.Lock()
 # conversation -> CaptureProgress rows; a conversation not named has none (nothing captured).
 progress = {}
 failing = {"progress": 0}
+# --send: (conversation, thread) -> the last line taken; the captures taken, in order; the
+# bucket's objects by sha; every body of a capture or skip; a conversation -> how many
+# captures it takes before the next one fails with a 500 (an interrupted run).
+LAST = {}
+TAKEN = []
+OBJECTS = {}
+BODIES = []
+FAIL_AFTER = {}
+SECRET = "sk-test-0000"
 
 def log(entry):
     with lock:
@@ -63,11 +77,67 @@ class H(BaseHTTPRequestHandler):
         if u.path == "/api/conversations/capture-progress":
             if failing["progress"]:
                 return self.reply(500, {"message": "made-up failure"})
-            return self.reply(200, progress.get(q.get("conversation"), []))
+            conv = q.get("conversation")
+            if conv in progress:
+                return self.reply(200, progress[conv])
+            with lock:
+                rows = [{"thread": t, "last": l} for (c, t), l in sorted(LAST.items()) if c == conv]
+            return self.reply(200, rows)
         return self.reply(404, {})
     def do_POST(self):
-        self.rfile.read(int(self.headers.get("Content-Length", "0") or 0))
-        log({"method": "POST", "path": self.path})
+        raw = self.rfile.read(int(self.headers.get("Content-Length", "0") or 0))
+        if self.path == "/bucket":
+            msg = email.parser.BytesParser(policy=email.policy.HTTP).parsebytes(
+                b"Content-Type: " + self.headers["Content-Type"].encode() + b"\r\n\r\n" + raw)
+            fields, data = {}, b""
+            for part in msg.iter_parts():
+                name = part.get_param("name", header="content-disposition")
+                if name == "file":
+                    data = part.get_payload(decode=True)
+                else:
+                    fields[name] = part.get_payload(decode=True).decode()
+            log({"method": "POST", "path": self.path})
+            if fields.get("x-amz-checksum-sha256") != base64.b64encode(hashlib.sha256(data).digest()).decode():
+                return self.reply(400, {})
+            with lock:
+                OBJECTS[hashlib.sha256(data).hexdigest()] = data
+            return self.reply(204, {})
+        body = json.loads(raw or b"{}")
+        log({"method": "POST", "path": self.path, "body": body})
+        if self.headers.get("Authorization", "") != "Bearer " + TOKEN:
+            return self.reply(401, {"message": "the bearer is unknown"})
+        if self.path == "/secret-check":
+            t = body.get("text", "")
+            # ASCII text here, so a character offset is a UTF-16 one.
+            return self.reply(200, {"spans": [{"rule": "invented-key", "start": m.start(), "end": m.end()}
+                                              for m in re.finditer(re.escape(SECRET), t)]})
+        if self.path == "/documents/upload-grant":
+            sha = body["sha"]
+            port = self.server.server_address[1]
+            return self.reply(200, {"url": "http://127.0.0.1:%d/bucket" % port,
+                                    "fields": {"key": "acme/" + sha, "Content-Type": "text/plain",
+                                               "x-amz-checksum-algorithm": "SHA256",
+                                               "x-amz-checksum-sha256": base64.b64encode(bytes.fromhex(sha)).decode()},
+                                    "object_url": "http://127.0.0.1:%d/bucket/acme/%s" % (port, sha)})
+        if self.path in ("/api/conversations/capture-conversation", "/api/conversations/skip-capture"):
+            conv, thread = body.get("conversation", ""), body.get("thread", "")
+            with lock:
+                BODIES.append((self.path, body))
+                if body.get("repository") not in ORG:
+                    return self.reply(422, {"message": "Only the organisation's repositories are captured."})
+                if conv in FAIL_AFTER and sum(1 for p, b in TAKEN if b.get("conversation") == conv) >= FAIL_AFTER[conv]:
+                    return self.reply(500, {"message": "made-up outage"})
+                key = (conv, thread)
+                if body.get("after", "") == LAST.get(key, ""):
+                    LAST[key] = body.get("last", "")
+                    TAKEN.append((self.path, body))
+                    return self.reply(200, {})
+                if any(p == self.path and b.get("conversation") == conv and b.get("thread", "") == thread
+                       and b.get("after", "") == body.get("after", "") and b.get("sha") == body.get("sha")
+                       for p, b in TAKEN):
+                    return self.reply(200, {})  # the same capture again: a no-op
+                return self.reply(422, {"message": "This thread is captured through line %s: send what follows it."
+                                        % LAST.get(key, "")})
         return self.reply(404, {})
 
 server = ThreadingHTTPServer(("127.0.0.1", 0), H)
@@ -194,6 +264,13 @@ def snapshot(folder):
                 out[p] = f.read()
     return out
 
+def C_read(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
 results = []
 def check(name, ok, detail=""):
     results.append((name, bool(ok), detail))
@@ -214,6 +291,12 @@ paths = {}
 paths["s-feat"] = transcript(h, "s-feat", shop, ["feat/invoices", "feat/invoices"], extra_first=shop)
 sub = subagent(h, paths["s-feat"], "s-feat", "a1", "Explore", shop, "feat/invoices")
 paths["s-main"] = transcript(h, "s-main", shop, ["main"], start=5)
+# A made-up key in one line, for the secret check to mask before anything is uploaded.
+with open(paths["s-main"], encoding="utf-8") as f:
+    text = f.read().replace("made-up question 0", "made-up question 0, the key is %s" % SECRET)
+with open(paths["s-main"], "w", encoding="utf-8") as f:
+    f.write(text)
+os.utime(paths["s-main"], (OLD, OLD))
 paths["s-mixed"] = transcript(h, "s-mixed", shop, ["feat/invoices", "HEAD", "main"])
 # The first line's cwd is the session's folder, whatever the later lines say.
 paths["s-first-cwd"] = transcript(h, "s-first-cwd", gone, ["main", "main"])
@@ -229,7 +312,6 @@ paths["s-nofield"] = transcript(h, "s-nofield", shop, [None, None])
 paths["s-live"] = transcript(h, "s-live", shop, ["main"])
 write(state(h, "places", "s-live.json"), {"transcript": paths["s-live"], "threads": {"": {"last": "s-live-a0", "at": 0, "end": 10}}})
 paths["s-ledger"] = transcript(h, "s-ledger", shop, ["main"])
-write(state(h, "places", "s-ledger.json"), {"transcript": paths["s-ledger"], "threads": {}})
 write(state(h, "backfill", "s-ledger.json"), {"conversation": "s-ledger"})
 paths["s-ledger-held"] = transcript(h, "s-ledger-held", shop, ["main"])
 write(state(h, "backfill", "s-ledger-held.json"), {"conversation": "s-ledger-held"})
@@ -391,8 +473,192 @@ check("with Blueprint unreachable the look lists from this machine at once, the 
       r.returncode == 0 and got3.get("s-held", {}).get("state") == "to send" and time.monotonic() - start < 30,
       r.stdout[-400:] + r.stderr[-400:])
 
-r = run(h, "--send")
-check("P1 has no --send yet: an unknown argument exits 2 and sends nothing", r.returncode == 2, r.stdout + r.stderr)
+# ---- --send --------------------------------------------------------------------------------
+
+TO_SEND = {"s-feat", "s-main", "s-mixed", "s1", "s2", "s3", "s-head", "s-head-lost", "s-nofield", "s-ledger", "s-ledger-held"}
+NEVER = set(paths) - TO_SEND
+
+def captures(path="/api/conversations/capture-conversation"):
+    with lock:
+        return [b for p, b in BODIES if p == path]
+
+def posts():
+    with lock:
+        return [q for q in reqs if q["method"] == "POST"]
+
+ledgers = lambda home_: sorted(os.listdir(state(home_, "backfill"))) if os.path.isdir(state(home_, "backfill")) else []
+
+with lock:
+    reqs.clear()
+before_ledgers = ledgers(h)
+r = run(h, "--send", extra={"BLUEPRINT_CAPTURE": "off"})
+with lock:
+    asked_off = list(reqs)
+check("BLUEPRINT_CAPTURE=off: --send sends nothing, asks Blueprint nothing, writes no ledger, says why and exits non-zero",
+      r.returncode != 0 and not asked_off and "BLUEPRINT_CAPTURE=off" in r.stdout and ledgers(h) == before_ledgers,
+      "exit %d %s %s" % (r.returncode, r.stdout[-400:], [q["path"] for q in asked_off]))
+
+h2_ledgers = ledgers(h2)
+with lock:
+    reqs.clear()
+r = run(h2, "--send")
+with lock:
+    asked_nologin = list(reqs)
+check("with no login --send says how to log in, sends nothing, writes no ledger and exits non-zero",
+      r.returncode != 0 and "blueprint-pv4 login" in r.stdout and not asked_nologin and ledgers(h2) == h2_ledgers,
+      "exit %d %s %s" % (r.returncode, r.stdout[-400:], [q["path"] for q in asked_nologin]))
+
+r = run(h, "--send", "--session", "s-main")
+check("--send --session sends only the session it names",
+      r.returncode == 0 and {b["conversation"] for b in captures()} == {"s-main"}
+      and re.search(r"^sent s-main ", r.stdout, re.M) and "blueprint-backfill: 1 sent, 0 failed, 0 skipped" in r.stdout,
+      "exit %d %s %s" % (r.returncode, r.stdout[-800:], r.stderr[-400:]))
+
+FAIL_AFTER["s-mixed"] = 1
+r1 = run(h, "--send")
+FAIL_AFTER.clear()
+mixed_first = [b for b in captures() if b["conversation"] == "s-mixed"]
+check("an interrupted session fails with its reason, the rest are sent, the run exits 1 with its count",
+      r1.returncode == 1 and re.search(r"^failed s-mixed \(github.com/acme/shop, .*\): CaptureConversation was refused \(made-up outage\)", r1.stdout, re.M)
+      and re.search(r"^skipped s-main: already backfilled", r1.stdout, re.M)
+      and re.search(r"^blueprint-backfill: 9 sent, 1 failed, %d skipped$" % len(NEVER | {"s-main"}), r1.stdout, re.M)
+      and re.search(r"^skipped s-live: captured live$", r1.stdout, re.M),
+      "exit %d %s %s" % (r1.returncode, r1.stdout[-1500:], r1.stderr[-400:]))
+check("the interrupted session's ledger says it is not done, the others' say done, and --send wrote no live place",
+      C_read(state(h, "backfill", "s-mixed.json")).get("done") is False
+      and not [c for c in TO_SEND if os.path.exists(state(h, "places", c + ".json"))]
+      and all(C_read(state(h, "backfill", c + ".json")).get("done") is True for c in TO_SEND - {"s-mixed"})
+      and C_read(state(h, "backfill", "s-feat.json")).get("repository") == SHOP
+      and C_read(state(h, "backfill", "s-feat.json")).get("started_at"),
+      json.dumps({c: C_read(state(h, "backfill", c + ".json")) for c in ("s-mixed", "s-feat")})[:800])
+
+n_before = len(captures())
+r2 = run(h, "--send")
+rerun = captures()[n_before:]
+check("a re-run resumes the interrupted session after its last captured line and sends no other",
+      r2.returncode == 0 and {b["conversation"] for b in rerun} == {"s-mixed"} and rerun[0].get("after") == mixed_first[0]["last"]
+      and re.search(r"^sent s-mixed ", r2.stdout, re.M) and "1 sent, 0 failed" in r2.stdout,
+      "exit %d %s %s" % (r2.returncode, r2.stdout[-1500:], json.dumps(rerun)[:600]))
+
+n_before = len(captures())
+with lock:
+    reqs.clear()
+r3 = run(h, "--send")
+check("a third run makes no capture-conversation call: every session is already backfilled",
+      r3.returncode == 0 and len(captures()) == n_before and not posts()
+      and all(re.search(r"^skipped %s: already backfilled" % c, r3.stdout, re.M) for c in TO_SEND)
+      and "0 sent, 0 failed" in r3.stdout, r3.stdout[-1500:])
+r = run(h, "--json")
+check("the look then lists the sent sessions as backfilled",
+      all(records(r).get(c, {}).get("state") == "backfilled" for c in TO_SEND), r.stdout[-800:])
+
+every = captures() + captures("/api/conversations/skip-capture")
+check("every capture and skip body says backfilled: true",
+      every and all(b.get("backfilled") is True for b in every), json.dumps([b for b in every if b.get("backfilled") is not True])[:400])
+by = lambda c, thread="": [b for b in captures() if b["conversation"] == c and b.get("thread", "") == thread]
+check("each segment's branch is the line's own; a HEAD-only /clear successor takes its predecessor's; HEAD and a missing "
+      "gitBranch are on no branch; git's current branch (today) is never sent",
+      {b.get("branch") for b in by("s-feat")} == {"feat/invoices"} and {b.get("branch") for b in by("s2") + by("s3")} == {"feat/clear"}
+      and [b.get("branch") for p, b in TAKEN if b["conversation"] == "s-mixed"] == ["feat/invoices", None, "main"]
+      and all("branch" not in b for b in by("s-nofield") + by("s-head"))
+      and not [b for b in captures() if b.get("branch") == "today"],
+      json.dumps({c: [b.get("branch") for b in by(c)] for c in ("s-feat", "s2", "s3", "s-nofield", "s-head")})
+      + json.dumps([b.get("branch") for p, b in TAKEN if b["conversation"] == "s-mixed"]))
+check("a subagent's thread is sent with its thread id and agent type, on its line's branch",
+      [(b.get("agent_type"), b.get("branch")) for b in by("s-feat", "a1")] == [("Explore", "feat/invoices")],
+      json.dumps(by("s-feat", "a1")))
+check("no session that is not to send is ever sent: captured live (a place here, or Blueprint's), erased, open, others",
+      not {b["conversation"] for b in every} & NEVER, json.dumps(sorted({b["conversation"] for b in every} & NEVER)))
+taken_lines = []
+with lock:
+    for p, b in TAKEN:
+        data = OBJECTS.get(b.get("sha"), b"")
+        taken_lines += [json.loads(l)["uuid"] for l in data.decode().splitlines() if l.strip()]
+mixed_lines = {u for u in taken_lines if u.startswith("s-mixed-")}
+check("no line is captured twice across the interrupted run and its resume, and the interrupted session is whole",
+      len(taken_lines) == len(set(taken_lines)) and mixed_lines == {"s-mixed-%s%d" % (k, n) for n in range(3) for k in "ua"},
+      "%d lines, %d distinct; s-mixed %s" % (len(taken_lines), len(set(taken_lines)), sorted(mixed_lines)))
+with lock:
+    blobs = list(OBJECTS.values())
+check("the made-up key never reaches the uploaded bytes: the secret check masked it",
+      blobs and not [x for x in blobs if SECRET.encode() in x] and any(b"[redacted: invented-key]" in x for x in blobs),
+      "%d objects" % len(blobs))
+order = [b["conversation"] for b in captures()]
+first = lambda c: order.index(c) if c in order else -1
+check("a /clear predecessor is sent before its successor, whose first capture names it in follows",
+      0 <= first("s1") < first("s2") < first("s3") and by("s2")[0].get("follows") == "s1" and by("s3")[0].get("follows") == "s2"
+      and all("follows" not in b for b in by("s2")[1:]) and "follows" not in by("s1")[0],
+      json.dumps({c: [(b.get("follows"), b.get("after")) for b in by(c)] for c in ("s1", "s2", "s3")}))
+
+
+# ---- the look's own defects (a P1 verifier's findings) --------------------------------------
+
+h3 = home("verifier")
+p3 = {}
+# 1. A ledger never makes a gone folder or a folder with no repository sendable (D5).
+p3["v-gone"] = transcript(h3, "v-gone", gone, ["main"])
+write(state(h3, "backfill", "v-gone.json"), {"conversation": "v-gone"})
+p3["v-plain"] = transcript(h3, "v-plain", plain, ["main"])
+write(state(h3, "backfill", "v-plain.json"), {"conversation": "v-plain"})
+# 2. A live place beats a ledger: the hook owns the session (D11).
+p3["v-both"] = transcript(h3, "v-both", shop, ["main"])
+write(state(h3, "places", "v-both.json"), {"transcript": p3["v-both"], "threads": {}})
+write(state(h3, "backfill", "v-both.json"), {"conversation": "v-both"})
+# 4. A transcript that cannot be read is listed as unreadable.
+p3["v-locked"] = transcript(h3, "v-locked", shop, ["main"])
+os.chmod(p3["v-locked"], 0)
+# 5. The first /clear predecessor is a dead end (names no branch and has none before it):
+# the next clear entry's branch is taken.
+p3["v-dead"] = transcript(h3, "v-dead", shop, ["HEAD"], start=1)
+p3["v-good"] = transcript(h3, "v-good", shop, ["feat/good"], start=2)
+p3["v-multi"] = transcript(h3, "v-multi", shop, ["HEAD"], derived=[("v-dead", "clear"), ("v-good", "clear")], start=3)
+# 6. Only subagents name branches: the session's row is the one named last in time.
+p3["v-subs"] = transcript(h3, "v-subs", shop, [None], start=4)
+subs_folder = os.path.join(os.path.splitext(p3["v-subs"])[0], "subagents")
+os.makedirs(subs_folder, exist_ok=True)
+for agent, branch, minute in (("a1", "feat/later", 40), ("a2", "feat/earlier", 30)):
+    with open(os.path.join(subs_folder, "agent-%s.jsonl" % agent), "w") as f:
+        f.write(json.dumps(user("v-subs", 60, shop, branch, minute, True, agent)) + "\n")
+    with open(os.path.join(subs_folder, "agent-%s.meta.json" % agent), "w") as f:
+        json.dump({"agentType": "Explore"}, f)
+    os.utime(os.path.join(subs_folder, "agent-%s.jsonl" % agent), (OLD, OLD))
+
+r = run(h3, "--json")
+got3 = records(r)
+st3 = lambda c: got3.get(c, {}).get("state")
+check("a ledger does not make a gone folder or a folder with no repository sendable",
+      st3("v-gone") == "folder gone" and st3("v-plain") == "no repository", json.dumps({c: st3(c) for c in ("v-gone", "v-plain")}))
+check("a live place beats a ledger: the session is captured live, never backfilling",
+      st3("v-both") == "captured live", str(st3("v-both")))
+if os.geteuid() != 0:
+    rt = run(h3)
+    check("an unreadable transcript is listed as unreadable, and counted under Not sent",
+          st3("v-locked") == "unreadable" and re.search(r"Not sent: .*1 session unreadable|Not sent: .*1 unreadable", rt.stdout),
+          json.dumps(got3.get("v-locked")) + rt.stdout[-600:])
+os.chmod(p3["v-locked"], 0o600)
+check("a dead-end /clear predecessor is passed over for the next clear entry's branch",
+      got3.get("v-multi", {}).get("branches") == ["feat/good"], json.dumps(got3.get("v-multi")))
+rt = run(h3)
+check("with only subagents naming branches, the session's row is the branch named last in time",
+      re.search(r"^\s*feat/later\s+1 session\s+2 subagents", rt.stdout, re.M), rt.stdout[-1200:])
+
+# 3. Memory: a large session is summed up as it is read, never held whole.
+h4 = home("large")
+big = transcript(h4, "v-big", shop, ["main"])
+pad = "made-up padding " * 60
+with open(big, "a", encoding="utf-8") as f:
+    for n in range(1, 70001):
+        f.write(json.dumps(dict(user("v-big", n, shop, "main", 5), message={"role": "user", "content": pad})) + "\n")
+os.utime(big, (OLD, OLD))
+mb_file = os.path.getsize(big) / 1e6
+probe = ("import resource, subprocess, sys; subprocess.run(sys.argv[1:], stdout=subprocess.DEVNULL); "
+         "k = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss; "
+         "print(k / 1024 if sys.platform == 'darwin' else k)")
+peak = subprocess.run([sys.executable, "-c", probe, "sh", LAUNCHER, "--json"], capture_output=True, text=True,
+                      env=environ(h4), timeout=300).stdout.strip()
+peak_mb = float(peak or 0) / 1024
+check("a %.0f MB session is looked at in bounded memory (peak under 100 MB)" % mb_file,
+      0 < peak_mb < 100, "peak %.0f MB" % peak_mb)
 
 # ---- end of cases ------------------------------------------------------------------------
 
