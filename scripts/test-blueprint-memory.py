@@ -513,6 +513,31 @@ st = status(h)
 check("status.json is written through a temporary file of its own: a stray status.json.new in the way does not stop it",
       r.returncode == 0 and st.get("ok") is False and st.get("retry_at"), json.dumps(st))
 
+# ---- fix round: SessionStart's memory line never rewrites the seen set ---------------------
+
+def capture_mod():
+    import importlib.machinery, importlib.util
+    sys.dont_write_bytecode = True
+    loader = importlib.machinery.SourceFileLoader("bpcap_test", os.path.join(plugin, "hooks", "blueprint-capture.py"))
+    m = importlib.util.module_from_spec(importlib.util.spec_from_loader("bpcap_test", loader))
+    loader.exec_module(m)
+    return m
+
+h = failing_home("lost", 11)
+with open(state(h, "memory", "s-lost.json"), "w") as f:
+    json.dump({"seen": [LOC1, LOC2]}, f)
+lines_, keep_ = capture_mod().notices(environ(h, shop), shop, shop, "s-lost")
+r, _ = run_hook(START, {"session_id": "s-lost", "hook_event_name": "SessionStart", "source": "compact", "cwd": shop}, environ(h, shop))
+keep_()
+try:
+    seen_now = json.load(open(state(h, "memory", "s-lost.json"), encoding="utf-8")).get("seen")
+except (OSError, ValueError) as e:
+    seen_now = str(e)
+r2 = session_start(h, "s-lost")
+check("a compaction emptying the seen set while the capture's SessionStart tells memory's line: the set stays empty, and the line is still told once",
+      any(MEMORY_LINE in l for l in lines_) and seen_now == [] and r2.returncode == 0 and MEMORY_LINE not in r2.stdout,
+      "seen %r lines %r then %r" % (seen_now, lines_, r2.stdout[:300]))
+
 # ---- end of cases ------------------------------------------------------------------------
 
 server.shutdown()

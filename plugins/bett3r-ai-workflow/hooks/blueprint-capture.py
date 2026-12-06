@@ -336,7 +336,9 @@ def notices(env, project, cwd="", session_id=""):
     captures it, saying its conversations go to Blueprint and how to turn that off; one
     when secrets were masked since the last one said so; one, once per session and
     failure, when memory in every prompt has failed for MEMORY_FAILING_S (memory_trouble,
-    its mark in <state>/memory/<session>.json). keep() writes what they told to
+    its mark in <state>/memory/told/<session>.json, a file of its own: the session's seen
+    set, which the memory hook empties at a compaction, is never read or written here).
+    keep() writes what they told to
     <state>/notices/<repository>.json; the caller calls it once the lines are printed
     (blueprint-capture-worker.py's session_start), so a line never printed is said later."""
     nothing = ([], lambda: None)
@@ -362,9 +364,8 @@ def notices(env, project, cwd="", session_id=""):
                    "the status" % (masked - said, "" if masked - said == 1 else "s", repository))
         told["masked"] = masked
     memory, since = memory_trouble(env, time.time()) if record.get("captured") is True and session_id else ("", "")
-    memory_path = os.path.join(state_dir(env), "memory", slug(session_id or "unknown") + ".json")
-    memory_kept = read_json(memory_path) if memory else {}
-    if memory and memory_kept.get("told") != since:
+    told_memory = os.path.join(state_dir(env), "memory", "told", slug(session_id or "unknown") + ".json")
+    if memory and read_json(told_memory).get("told") != since:
         out.append(memory)
     else:
         memory = ""
@@ -373,8 +374,7 @@ def notices(env, project, cwd="", session_id=""):
         if len(out) > bool(bad) + bool(memory):
             write_json(told_path, told)
         if memory:
-            memory_kept["told"] = since
-            write_json(memory_path, memory_kept)
+            write_json(told_memory, {"told": since})
     return ["Blueprint: " + line for line in out], keep
 
 
