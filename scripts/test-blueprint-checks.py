@@ -559,8 +559,9 @@ check("a check holding \"KPIs this branch touches:\" and \"Scenarios not covered
 answer = lines[-1] if lines else ""
 check("the answer line names IncludeScenario and DropScenario as the plugin's MCP tools beside the five",
       all("mcp__plugin_bett3r-ai-workflow_blueprint-pv4__" + t in answer for t in TOOLS5 + ("IncludeScenario", "DropScenario")), answer[:1200])
-check("the answer line maps \"sN: drop it\" onto DropScenario (scenario sN) and including a scenario listed as not covered onto IncludeScenario with from",
-      "\"sN: drop it\"" in answer and "DropScenario (scenario sN)" in answer and "IncludeScenario" in answer and "with from set to its id" in answer
+check("the answer line maps \"sN: drop it\" onto DropScenario (scenario sN) and including a scenario listed as not covered onto IncludeScenario with from and the line's title, given, when and then, a new one without from",
+      "\"sN: drop it\"" in answer and "DropScenario (scenario sN)" in answer and "IncludeScenario" in answer and "with from set to its id and its title, given, when and then as the line gives them" in answer
+      and "title, given, when and then in their words, without from" in answer
       and "not covered" in answer, answer[:1200])
 h = home("max", captured=REPO)
 claude_json(h, {"mcpServers": {"bp-tenant": {"type": "http", "url": HOST + "/api/mcp"}}})
@@ -577,6 +578,10 @@ smissing = [w for w in ("scenario", "KPI", "once per answer", "IncludeScenario",
                         "BranchScenarios", "generation 1", "data") if w not in ssec]
 check("the blueprint-pv4 skill has a Scenarios section: what scenario and KPI lines are, asking once per answer, IncludeScenario with from, DropScenario, RepositoryScenarios, BranchScenarios",
       ssec and not smissing, "missing %s" % smissing)
+SKILL_FROM = "`from` set to its id and its title, given, when and then as the line gives them"
+check("the skill's include from memory or from the check passes from and the line's title, given, when and then (the server requires them), a drafted one without from",
+      ssec.count(SKILL_FROM) == 2 and "without `from`" in ssec and "IncludeScenario with `from` and its title, given, when and then" in skill,
+      "count %d" % ssec.count(SKILL_FROM))
 
 server.shutdown()
 for name, ok, detail in results:

@@ -61,8 +61,8 @@ SCENARIOS = (" A line labelled scenario or KPI is a behaviour the team agreed or
              "touches it and it is not already included on this branch, end your answer with one line asking "
              "whether to include it in this branch's work (at most one such question per answer; do not wait for "
              "the answer; {on_yes}).")
-SCENARIOS_YES = ("on yes call {p}IncludeScenario with from set to its id, passing repository {repository}, the "
-                 "branch you are on and generation 1")
+SCENARIOS_YES = ("on yes call {p}IncludeScenario with from set to its id and its title, given, when and then as the line gives them, passing repository "
+                 "{repository}, the branch you are on and generation 1")
 SCENARIOS_NO_TOOL = "on yes say that Blueprint's MCP tools are not connected in this session, so it cannot be included here yet"
 # The drafting rule (BP.124 D9), printed by start: the per-prompt block shows only when memory
 # has a hit, so the rule for work no memory line covers is given once a session and after

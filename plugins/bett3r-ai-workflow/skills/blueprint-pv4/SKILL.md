@@ -36,7 +36,7 @@ When Claude opens a pull request, Blueprint reads the branch's captured conversa
    - a decision they say is wrong and drop: StrikeDecision, decision dN.
    - a decision they add: AddDecision, question and choice in their words.
    - a goal they correct: FixGoal, goal in their words.
-   - `sN: drop it`: DropScenario, scenario sN; a scenario listed as not covered that they want in: IncludeScenario with `from` (see "Scenarios").
+   - `sN: drop it`: DropScenario, scenario sN; a scenario listed as not covered that they want in: IncludeScenario with `from` and its title, given, when and then (see "Scenarios").
    - `ok` (or `"ok"` or the like): AnswerCheck, with the pull request number too. It accepts the decisions not fixed, struck or added; open questions stay open.
 
    A fix, strike or addition does not close the check: after recording one, say the check stays open and that "ok" accepts the rest. Call AnswerCheck only when the person accepts the list, never as a side effect of a fix.
@@ -57,8 +57,8 @@ A scenario is a behaviour the team agreed or included (a title, and Given, When,
 
 1. **A scenario or KPI line your work touches**, not already included on this branch: end your answer with one line asking whether to include it in this branch's work. Ask once per answer at most (one such question), never wait for the answer, and do not ask again in the session about one the person declined.
 2. **Work that changes what a user can do and no memory line covers**: you may draft one scenario (a short title, Given, When and Then in the user's terms) and ask the same way. The session-start rule says so.
-3. **On yes**: IncludeScenario, passing repository, the branch you are on and generation 1, with `from` set to the memory line's id (`session:<id>#example:<id>`, `repository:<repo>#scenario:...`) for one from memory, or title, given (optional), when and then for one you drafted. Including the same one twice is a no-op.
-4. **"sN: drop it"** (in the check, or any time): DropScenario, repository, branch, generation 1 and scenario sN. A scenario the check lists as not covered that the person wants in: IncludeScenario with `from` set to its id; RepositoryScenarios lists the repository's agreed and included scenarios with their ids.
+3. **On yes**: IncludeScenario, passing repository, the branch you are on and generation 1, with `from` set to its id and its title, given, when and then as the line gives them for one from memory (`session:<id>#example:<id>`, `repository:<repo>#scenario:...`), or title, given (optional), when and then without `from` for one you drafted; title, when and then are required. Including the same one twice is a no-op.
+4. **"sN: drop it"** (in the check, or any time): DropScenario, repository, branch, generation 1 and scenario sN. A scenario the check lists as not covered that the person wants in: IncludeScenario with `from` set to its id and its title, given, when and then as the line gives them; RepositoryScenarios lists the repository's agreed and included scenarios with their ids.
 5. **What is included on this branch**: BranchScenarios (sN, title, state, who included it). A refusal (no review of the branch yet, not a capturer, a scenario with no when or then) names why; tell the person.
 
 ## Vocabulary

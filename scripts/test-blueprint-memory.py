@@ -711,8 +711,8 @@ r, _ = run_hook(UPS, prompt_payload(shop, PROMPT, "s-scen"), environ(home("scen"
 ctx = context_of(r) or ""
 mark, inside, after = between(ctx)
 head = ctx.split("\n----- ")[0] if ctx else ""
-check("a scenario and a KPI line: printed between the marks, and the instruction above them carries the scenario sentence naming IncludeScenario under this session's prefix, with from set to its id",
-      inside == ["[1] " + SC, "[2] " + KPI] and SCENARIO_WORDS in head and (PREFIX + "IncludeScenario with from set to its id") in head
+check("a scenario and a KPI line: printed between the marks, and the instruction above them carries the scenario sentence naming IncludeScenario under this session's prefix, with from set to its id and the line's title, given, when and then (the server requires title, when and then)",
+      inside == ["[1] " + SC, "[2] " + KPI] and SCENARIO_WORDS in head and (PREFIX + "IncludeScenario with from set to its id and its title, given, when and then as the line gives them") in head
       and "at most one such question per answer" in head and "do not wait for the answer" in head
       and "repository " + REPO in head and "generation 1" in head, head[-900:])
 mc = calls(before)
