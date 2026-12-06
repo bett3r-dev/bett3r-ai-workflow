@@ -387,17 +387,8 @@ class Checks:
         name; the plugin's bridge then serves nothing, BP.120) is mcp__<name>__; else the
         plugin's own blueprint-pv4 (.mcp.json), unless the project's disabledMcpServers
         names it."""
-        if self.prefix is not None:
-            return self.prefix
-        self.prefix = ""
-        try:
-            by_hand = bridge_module().added_by_hand(self.env, self.project, self.host)
-        except Exception:
-            by_hand = ""
-        if by_hand:
-            self.prefix = "mcp__%s__" % by_hand
-        elif plugin_server() and not disabled(self.env, self.project):
-            self.prefix = PLUGIN_TOOLS
+        if self.prefix is None:
+            self.prefix = tools_prefix(self.env, self.project, self.host)
         return self.prefix
 
     def show(self, timeout, out):
@@ -423,6 +414,20 @@ CONNECT = ("Blueprint's MCP tools are not connected in this session, so the answ
            "yet. Tell the person: sign this laptop in with blueprint-pv4 login --host {host}, enable "
            "plugin:" + PLUGIN_NAME + ":" + SERVER + " in /mcp, then answer the check; the "
            "bett3r-ai-workflow:blueprint-pv4 skill has the rest.")
+
+
+def tools_prefix(env, project, host):
+    """The prefix of Blueprint's MCP tool names in this session, or "" when no Blueprint MCP
+    server is in it (Checks.tools; hooks/blueprint-memory.py names the same tools)."""
+    try:
+        by_hand = bridge_module().added_by_hand(env, project, host)
+    except Exception:
+        by_hand = ""
+    if by_hand:
+        return "mcp__%s__" % by_hand
+    if plugin_server() and not disabled(env, project):
+        return PLUGIN_TOOLS
+    return ""
 
 
 def bridge_module():
