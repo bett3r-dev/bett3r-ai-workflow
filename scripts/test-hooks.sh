@@ -3306,8 +3306,10 @@ fi
 # (the same sh line starting python3 on cap-control.py, which reads the payload
 # from stdin, imports the standard-library modules the worker module imports and
 # parses the JSON), once before the hook and once after the worker's line, and
-# the median of the five hooks' times stays within the median of the ten controls
-# plus 250 ms or twice it, whichever is more. Load slows hook and control alike; a
+# each hook's time less the mean of the two controls run beside it, the median of the
+# five, stays within 250 ms or the controls' median, whichever is more. Load slows hook
+# and control alike, and pairing each hook with the controls beside it keeps load that
+# comes and goes (other suites on the machine) out of the verdict; a
 # wait anywhere in the hook (blueprint-capture.sh, the worker module's import,
 # main(), hook()) grows the hook's time and not the control's, which runs none of
 # that code.
@@ -3533,25 +3535,28 @@ if command -v python3 >/dev/null 2>&1 && command -v mkfifo >/dev/null 2>&1; then
       fi
       rm -f "$clog"
     done
-    # A hook that waits a while and gives up: the five hooks' median against the ten controls'.
+    # A hook that waits a while and gives up: each hook against the two controls beside it, the median of the five.
     cclock=$( python3 -c '
 import statistics, sys
 hooks, ctls = [[int(x) for x in a.split()] for a in sys.argv[1:3]]
 if len(hooks) != 5 or len(ctls) != 10:
     print("timed %d hooks and %d controls, expected 5 and 10" % (len(hooks), len(ctls))); sys.exit()
-h, c = statistics.median(hooks), statistics.median(ctls)
-limit = c + max(250, c)
-print("ok: hooks %d ms (median of %s), limit %d ms, controls %d ms (median of %s)" % (h, hooks, limit, c, ctls) if h <= limit else "hooks took %d ms (median of %s), over %d ms: controls (cap-control.sh) took %d ms (median of %s), plus 250 ms or twice that, whichever is more"
-      % (h, hooks, limit, c, ctls))' "$chooks" "$cctls" 2>&1 )
+# Each hook against the two controls run beside it, before and after: load that comes
+# and goes while the suite runs moves both, so the excess is what the hook adds.
+over = [hk - (ctls[2 * i] + ctls[2 * i + 1]) / 2 for i, hk in enumerate(hooks)]
+x, c = statistics.median(over), statistics.median(ctls)
+limit = max(250, c)
+print("ok: hooks %s ms, %d ms over the controls beside each (median of %s), limit %d ms, controls %s ms" % (hooks, x, [int(o) for o in over], limit, ctls) if x <= limit else "hooks took %d ms more than the controls (cap-control.sh) run beside each (median of %s), over %d ms, 250 ms or the controls median, whichever is more: hooks %s ms, controls %s ms"
+      % (x, [int(o) for o in over], limit, hooks, ctls))' "$chooks" "$cctls" 2>&1 )
     if [ -z "$cctlbad" ]; then
       pass 'the control cap-control.sh exits 0 printing nothing, all ten times'
     else
       fail 'the control cap-control.sh exits 0 printing nothing, all ten times' "$cctlbad"
     fi
     if [ "${cclock%%:*}" = ok ]; then
-      pass 'the hook takes no longer than cap-control.sh, python3 reading the payload with the same imports and none of the hook'"'"'s code, plus 250 ms or twice its time ('"${cclock#ok: }"')'
+      pass 'the hook takes no longer than the cap-control.sh runs beside it, python3 reading the payload with the same imports and none of the hook'"'"'s code, plus 250 ms or their median time ('"${cclock#ok: }"')'
     else
-      fail 'the hook takes no longer than cap-control.sh, python3 reading the payload with the same imports and none of the hook'"'"'s code, plus 250 ms or twice its time' "$cclock"
+      fail 'the hook takes no longer than the cap-control.sh runs beside it, python3 reading the payload with the same imports and none of the hook'"'"'s code, plus 250 ms or their median time' "$cclock"
     fi
 
     # The stub answers at once from here on.

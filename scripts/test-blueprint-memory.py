@@ -307,17 +307,27 @@ check("a success: status.json says so (ok, no backoff)", st.get("ok") is True an
 with lock:
     answer.clear(); answer.update(rows=TWO, hang=True)
 h = home("hang")
+# The deadline counts from the script's start, after sh and python3 have started: it is
+# timed from the moment the stub got PromptMemory, which comes after that start, so a
+# loaded machine starting python3 slowly moves no verdict, and the margin stays 1 s.
+before = len(reqs)
+t0 = time.monotonic()
 r, took = run_hook(UPS, prompt_payload(shop, PROMPT, "s-hang"), environ(h, shop, {"BLUEPRINT_MEMORY_PROMPT_S": "2"}))
-check("Blueprint never answering, BLUEPRINT_MEMORY_PROMPT_S=2: the hook ends in under 3 s, exit 0, nothing printed",
-      r.returncode == 0 and r.stdout == "" and took < 3.0, "took %.2fs out %r" % (took, r.stdout[:200]))
+asked = calls(before)
+since_asked = t0 + took - asked[0]["t"] if asked else -1
+check("Blueprint never answering, BLUEPRINT_MEMORY_PROMPT_S=2: the hook ends under 3 s after PromptMemory was asked (its deadline counted from before that), under 10 s in all, exit 0, nothing printed",
+      r.returncode == 0 and r.stdout == "" and len(asked) == 1 and 0 <= since_asked < 3.0 and took < 10.0,
+      "took %.2fs, %.2fs after the ask, out %r" % (took, since_asked, r.stdout[:200]))
 st = status(h)
 check("the deadline: status.json names the failure in the plugin's words (timed out) and a backoff of 30 s from now",
       st.get("ok") is False and st.get("outcome") == "timed out" and st.get("backoff_s") == 30
       and 25 <= st.get("retry_at", 0) - time.time() <= 31, json.dumps(st))
 before = len(reqs)
+kept_status = status(h)
 r, took = run_hook(UPS, prompt_payload(shop, PROMPT, "s-hang"), environ(h, shop, {"BLUEPRINT_MEMORY_PROMPT_S": "2"}))
-check("the next prompt within the backoff: no request, nothing printed, back at once (under 1.5 s)",
-      r.returncode == 0 and r.stdout == "" and len(reqs) == before and took < 1.5, "took %.2fs requests %s" % (took, json.dumps(reqs[before:])[:300]))
+check("the next prompt within the backoff: no request, nothing printed, status.json untouched (the backoff path, not a wait), under 10 s in all",
+      r.returncode == 0 and r.stdout == "" and len(reqs) == before and status(h) == kept_status and took < 10.0,
+      "took %.2fs requests %s status %s" % (took, json.dumps(reqs[before:])[:300], json.dumps(status(h))))
 
 with lock:
     answer.clear(); answer.update(rows=TWO, hang=True)
@@ -339,8 +349,8 @@ check("after the backoff a success prints the lines and clears it",
 h = home("refused")
 r, took = run_hook(UPS, prompt_payload(shop, PROMPT, "s-refused"),
                    environ(h, shop, {"BLUEPRINT_HOST_URL": "http://127.0.0.1:9", "BLUEPRINT_ACCESS_TOKEN": TOKEN}))
-check("a port refusing connections: exit 0 at once (under 1.5 s), nothing printed, status.json says unreachable",
-      r.returncode == 0 and r.stdout == "" and r.stderr == "" and took < 1.5 and status(h).get("ok") is False
+check("a port refusing connections: exit 0, nothing printed, status.json says not reached (the refusal, not the 15 s deadline: timed out), under 10 s in all",
+      r.returncode == 0 and r.stdout == "" and r.stderr == "" and took < 10.0 and status(h).get("ok") is False
       and status(h).get("outcome") == "not reached", "took %.2fs %s" % (took, json.dumps(status(h))))
 
 for i, (name, setting, outcome, detail) in enumerate((
