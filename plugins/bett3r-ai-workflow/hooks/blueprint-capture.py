@@ -144,6 +144,10 @@ class Unreachable(Exception):
     pass
 
 
+class TimedOut(Unreachable):
+    """Unreachable because no answer came in time (the request's bound or the deadline)."""
+
+
 class Erased(Exception):
     """Blueprint says the conversation is erased (CaptureProgress's erased)."""
 
@@ -307,6 +311,10 @@ def trouble(record, now):
 
 
 MEMORY_FAILING_S = 600  # SessionStart says memory is failing once it has failed this long (BP.123 D21)
+# The failures hooks/blueprint-memory.py names in status.json's outcome, the plugin's own
+# words: only these reach Claude's context, never text a server wrote.
+MEMORY_OUTCOME = re.compile(r"(not reached|timed out|not signed in|answered an error|refused the search|"
+                            r"unreadable answer|refused: HTTP [0-9]{3})\Z")
 
 
 def memory_trouble(env, now):
@@ -324,7 +332,8 @@ def memory_trouble(env, now):
             return "", ""
     except ValueError:
         return "", ""
-    outcome = str(status.get("outcome", "")).replace("\n", " ")
+    outcome = status.get("outcome")
+    outcome = outcome if isinstance(outcome, str) and MEMORY_OUTCOME.match(outcome) else "failed"
     return ("memory has not been reached since %s (%s): Claude works without it; BLUEPRINT_MEMORY=off turns it off"
             % (status.get("last_success") or since, outcome), since)
 
@@ -997,7 +1006,7 @@ def request(url, body, headers, method="POST"):
     whether the join or the socket's own timeout ends it first."""
     left = _deadline - time.monotonic()
     if left <= 0:
-        raise Unreachable("the send's lifetime ran out")
+        raise TimedOut("the send's lifetime ran out")
     limit = min(_request_s, left)
     late = "the send's lifetime ran out" if limit < _request_s else "no answer in %gs" % limit
     got = []
@@ -1012,13 +1021,13 @@ def request(url, body, headers, method="POST"):
                 got.append((e.code, e.read()))
         except (urllib.error.URLError, OSError, ValueError) as e:
             reason = getattr(e, "reason", e)
-            got.append(Unreachable(late if isinstance(reason, socket.timeout) else str(reason)))
+            got.append(TimedOut(late) if isinstance(reason, socket.timeout) else Unreachable(str(reason)))
 
     worker = threading.Thread(target=call, daemon=True)
     worker.start()
     worker.join(limit)
     if not got:
-        raise Unreachable(late)
+        raise TimedOut(late)
     if isinstance(got[0], Exception):
         raise got[0]
     return got[0]
@@ -1048,17 +1057,26 @@ def get_rows(host, token, path, query):
 def organisations(env, host, token, conversation, repository):
     """True when the repository is one of the organisation's, asked once a session; False
     when not; a string saying why Blueprint could not answer."""
+    captured, status = organisations_asked(env, host, token, conversation, repository)
+    if captured is None:
+        return "Blueprint's CapturedRepositories answered %d; nothing was sent" % status
+    return captured
+
+
+def organisations_asked(env, host, token, conversation, repository):
+    """(organisations' True or False, the status), or (None, the status) when Blueprint
+    could not answer: the status, 200 when kept from earlier in the session."""
     path = os.path.join(state_dir(env), "sessions", slug(conversation) + ".json")
     try:
         with open(path, encoding="utf-8") as f:
             kept = json.load(f)
         if kept.get("repository") == repository and isinstance(kept.get("captured"), bool):
-            return kept["captured"]
+            return kept["captured"], 200
     except (OSError, ValueError, AttributeError):
         pass
     status, rows = get_rows(host, token, REPOSITORIES_PATH, {"repository": repository})
     if status != 200 or rows is None:
-        return "Blueprint's CapturedRepositories answered %d; nothing was sent" % status
+        return None, status
     captured = any(r.get("repository") == repository for r in rows)
     try:
         os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
@@ -1066,7 +1084,7 @@ def organisations(env, host, token, conversation, repository):
             json.dump({"repository": repository, "captured": captured}, f)
     except OSError:
         pass
-    return captured
+    return captured, status
 
 
 def multipart(fields, data):

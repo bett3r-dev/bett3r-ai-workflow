@@ -50,7 +50,32 @@ CAP_CHARS = 6000  # the whole block, whole hits dropped from the end: never near
 
 
 class Failed(Exception):
-    """Blueprint did not answer the prompt's memory: the one line saying why."""
+    """Blueprint did not answer the prompt's memory: outcome, why in the plugin's own words
+    (one of NOT_REACHED, TIMED_OUT, NOT_SIGNED_IN, ANSWERED_ERROR, REFUSED_SEARCH,
+    UNREADABLE, or "refused: HTTP <code>"), the only words that can reach Claude (the
+    capture's SessionStart line); detail, what the server or the system said, one line, kept
+    in status.json alone for debugging."""
+
+    def __init__(self, outcome, detail=""):
+        super().__init__(outcome)
+        self.outcome, self.detail = outcome, detail
+
+
+NOT_REACHED = "not reached"
+TIMED_OUT = "timed out"
+NOT_SIGNED_IN = "not signed in"
+ANSWERED_ERROR = "answered an error"
+REFUSED_SEARCH = "refused the search"
+UNREADABLE = "unreadable answer"
+
+
+def refused(status):
+    """The outcome of an HTTP status other than 200."""
+    return NOT_SIGNED_IN if status == 401 else "refused: HTTP %d" % int(status)
+
+
+def unreachable(capture, e):
+    return Failed(TIMED_OUT if isinstance(e, capture.TimedOut) else NOT_REACHED, one_line(e.args[0] if e.args else "")[:200])
 
 
 def capture_module():
@@ -143,10 +168,11 @@ def backing_off(capture, env):
     return isinstance(retry_at, (int, float)) and time.time() < retry_at
 
 
-def note(capture, env, outcome, failed):
+def note(capture, env, outcome, failed, detail=""):
     """<state>/memory/status.json, the last outcome (D21): ok, outcome, at, last_success,
     and after a failure failures (in a row), failing_since (the first of them), backoff_s
-    and retry_at. A success clears the backoff."""
+    and retry_at, and detail when the server or the system said why. A success clears the
+    backoff."""
     path = status_path(capture, env)
     kept, now = capture.read_json(path), time.time()
     if not failed:
@@ -160,6 +186,8 @@ def note(capture, env, outcome, failed):
            "backoff_s": backoff, "retry_at": now + backoff}
     if kept.get("last_success"):
         out["last_success"] = kept["last_success"]
+    if detail:
+        out["detail"] = detail
     capture.write_json(path, out)
 
 
@@ -169,17 +197,17 @@ def ask(capture, host, token, arguments):
         status, answer = capture.post_json(host, token, MCP_PATH, {
             "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": TOOL, "arguments": arguments}})
     except capture.Unreachable as e:
-        raise Failed("Blueprint is unreachable at %s (%s)" % (host, e.args[0]))
+        raise unreachable(capture, e)
     if status != 200:
-        raise Failed("Blueprint answered %d to PromptMemory" % status)
+        raise Failed(refused(status))
     error = answer.get("error") if isinstance(answer, dict) else None
     if error is not None:
         message = error.get("message") if isinstance(error, dict) else error
-        raise Failed("Blueprint's MCP answered an error: %s" % one_line(message)[:200])
+        raise Failed(ANSWERED_ERROR, one_line(message)[:200])
     result = answer.get("result") if isinstance(answer, dict) else None
     if isinstance(result, dict) and result.get("isError"):
         said = [c.get("text") for c in result.get("content") or [] if isinstance(c, dict) and isinstance(c.get("text"), str)]
-        raise Failed("PromptMemory refused: %s" % one_line(said[0] if said else "no reason given")[:200])
+        raise Failed(REFUSED_SEARCH, one_line(said[0] if said else "")[:200])
     content = result.get("content") if isinstance(result, dict) else None
     said = [c.get("text") for c in content if isinstance(c, dict) and isinstance(c.get("text"), str)] if isinstance(content, list) else []
     try:
@@ -187,7 +215,7 @@ def ask(capture, host, token, arguments):
     except ValueError:
         rows = None
     if not isinstance(rows, list):
-        raise Failed("PromptMemory's answer held no rows")
+        raise Failed(UNREADABLE)
     return [r for r in rows if isinstance(r, dict)]
 
 
@@ -248,7 +276,7 @@ def prompt(env, raw):
     try:
         shown = memory(env, capture, project, repository, host, token, session_id, words)
     except Failed as e:
-        note(capture, env, str(e), True)
+        note(capture, env, e.outcome, True, e.detail)
         return
     if shown is None:
         return  # not the organisation's repository: nothing to say about Blueprint
@@ -261,11 +289,11 @@ def memory(env, capture, project, repository, host, token, session_id, words):
     capture._deadline = STARTED + seconds(env, "BLUEPRINT_MEMORY_PROMPT_S", PROMPT_S)
     capture._request_s = capture._deadline - time.monotonic()
     try:
-        ours = capture.organisations(env, host, token, session_id or "memory", repository)
+        ours, status = capture.organisations_asked(env, host, token, session_id or "memory", repository)
     except capture.Unreachable as e:
-        raise Failed("Blueprint is unreachable at %s (%s)" % (host, e.args[0]))
-    if isinstance(ours, str):
-        raise Failed(ours)
+        raise unreachable(capture, e)
+    if ours is None:
+        raise Failed(refused(status) if status != 200 else UNREADABLE)
     if not ours:
         return None  # a personal project: its prompt never leaves the laptop (R6, C5)
     seen = seen_of(capture, env, session_id)
