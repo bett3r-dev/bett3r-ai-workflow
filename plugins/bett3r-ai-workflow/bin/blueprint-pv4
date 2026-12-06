@@ -12,8 +12,8 @@
   blueprint-pv4 status                 the record's host and session, the sign-in, the attachment
   blueprint-pv4 disconnect             detach, stop this checkout's listener, remove the record
 
-login is RFC 8628 against pv4's device sign-in (POST /_pv4/device/code, then polls POST
-/_pv4/device/token, pv4 web/device.go); the pv4s_ token is kept owner-only (0600) in
+login is RFC 8628 against pv4's device sign-in (POST /device/code, then polls POST
+/device/token, pv4 web/device.go); the pv4s_ token is kept owner-only (0600) in
 ~/.config/blueprint-pv4/credentials.json as {"hosts": {"<scheme://host[:port]>": {"token"}}}.
 
 connect reads GET /api/session_engine/hub-cards?repository=<host/owner/repo>&discarded=false
@@ -24,7 +24,7 @@ prints CONNECT_NO_SESSION; neither writes a record, and nothing is started on th
 --session <id> records the session the host lists under that id, whatever its branch.
 
 listen sends AttachLaptop (POST /api/session_engine/session/<id>/attach-laptop) and again
-every 4 minutes, holds GET /pv4/live/session_engine/session-boards?session_id=<id>&board=map
+every 4 minutes, holds GET /live/session_engine/session-boards?session_id=<id>&board=map
 with the token as Bearer, and for each LaptopRungShown push on it prints one line,
 `Ask from <member> on session <id>: <ask>` (the ask on one line, "(… see the board)" after a
 clipped one), then sends AnswerLaptopRing {run} (.../answer-laptop-ring) for up to 8 s; a
@@ -58,10 +58,10 @@ import urllib.parse
 import urllib.request
 
 CLIENT_ID = "blueprint-cli"
-DEVICE_CODE_PATH = "/_pv4/device/code"
-DEVICE_TOKEN_PATH = "/_pv4/device/token"
-SESSION_PATH = "/_pv4/session"
-SIGN_OUT_PATH = "/_pv4/sign-out"
+DEVICE_CODE_PATH = "/device/code"
+DEVICE_TOKEN_PATH = "/device/token"
+SESSION_PATH = "/session"
+SIGN_OUT_PATH = "/sign-out"
 HUB_CARDS_PATH = "/api/session_engine/hub-cards"
 DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
 TOKEN_PREFIX = "pv4s_"
@@ -72,7 +72,7 @@ TIMEOUT = 10
 # routes, served under /api as JSON; pv4 web/live.go LivePrefix for the stream).
 SESSION_COMMAND_PATH = "/api/session_engine/session/%s/%s"
 OPEN_RINGS_PATH = "/api/session_engine/open-laptop-rings"
-BOARD_STREAM_PATH = "/pv4/live/session_engine/session-boards"
+BOARD_STREAM_PATH = "/live/session_engine/session-boards"
 BOARD = "map"
 RING_PUSH = "LaptopRungShown"
 LISTEN_PID = "blueprint-pv4-listen.pid"
