@@ -10,7 +10,7 @@ repository's memory before Claude reads it: one POST <host>/api/mcp, a JSON-RPC 
 of PromptMemory (repository, prompt, conversation), under the capture's login. The rows'
 lines are printed for Claude as hookSpecificOutput.additionalContext: a fixed instruction
 written here, never server text, then the lines between two lines carrying a mark made for
-this print (bpm-<8 hex>), then the related line. The design is blueprint-pv4's
+this print (bpm-<8 hex>), the related line last between them. The design is blueprint-pv4's
 docs/prs/2026-12-06-memory-in-every-prompt/design.md; its decisions are named Dn below.
 
 Host, token, origin, repository naming and requests are the capture's
@@ -196,9 +196,10 @@ def order(row):
 
 def block(repository, rows, prefix):
     """(the text for Claude, the locators it shows) of the rows, or ("", []): the fixed
-    instruction, the hits' lines between two lines carrying a mark made for this print,
-    which no server line holds, then the related line; whole hits dropped from the end
-    until it fits CAP_CHARS. No hit, nothing."""
+    instruction, then between two lines carrying a mark made for this print, which no
+    server line holds, the hits' lines and last the related line (the "more" row, server
+    text like any line, so inside the marks and cleaned the same); whole hits dropped
+    from the end until it fits CAP_CHARS. No hit, nothing, whatever the related line."""
     rows = sorted(rows, key=order)
     hits = [r for r in rows if r.get("kind") == "hit" and one_line(r.get("line", ""))]
     more = [m for m in (one_line(r.get("line", "")) for r in rows if r.get("kind") == "more") if m][:1]
@@ -208,7 +209,7 @@ def block(repository, rows, prefix):
         mark = "bpm-" + os.urandom(4).hex()
     head = INSTRUCTION.format(repository=repository, mark=mark) + (TOOLS.format(p=prefix) if prefix else "")
     while lines:
-        text_ = "\n".join([head, "----- %s -----" % mark] + lines + ["----- %s -----" % mark] + more)
+        text_ = "\n".join([head, "----- %s -----" % mark] + lines + more + ["----- %s -----" % mark])
         if len(text_) <= CAP_CHARS:
             return text_, [text(r, "locator") for r in hits[:len(lines)] if text(r, "locator")]
         lines.pop()
