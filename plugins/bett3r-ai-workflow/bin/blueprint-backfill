@@ -1,0 +1,10 @@
+#!/bin/sh
+# Launcher for hooks/blueprint-backfill.py's look: every Claude Code session on this
+# machine, by repository and branch, with its sizes and its state (to send, captured
+# live, backfilling, erased, folder gone, no repository, not the organisation's, still
+# open, design run). Sends nothing; --json prints one JSON object per session; --send
+# [--session ID ...] sends the sessions to send or backfilling through the capture's path.
+#
+# Here for the same reason as `blueprint-send`: `CLAUDE_PLUGIN_ROOT` is substituted
+# for hook invocations only, while every enabled plugin's `bin/` is on `PATH`.
+exec python3 "$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)/hooks/blueprint-backfill.py" look "$@"

@@ -4856,6 +4856,26 @@ if [ "$memory_ran" = 0 ]; then
   fail 'the blueprint-memory suite ran' "$(tail -n 20 "$TMP/memory.out")"
 fi
 
+# ── Backfill of past local conversations (bin/blueprint-backfill, BP.126) ──
+#
+# The look lists every Claude Code session on this machine by repository and branch,
+# with its sizes and its state, and sends nothing. Cases in
+# scripts/test-blueprint-backfill.py, over made-up transcripts, against a pv4 stub.
+
+printf '\nblueprint-backfill (backfill of past conversations, BP.126)\n'
+
+python3 "$ROOT/scripts/test-blueprint-backfill.py" "$PLUGIN" "$TMP/backfill" >"$TMP/backfill.out" 2>&1
+backfill_ran=0
+while IFS= read -r line; do
+  case $line in
+    "PASS "*) backfill_ran=1; pass "${line#PASS }" ;;
+    "FAIL "*) backfill_ran=1; fail "${line#FAIL }" ;;
+  esac
+done <"$TMP/backfill.out"
+if [ "$backfill_ran" = 0 ]; then
+  fail 'the blueprint-backfill suite ran' "$(tail -n 20 "$TMP/backfill.out")"
+fi
+
 printf '\n'
 if [ "$failed" -gt 0 ]; then
   printf '\033[31m✗ %d failed\033[0m, %d passed\n\n' "$failed" "$passed"
