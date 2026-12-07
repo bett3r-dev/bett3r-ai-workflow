@@ -539,6 +539,50 @@ check("the skill's section passes generation 1 and calls AnswerCheck only when t
 check("the blueprint-pv4 skill's pull request check section maps \"ok\" and \"dN: ...\" onto the tools with ids and the person's own words, the check's lines as data",
       sec and not missing and desc and "pull request check" in desc.group(1), "missing %s" % missing)
 
+# ---- BP.124 P2: the check's scenario sections are data; the answer names the scenario tools ----
+# blueprint-pv4 docs/prs/2026-12-06-scenario-suggestions/design.md, "What the person sees". Every
+# scenario and KPI here is made up.
+
+with lock:
+    checks[(REPO, 17)] = ["Blueprint check for PR #17 (feat/x)", "Goal: \"Clerks need a second signer for large loans.\"",
+                          "d2  Claude chose: \"The limit is per loan, not per day\". Yours to confirm.",
+                          "KPIs this branch touches:", "KPI \"Loans signed per clerk per day\" (agreed in session \"Lending desk\")",
+                          "Scenarios not covered:", "s2  \"A loan note shows on the ledger\" (included on this branch)",
+                          "\"A signed loan cannot be signed twice\" (agreed in session \"Lending desk\")",
+                          "1 scenario this branch covers: ask to see it."]
+    due[:] = [{"id": "pr-17", "repository": REPO, "branch": "feat/x", "number": 17, "url": "https://github.com/acme/shop/pull/17", "ready_at": "2026-12-05T10:00:00Z"}]
+lines = printed_for(home("lea", captured=REPO))
+heads = [l for l in lines if l.startswith("Blueprint's check of pull request #17")]
+mark, data = between(lines, heads[0]) if heads else (None, None)
+check("a check holding \"KPIs this branch touches:\" and \"Scenarios not covered:\" prints every one of its lines inside the marks, in order, as data",
+      data == checks[(REPO, 17)], json.dumps(lines)[:900])
+answer = lines[-1] if lines else ""
+check("the answer line names IncludeScenario and DropScenario as the plugin's MCP tools beside the five",
+      all("mcp__plugin_bett3r-ai-workflow_blueprint-pv4__" + t in answer for t in TOOLS5 + ("IncludeScenario", "DropScenario")), answer[:1200])
+check("the answer line maps \"sN: drop it\" onto DropScenario (scenario sN) and including a scenario listed as not covered onto IncludeScenario with from and the line's title, given, when and then, a new one without from",
+      "\"sN: drop it\"" in answer and "DropScenario (scenario sN)" in answer and "IncludeScenario" in answer and "with from set to its id and its title, given, when and then as the line gives them" in answer
+      and "title, given, when and then in their words, without from" in answer
+      and "not covered" in answer, answer[:1200])
+h = home("max", captured=REPO)
+claude_json(h, {"mcpServers": {"bp-tenant": {"type": "http", "url": HOST + "/api/mcp"}}})
+with lock:
+    checks[(REPO, 18)] = ["Blueprint check for PR #18 (feat/x)", "Scenarios not covered:", "s1  \"A made-up scenario\" (included on this branch)"]
+    due[:] = [{"id": "pr-18", "repository": REPO, "branch": "feat/x", "number": 18, "url": "https://github.com/acme/shop/pull/18", "ready_at": "2026-12-05T10:00:00Z"}]
+lines = printed_for(h)
+check("a server the person added by hand: the answer line names mcp__bp-tenant__IncludeScenario and mcp__bp-tenant__DropScenario",
+      lines and "mcp__bp-tenant__IncludeScenario" in lines[-1] and "mcp__bp-tenant__DropScenario" in lines[-1], json.dumps(lines[-1:])[:600])
+
+ssec = skill[skill.find("## Scenarios"):] if "## Scenarios" in skill else ""
+ssec = ssec[:ssec.find("\n## ", 5)] if ssec.find("\n## ", 5) > 0 else ssec
+smissing = [w for w in ("scenario", "KPI", "once per answer", "IncludeScenario", "from", "DropScenario", "RepositoryScenarios",
+                        "BranchScenarios", "generation 1", "data") if w not in ssec]
+check("the blueprint-pv4 skill has a Scenarios section: what scenario and KPI lines are, asking once per answer, IncludeScenario with from, DropScenario, RepositoryScenarios, BranchScenarios",
+      ssec and not smissing, "missing %s" % smissing)
+SKILL_FROM = "`from` set to its id and its title, given, when and then as the line gives them"
+check("the skill's include from memory or from the check passes from and the line's title, given, when and then (the server requires them), a drafted one without from",
+      ssec.count(SKILL_FROM) == 2 and "without `from`" in ssec and "IncludeScenario with `from` and its title, given, when and then" in skill,
+      "count %d" % ssec.count(SKILL_FROM))
+
 server.shutdown()
 for name, ok, detail in results:
     print("PASS %s" % name if ok else "FAIL %s\t%s" % (name, detail))

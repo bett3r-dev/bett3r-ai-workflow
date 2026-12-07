@@ -70,6 +70,11 @@ class H(BaseHTTPRequestHandler):
         u = urlsplit(self.path)
         q = {k: v[0] for k, v in parse_qs(u.query).items()}
         log({"method": "GET", "path": u.path, "query": q, "auth": self.headers.get("Authorization", "")})
+        with lock:
+            org_hang = answer.get("org_hang")
+        if org_hang:
+            time.sleep(30)
+            return
         if self.headers.get("Authorization", "") != "Bearer " + TOKEN:
             return self.reply(401, {"message": "the bearer is unknown"})
         if u.path == "/api/conversations/captured-repositories":
@@ -413,11 +418,11 @@ _, n3, third = seen_sent(h, "s-seen-other")
 check("another session id sends none", n3 == 1 and not third, repr(third))
 r, took = run_hook(START, {"session_id": "s-seen", "hook_event_name": "SessionStart", "source": "resume", "cwd": shop}, environ(h, shop))
 _, _, resumed = seen_sent(h, "s-seen")
-check("a SessionStart of source resume keeps the set", r.returncode == 0 and r.stdout == "" and isinstance(resumed, str) and LOC1 in resumed, repr(resumed))
+check("a SessionStart of source resume keeps the set", r.returncode == 0 and isinstance(resumed, str) and LOC1 in resumed, repr(resumed))
 r, took = run_hook(START, {"session_id": "s-seen", "hook_event_name": "SessionStart", "source": "compact", "cwd": shop}, environ(h, shop))
 _, n4, compacted = seen_sent(h, "s-seen")
-check("after a SessionStart of source compact for the session (exit 0, nothing printed), the next prompt sends none",
-      r.returncode == 0 and r.stdout == "" and took < 5 and n4 == 1 and not compacted, "exit %s out %r seen %r" % (r.returncode, r.stdout, compacted))
+check("after a SessionStart of source compact for the session (exit 0), the next prompt sends none",
+      r.returncode == 0 and took < 5 and n4 == 1 and not compacted, "exit %s out %r seen %r" % (r.returncode, r.stdout, compacted))
 
 h = home("many")
 os.makedirs(state(h, "memory"), exist_ok=True)
@@ -686,6 +691,144 @@ for name, a in (("no hit", {"rows": []}), ("a related line alone", {"rows": rows
     quiet.append((name, r.returncode, r.stdout, r.stderr))
 check("nothing added, no line: no hit, a related line alone, a 500 and an unknown tool each print nothing at all, on stdout or stderr",
       all(code == 0 and o == "" and e == "" for _, code, o, e in quiet), repr(quiet)[:600])
+
+# ---- BP.124 P1: scenario and KPI lines, and the drafting rule at SessionStart -------------
+# blueprint-pv4 docs/prs/2026-12-06-scenario-suggestions/design.md, "The plugin" (D9, D10, D24):
+# the block's instruction gains one sentence for scenario and KPI lines; the memory hook's
+# start mode prints the drafting rule as SessionStart additionalContext, in an organisation
+# repository with memory on and a login. Every scenario and KPI here is made up.
+
+PREFIX = "mcp__plugin_bett3r-ai-workflow_blueprint-pv4__"
+SCENARIO_WORDS = "A line labelled scenario or KPI is a behaviour the team agreed or included"
+SC = "scenario · session:6f1cmadeup#example:e3 · agreed in session \"Lending desk\" by Ida Moss, 2026-11-20 · A loan over 900 EUR needs a second signer. Given a loan of 950 EUR When the clerk submits it Then it waits for a second signer"
+KPI = "KPI · session:6f1cmadeup#example:o1 · agreed in session \"Lending desk\" by Ida Moss, 2026-11-20 · Loans signed per clerk per day. Measures: rate (per day) of LoanSigned. Expected: up from 12 to 15 within 28 days"
+SC_ROWS = rows_of(("observation", "session:6f1cmadeup#example:e3", SC), ("observation", "session:6f1cmadeup#example:o1", KPI))
+
+with lock:
+    answer.clear(); answer["rows"] = SC_ROWS
+before = len(reqs)
+r, _ = run_hook(UPS, prompt_payload(shop, PROMPT, "s-scen"), environ(home("scen"), shop))
+ctx = context_of(r) or ""
+mark, inside, after = between(ctx)
+head = ctx.split("\n----- ")[0] if ctx else ""
+check("a scenario and a KPI line: printed between the marks, and the instruction above them carries the scenario sentence naming IncludeScenario under this session's prefix, with from set to its id and the line's title, given, when and then (the server requires title, when and then)",
+      inside == ["[1] " + SC, "[2] " + KPI] and SCENARIO_WORDS in head and (PREFIX + "IncludeScenario with from set to its id and its title, given, when and then as the line gives them") in head
+      and "at most one such question per answer" in head and "do not wait for the answer" in head
+      and "repository " + REPO in head and "generation 1" in head, head[-900:])
+mc = calls(before)
+args = ((mc[0]["body"].get("params") or {}).get("arguments") or {}) if mc else {}
+check("the arguments sent are unit 4's: repository, prompt and conversation, no branch (D7)",
+      len(mc) == 1 and sorted(args) == ["conversation", "prompt", "repository"], json.dumps(args)[:400])
+
+h = home("scen-notools")
+os.makedirs(os.path.join(h, ".claude"), exist_ok=True)
+with open(os.path.join(h, ".claude", ".claude.json"), "w") as f:
+    json.dump({"projects": {shop: {"disabledMcpServers": ["plugin:bett3r-ai-workflow:blueprint-pv4"]}}}, f)
+r, _ = run_hook(UPS, prompt_payload(shop, PROMPT, "s-scen-notools"), environ(h, shop))
+ctx = context_of(r) or ""
+check("with no Blueprint MCP server in the session the scenario sentence is still there and names no tool",
+      SCENARIO_WORDS in ctx and "IncludeScenario" not in ctx and "mcp__" not in ctx and "[1] " + SC in ctx, ctx[:1200])
+
+DRAFT_WORDS = "changes what a user can do"
+
+def start_context(r):
+    """additionalContext of the start hook's one JSON object (hookEventName SessionStart), or None."""
+    try:
+        out = json.loads(r.stdout)
+    except ValueError:
+        return None
+    spec = out.get("hookSpecificOutput") if isinstance(out, dict) else None
+    if not isinstance(spec, dict) or spec.get("hookEventName") != "SessionStart" or sorted(out) != ["hookSpecificOutput"]:
+        return None
+    ctx = spec.get("additionalContext")
+    return ctx if isinstance(ctx, str) else None
+
+def start_payload(cwd, session, source):
+    return {"session_id": session, "transcript_path": os.path.join(work, session + ".jsonl"), "cwd": cwd,
+            "hook_event_name": "SessionStart", "source": source}
+
+with lock:
+    answer.clear(); answer["rows"] = TWO
+h = home("draft")
+before = len(reqs)
+r, took = run_hook(START, start_payload(shop, "s-draft", "startup"), environ(h, shop))
+ctx = start_context(r)
+made = reqs[before:]
+check("SessionStart (startup) in an organisation repository: one JSON object whose SessionStart additionalContext is the drafting rule, naming IncludeScenario under this session's prefix, exit 0",
+      r.returncode == 0 and ctx is not None and DRAFT_WORDS in ctx and "no Blueprint memory line" in ctx
+      and (PREFIX + "IncludeScenario") in ctx and "at most one such question per answer" in ctx and "repository " + REPO in ctx
+      and "generation 1" in ctx and r.stderr == "" and took < 5,
+      "exit %s took %.2f out %r err %r" % (r.returncode, took, r.stdout[:600], r.stderr[:200]))
+check("SessionStart asks Blueprint only whether the repository is the organisation's, never PromptMemory",
+      [q["path"] for q in made] == ["/api/conversations/captured-repositories"], json.dumps(made)[:400])
+before = len(reqs)
+r, _ = run_hook(UPS, prompt_payload(shop, PROMPT, "s-draft"), environ(h, shop))
+check("the same session's prompt asks no organisation question again (SessionStart's answer is kept for the session)",
+      [q["path"] for q in reqs[before:]] == ["/api/mcp"], json.dumps(reqs[before:])[:400])
+for source in ("resume", "clear", "compact"):
+    before = len(reqs)
+    r, _ = run_hook(START, start_payload(shop, "s-draft", source), environ(h, shop))
+    check("SessionStart of source %s in an organisation repository prints the drafting rule, asking Blueprint nothing more" % source,
+          r.returncode == 0 and DRAFT_WORDS in (start_context(r) or "") and len(reqs) == before, "out %r" % r.stdout[:300])
+r, _ = run_hook(START, start_payload(shop, "s-draft", "made-up-source"), environ(h, shop))
+check("SessionStart of a source it does not know prints nothing", r.returncode == 0 and r.stdout == "", r.stdout[:300])
+
+h = home("draft-record")
+slug = re.sub(r"[^A-Za-z0-9._-]", "_", REPO) + ".json"
+os.makedirs(state(h, "repositories"), exist_ok=True)
+with open(state(h, "repositories", slug), "w") as f:
+    json.dump({"repository": REPO, "captured": True}, f)
+before = len(reqs)
+r, _ = run_hook(START, start_payload(shop, "s-draft-record", "startup"), environ(h, shop))
+check("a repository the capture's record already holds as the organisation's: the rule is printed with no request at all",
+      DRAFT_WORDS in (start_context(r) or "") and len(reqs) == before, json.dumps(reqs[before:])[:300])
+
+h = home("draft-compact")
+os.makedirs(state(h, "memory"), exist_ok=True)
+with open(state(h, "memory", "s-draft-compact.json"), "w") as f:
+    json.dump({"seen": [LOC1, LOC2]}, f)
+r, _ = run_hook(START, start_payload(shop, "s-draft-compact", "compact"), environ(h, shop))
+try:
+    seen_now = json.load(open(state(h, "memory", "s-draft-compact.json"), encoding="utf-8")).get("seen")
+except (OSError, ValueError) as e:
+    seen_now = str(e)
+check("SessionStart of source compact prints the drafting rule and empties the seen set",
+      DRAFT_WORDS in (start_context(r) or "") and seen_now == [], "seen %r out %r" % (seen_now, r.stdout[:300]))
+
+h = home("draft-notools")
+os.makedirs(os.path.join(h, ".claude"), exist_ok=True)
+with open(os.path.join(h, ".claude", ".claude.json"), "w") as f:
+    json.dump({"projects": {shop: {"disabledMcpServers": ["plugin:bett3r-ai-workflow:blueprint-pv4"]}}}, f)
+r, _ = run_hook(START, start_payload(shop, "s-draft-notools", "startup"), environ(h, shop))
+ctx = start_context(r) or ""
+check("with no Blueprint MCP server in the session the drafting rule names no tool", DRAFT_WORDS in ctx and "IncludeScenario" not in ctx and "mcp__" not in ctx, ctx[:900])
+
+def start_silent(name, payload, env):
+    before = len(reqs)
+    r, took = run_hook(START, payload, env)
+    with lock:
+        made = reqs[before:]
+    check(name, r.returncode == 0 and r.stdout == "" and r.stderr == "", "exit %s out %r requests %s" % (r.returncode, r.stdout[:200], json.dumps(made)[:300]))
+    return made, took
+
+made, _ = start_silent("SessionStart in a personal project (a repository CapturedRepositories does not list): nothing printed",
+                       start_payload(other, "s-draft-personal", "startup"), environ(home("draft-personal"), other))
+check("there SessionStart asks only the organisation question", [q["path"] for q in made] == ["/api/conversations/captured-repositories"], json.dumps(made)[:300])
+made, _ = start_silent("SessionStart with BLUEPRINT_MEMORY=off: nothing printed", start_payload(shop, "s-draft-off", "startup"),
+                       environ(home("draft-off"), shop, {"BLUEPRINT_MEMORY": "off"}))
+check("with BLUEPRINT_MEMORY=off SessionStart sends no request", made == [], json.dumps(made)[:300])
+made, _ = start_silent("SessionStart with no login on this laptop: nothing printed", start_payload(shop, "s-draft-nologin", "startup"),
+                       environ(home("draft-nologin", token=None), shop))
+check("with no login SessionStart sends no request", made == [], json.dumps(made)[:300])
+start_silent("SessionStart in a checkout with no origin: nothing printed", start_payload(bare, "s-draft-bare", "startup"), environ(home("draft-bare"), bare))
+start_silent("SessionStart in a Blueprint design worktree: nothing printed", start_payload(design, "s-draft-design", "startup"), environ(home("draft-design"), design))
+with lock:
+    answer.clear(); answer["org_hang"] = True
+made, took = start_silent("SessionStart with Blueprint never answering the organisation question: nothing printed",
+                          start_payload(shop, "s-draft-hang", "startup"), environ(home("draft-hang"), shop))
+with lock:
+    answer.clear()
+check("SessionStart with Blueprint never answering ends within its bound (3 s asked, under 4.5 s in all, hooks.json gives 5 s)", took < 4.5, "took %.2fs" % took)
 
 # ---- end of cases ------------------------------------------------------------------------
 
