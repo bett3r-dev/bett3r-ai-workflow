@@ -50,6 +50,9 @@ OBJECTS = {}
 BODIES = []
 FAIL_AFTER = {}
 SECRET = "sk-test-0000"
+# conversation -> whether its first capture or skip taken was backfilled (the Conversation's
+# mark, BP.126 D8), which CaptureProgress answers as backfilled (BP.151).
+MARK = {}
 # conversation -> its transcript, touched (written now) when Blueprint is asked its progress.
 TOUCH = {}
 
@@ -86,7 +89,8 @@ class H(BaseHTTPRequestHandler):
             if conv in progress:
                 return self.reply(200, progress[conv])
             with lock:
-                rows = [{"thread": t, "last": l} for (c, t), l in sorted(LAST.items()) if c == conv]
+                rows = [{"thread": t, "last": l, "backfilled": MARK.get(conv, False)}
+                        for (c, t), l in sorted(LAST.items()) if c == conv]
             return self.reply(200, rows)
         return self.reply(404, {})
     def do_POST(self):
@@ -135,6 +139,7 @@ class H(BaseHTTPRequestHandler):
                 key = (conv, thread)
                 if body.get("after", "") == LAST.get(key, ""):
                     LAST[key] = body.get("last", "")
+                    MARK.setdefault(conv, body.get("backfilled") is True)
                     TAKEN.append((self.path, body))
                     return self.reply(200, {})
                 if any(p == self.path and b.get("conversation") == conv and b.get("thread", "") == thread
@@ -734,6 +739,40 @@ shutil.copytree(state(h6, "places"), state(h7, "places"))
 r = run(h7)
 check("with no login and every session placed here, the look still says it is not signed in",
       "Not signed in" in r.stdout, r.stdout[-800:])
+
+# ---- a backfill whose ledger is gone (BP.151, D15) -------------------------------------------
+
+h8 = home("ledgerlost")
+# A session this machine backfilled, its ledger then lost: Blueprint says its capture was backfilled.
+transcript(h8, "g-lost", shop, ["main", "main"])
+r = run(h8, "--send", "--session", "g-lost")
+sent_lost = LAST.get(("g-lost", "")) == "g-lost-a1"
+os.remove(state(h8, "backfill", "g-lost.json"))
+# A leftover ledger that does not say Blueprint held nothing, and Blueprint says backfilled.
+transcript(h8, "g-stale", shop, ["main"])
+write(state(h8, "backfill", "g-stale.json"), {"conversation": "g-stale", "done": False})
+progress["g-stale"] = [{"thread": "", "last": "g-stale-a0", "backfilled": True}]
+# Captured live elsewhere: Blueprint says not backfilled.
+transcript(h8, "g-live", shop, ["main"])
+progress["g-live"] = [{"thread": "", "last": "g-live-a0", "backfilled": False}]
+# An older server, whose CaptureProgress answers no backfilled: today's state.
+transcript(h8, "g-older", shop, ["main"])
+progress["g-older"] = [{"thread": "", "last": "g-older-a0"}]
+r = run(h8, "--json")
+got8 = {c: o.get("state") for c, o in records(r).items()}
+check("a backfill whose ledger is gone is backfilled, not held by Blueprint, when CaptureProgress says its capture was "
+      "backfilled; a leftover ledger Blueprint's rows outrank too",
+      sent_lost and got8.get("g-lost") == "backfilled" and got8.get("g-stale") == "backfilled", json.dumps(got8))
+check("a session Blueprint says was captured live, or an answer with no backfilled (an older server), is held by Blueprint",
+      got8.get("g-live") == "held by Blueprint" and got8.get("g-older") == "held by Blueprint", json.dumps(got8))
+r = run(h8)
+check("the text look counts the backfill whose ledger is gone as backfilled",
+      re.search(r"^  2 sessions held by Blueprint, 2 backfilled$", r.stdout, re.M), r.stdout[-800:])
+before8 = len(TAKEN)
+r = run(h8, "--send", "--session", "g-lost", "--session", "g-stale")
+check("--send sends nothing of it and says it is already backfilled",
+      len(TAKEN) == before8 and re.search(r"^skipped g-lost: already backfilled; nothing to send$", r.stdout, re.M)
+      and re.search(r"^skipped g-stale: already backfilled; nothing to send$", r.stdout, re.M), r.stdout[-800:])
 
 # ---- end of cases ------------------------------------------------------------------------
 
