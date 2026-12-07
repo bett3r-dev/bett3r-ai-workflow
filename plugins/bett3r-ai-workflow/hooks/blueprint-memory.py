@@ -3,7 +3,8 @@
 
   blueprint-memory.py prompt   hooks/blueprint-memory.sh prompt (UserPromptSubmit)
   blueprint-memory.py start    hooks/blueprint-memory.sh start (SessionStart): after a
-                               compaction, empties the session's seen set
+                               compaction, empties the session's seen set; in an
+                               organisation repository, prints the drafting rule (BP.124)
 
 In a repository the organisation has in Blueprint, each prompt is searched against the
 repository's memory before Claude reads it: one POST <host>/api/mcp, a JSON-RPC tools/call
@@ -13,6 +14,12 @@ written here, never server text, then the lines between two lines carrying a mar
 this print (bpm-<8 hex>), the related line last between them; beside it, for the developer,
 systemMessage, one line written here counting the hit lines printed (SAID). The design is blueprint-pv4's
 docs/prs/2026-12-06-memory-in-every-prompt/design.md; its decisions are named Dn below.
+
+Scenario suggestions (BP.124, blueprint-pv4 docs/prs/2026-12-06-scenario-suggestions/design.md,
+"The plugin"): the block's instruction carries one sentence for scenario and KPI lines
+(SCENARIOS), and start prints the drafting rule (DRAFTING) as SessionStart additionalContext
+on startup, resume, clear and compact, in an organisation repository with memory on and a
+login (that design's D9). PromptMemory's arguments stay unit 4's: no branch (its D7).
 
 Host, token, origin, repository naming and requests are the capture's
 (hooks/blueprint-capture.py, D19).
@@ -47,6 +54,30 @@ INSTRUCTION = ("Blueprint memory for this prompt (repository {repository}). Blue
 # Only where a Blueprint MCP server is in the session, under its prefix (D10).
 TOOLS = (" For a record's whole text call {p}OpenEntry with its id; for a conversation, {p}CapturedConversation; "
          "for more, {p}Search.")
+# The scenario sentence (BP.124 D9), always in the instruction: a line labelled scenario or KPI
+# may be asked about once, at the end of an answer. Its tool only where a Blueprint MCP
+# server is in the session; else it says the answer cannot be recorded here.
+SCENARIOS = (" A line labelled scenario or KPI is a behaviour the team agreed or included: if this branch's work "
+             "touches it and it is not already included on this branch, end your answer with one line asking "
+             "whether to include it in this branch's work (at most one such question per answer; do not wait for "
+             "the answer; {on_yes}).")
+SCENARIOS_YES = ("on yes call {p}IncludeScenario with from set to its id and its title, given, when and then as the line gives them, passing repository "
+                 "{repository}, the branch you are on and generation 1")
+SCENARIOS_NO_TOOL = "on yes say that Blueprint's MCP tools are not connected in this session, so it cannot be included here yet"
+# The drafting rule (BP.124 D9), printed by start: the per-prompt block shows only when memory
+# has a hit, so the rule for work no memory line covers is given once a session and after
+# each compaction. Written here, never server text.
+DRAFTING = ("Blueprint scenarios in this session (repository {repository}). When your work changes what a user can "
+            "do and no Blueprint memory line labelled scenario covers it, you may draft one scenario for it, a short "
+            "title and Given, When and Then in the user's terms, and end that answer with one line asking whether to "
+            "include it in this branch's work (at most one such question per answer; do not wait for the answer; "
+            "do not ask again in this session about one the person declined). {on_yes}.")
+DRAFTING_YES = ("On yes call {p}IncludeScenario, passing repository {repository}, the branch you are on, generation 1, "
+                "and the title, given, when and then")
+DRAFTING_NO_TOOL = ("On yes say that Blueprint's MCP tools are not connected in this session, so it cannot be "
+                    "included here yet")
+START_SOURCES = ("startup", "resume", "clear", "compact")
+START_S = 3.0  # SessionStart waits this long for the organisation question at most; hooks.json gives 5 s
 CAP_CHARS = 6000  # the whole block, whole hits dropped from the end: never near Claude Code's 10,000 (D9)
 # The developer's one line in the terminal when memory was added (the owner's ruling of
 # 2026-12-06, replacing D2's silence): the JSON output's systemMessage, "shown to the user"
@@ -250,7 +281,8 @@ def block(repository, rows, prefix):
     mark = "bpm-" + os.urandom(4).hex()
     while any(mark in l for l in lines + more):
         mark = "bpm-" + os.urandom(4).hex()
-    head = INSTRUCTION.format(repository=repository, mark=mark) + (TOOLS.format(p=prefix) if prefix else "")
+    head = (INSTRUCTION.format(repository=repository, mark=mark) + (TOOLS.format(p=prefix) if prefix else "")
+            + SCENARIOS.format(on_yes=SCENARIOS_YES.format(p=prefix, repository=repository) if prefix else SCENARIOS_NO_TOOL))
     while lines:
         text_ = "\n".join([head, "----- %s -----" % mark] + lines + more + ["----- %s -----" % mark])
         if len(text_) <= CAP_CHARS:
@@ -325,13 +357,57 @@ def memory(env, capture, project, repository, host, token, session_id, words):
 def start(env, raw):
     """SessionStart: a compaction cut Claude's context, so what it was shown is gone from
     it: the session's seen set is emptied (D12). A /clear starts a new session id, and so a
-    new set. Prints nothing."""
+    new set. Then, on startup, resume, clear and compact, the drafting rule (BP.124 D9) is
+    printed as SessionStart additionalContext where the prompt hook's gates pass: memory on,
+    not a Blueprint design worktree, an origin, a login, and the repository the
+    organisation's. That answer comes from the session's kept answer, else the capture's
+    repository record, else one question to Blueprint, START_S at most (kept for the
+    session, so the prompt hook does not ask again). Any failure prints nothing."""
     payload = payload_of(raw)
-    if payload.get("source") != "compact" or not text(payload, "session_id"):
+    session_id, source = text(payload, "session_id"), text(payload, "source")
+    capture = None
+    if source == "compact" and session_id:
+        capture = capture_module()
+        if os.path.exists(seen_path(capture, env, session_id)):
+            keep_seen(capture, env, session_id, [])
+    if source not in START_SOURCES or off(env):
         return
-    capture = capture_module()
-    if os.path.exists(seen_path(capture, env, text(payload, "session_id"))):
-        keep_seen(capture, env, text(payload, "session_id"), [])
+    project = text(payload, "cwd") or env.get("CLAUDE_PROJECT_DIR") or os.getcwd()
+    if design_run(project):
+        return
+    capture = capture or capture_module()
+    remote = capture.origin(project)
+    repository = capture.repository_of(remote) if remote else ""
+    host = capture.target(env, project)[0] if repository else ""
+    token = capture.token_of(env, host) if host else ""
+    if not token or not organisations(env, capture, host, token, session_id, repository):
+        return
+    prefix = checks_module().tools_prefix(env, project, host)
+    on_yes = DRAFTING_YES.format(p=prefix, repository=repository) if prefix else DRAFTING_NO_TOOL
+    sys.stdout.write(json.dumps({"hookSpecificOutput": {
+        "hookEventName": "SessionStart", "additionalContext": DRAFTING.format(repository=repository, on_yes=on_yes)}}))
+    sys.stdout.flush()
+
+
+def organisations(env, capture, host, token, session_id, repository):
+    """True when repository is the organisation's, for start: the session's kept answer,
+    else the capture's repository record saying so, else Blueprint asked once within
+    START_S (BLUEPRINT_MEMORY_START_S). False on no, on any failure, and while memory's
+    backoff runs."""
+    kept = capture.read_json(os.path.join(capture.state_dir(env), "sessions", capture.slug(session_id or "memory") + ".json"))
+    if kept.get("repository") == repository and isinstance(kept.get("captured"), bool):
+        return kept["captured"]
+    if capture.read_json(capture.repository_path(env, repository)).get("captured") is True:
+        return True
+    if backing_off(capture, env):
+        return False
+    bound = seconds(env, "BLUEPRINT_MEMORY_START_S", START_S)
+    capture._deadline, capture._request_s = time.monotonic() + bound, bound
+    try:
+        ours, _ = capture.organisations_asked(env, host, token, session_id or "memory", repository)
+    except capture.Unreachable:
+        return False
+    return ours is True
 
 
 def main(argv, env):
