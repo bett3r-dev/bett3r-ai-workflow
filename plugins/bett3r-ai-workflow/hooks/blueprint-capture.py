@@ -1328,14 +1328,24 @@ class Target:
         return got
 
 
-def progress(to):
-    """{thread: the last line Blueprint holds of it} (CaptureProgress), or a string saying
-    why Blueprint could not answer; Erased when it says the conversation is erased."""
+def progress_rows(to):
+    """CaptureProgress's rows for the conversation, one per thread ({repository, conversation,
+    thread, last, erased, backfilled}; an older server answers no backfilled), or a string
+    saying why Blueprint could not answer; Erased when it says the conversation is erased."""
     status, rows = get_rows(to.host, to.token, PROGRESS_PATH, {"repository": to.repository, "conversation": to.conversation})
     if status != 200 or rows is None:
         return "Blueprint's CaptureProgress answered %d; nothing was sent" % status
     if any(r.get("erased") is True for r in rows):
         raise Erased()
+    return rows
+
+
+def progress(to):
+    """{thread: the last line Blueprint holds of it} (CaptureProgress), or a string saying
+    why Blueprint could not answer; Erased when it says the conversation is erased."""
+    rows = progress_rows(to)
+    if isinstance(rows, str):
+        return rows
     return {(r.get("thread") or ""): str(r.get("last") or "") for r in rows}
 
 
