@@ -14,6 +14,12 @@ and CaptureProgress and logs every request; for --send it also answers the secre
 and SkipCapture as the server does (a capture after the thread's last line is taken; the
 same one again is a no-op; any other is refused). Every line of every transcript here is
 made up.
+
+The proof's findings (BP.150): a transcript removed between the look's listing and its reading
+is left out and counted, never unreadable; --send --session reads only the named sessions and
+their /clear predecessors; and the secrets masked are the markers stored, a match cut at the
+boundaries of the values it covers and each part masked, with no private key's BEGIN line stored (the stub's secret check answers
+stand-ins of blueprint-pv4's three private-key rules too).
 """
 import base64, email.parser, email.policy, hashlib
 import json, os, re, shutil, subprocess, sys, tempfile, threading, time
@@ -50,6 +56,15 @@ OBJECTS = {}
 BODIES = []
 FAIL_AFTER = {}
 SECRET = "sk-test-0000"
+# The stub's secret check: the made-up key, and stand-ins of blueprint-pv4's three private-key
+# rules for a made-up key type (secretscan/rules.go), which overlap on one key: private-key
+# and private-key-whole run across lines from a BEGIN line to an END line, private-key-open
+# from a BEGIN line through the lines of 16 or more base64 characters after it.
+PEM_BEGIN, PEM_END = "-----BEGIN INVENTED PRIVATE KEY-----", "-----END INVENTED PRIVATE KEY-----"
+RULES = [("invented-key", re.compile(re.escape(SECRET))),
+         ("private-key", re.compile(re.escape(PEM_BEGIN) + r"[\s\S-]{16,}?KEY-----")),
+         ("private-key-whole", re.compile(re.escape(PEM_BEGIN) + r"(?:[^-]|-{1,4}[^-]){16,}?" + re.escape(PEM_END))),
+         ("private-key-open", re.compile(re.escape(PEM_BEGIN) + r"(?:\n[A-Za-z0-9+/=]{16,})+"))]
 # conversation -> whether its first capture or skip taken was backfilled (the Conversation's
 # mark, BP.126 D8), which CaptureProgress answers as backfilled (BP.151).
 MARK = {}
@@ -117,9 +132,11 @@ class H(BaseHTTPRequestHandler):
             return self.reply(401, {"message": "the bearer is unknown"})
         if self.path == "/secret-check":
             t = body.get("text", "")
-            # ASCII text here, so a character offset is a UTF-16 one.
-            return self.reply(200, {"spans": [{"rule": "invented-key", "start": m.start(), "end": m.end()}
-                                              for m in re.finditer(re.escape(SECRET), t)]})
+            # ASCII text here, so a character offset is a UTF-16 one. Every rule's matches,
+            # sorted by start and not merged, as the route answers them.
+            return self.reply(200, {"spans": sorted(({"rule": rule, "start": m.start(), "end": m.end()}
+                                                     for rule, rx in RULES for m in rx.finditer(t)),
+                                                    key=lambda s: s["start"])})
         if self.path == "/documents/upload-grant":
             sha = body["sha"]
             port = self.server.server_address[1]
@@ -773,6 +790,96 @@ r = run(h8, "--send", "--session", "g-lost", "--session", "g-stale")
 check("--send sends nothing of it and says it is already backfilled",
       len(TAKEN) == before8 and re.search(r"^skipped g-lost: already backfilled; nothing to send$", r.stdout, re.M)
       and re.search(r"^skipped g-stale: already backfilled; nothing to send$", r.stdout, re.M), r.stdout[-800:])
+
+# ---- the proof's findings (BP.150, findings 1-3) ----------------------------------------------
+
+# Runs the look in this process's own python with hooks/blueprint-backfill.py's module, so a
+# test can stand between its listing and its reading: argv the look's, wrap one of
+# "listed" (a transcript listed and removed before it is read) or "reads" (every path
+# summary reads is printed to stderr as READ <path>).
+HARNESS = r'''
+import importlib.machinery, importlib.util, os, sys
+path, wrap = sys.argv[1], sys.argv[2]
+loader = importlib.machinery.SourceFileLoader("backfill", path)
+B = importlib.util.module_from_spec(importlib.util.spec_from_loader("backfill", loader))
+loader.exec_module(B)
+if wrap == "listed":
+    listed = B.transcripts
+    B.transcripts = lambda env: listed(env) + [os.path.join(os.path.dirname(listed(env)[0]), "h-removed.jsonl")]
+else:
+    summary = B.summary
+    def reading(p, conversation):
+        print("READ " + p, file=sys.stderr)
+        return summary(p, conversation)
+    B.summary = reading
+sys.exit(B.main(sys.argv[3:], dict(os.environ)))
+'''
+
+def harness(home_, wrap, *args):
+    return subprocess.run([sys.executable, "-c", HARNESS, os.path.join(plugin, "hooks", "blueprint-backfill.py"), wrap,
+                           "look"] + list(args), capture_output=True, text=True, env=environ(home_), timeout=120)
+
+# 1. A transcript Claude Code removes after the look listed it and before the look read it.
+h9 = home("removed")
+transcript(h9, "h-kept", shop, ["main"])
+r = harness(h9, "listed", "--json")
+r_text = harness(h9, "listed")
+check("a transcript removed between its listing and its reading is not listed, nor called unreadable; the look "
+      "counts it in one line",
+      r.returncode == 0 and set(records(r)) == {"h-kept"} and "unreadable" not in r_text.stdout
+      and re.search(r"^1 session removed while the look ran: not listed$", r_text.stdout, re.M),
+      r.stdout[-600:] + r_text.stdout[-800:] + r.stderr[-600:])
+
+# 2. --send --session reads the named sessions and their /clear predecessors, no other.
+h10 = home("named")
+transcript(h10, "n-before", shop, ["feat/named", "HEAD"])
+transcript(h10, "n-named", shop, ["HEAD"], derived=[("n-before", "clear")], start=2)
+for k in range(3):
+    transcript(h10, "n-other%d" % k, shop, ["main"], start=4 + k)
+r = harness(h10, "reads", "--send", "--session", "n-named")
+read = {os.path.splitext(os.path.basename(l[5:]))[0] for l in r.stderr.splitlines() if l.startswith("READ ")}
+check("--send --session reads only the named session and its /clear predecessor (for its branch), never the "
+      "machine's other sessions, and sends it on the predecessor's branch",
+      r.returncode == 0 and read == {"n-named", "n-before"} and LAST.get(("n-named", "")) == "n-named-a0"
+      and re.search(r"^sent n-named \(github.com/acme/shop, feat/named\)", r.stdout, re.M),
+      "read %s; %s %s" % (sorted(read), r.stdout[-600:], r.stderr[-300:]))
+
+# 3. The secrets masked are the markers stored, a match cut at the boundaries of the values it
+# covers, each part masked, and no private key's BEGIN line stored.
+h11 = home("masks")
+body = "\n".join("INVENTEDBODYLINE%02dAAAAAAAAAAAAAAAA" % k for k in range(3))
+pm = transcript(h11, "m-keys", shop, ["main", "main"])
+with open(pm, encoding="utf-8") as f:
+    mlines = [json.loads(l) for l in f]
+# One key whole in one value: the three rules' overlapping spans are one marker.
+mlines[2]["message"]["content"] = "made-up key: " + PEM_BEGIN + "\n" + body + "\n" + PEM_END + " (made up)"
+# A key whose BEGIN line is one value and its body and END line the next: the match runs
+# across both, each value's part is masked (one marker each), the words around it are kept.
+mlines[3]["message"]["content"] = [{"type": "tool_use", "id": "made-up-call", "name": "Write", "input": {
+    "head": "made-up words before it " + PEM_BEGIN, "tail": body + "\n" + PEM_END + " and the made-up words after it"}}]
+# A BEGIN line in prose, the next value opening with a long word: the match takes that word
+# (over-masking, as the server's rules do by design) and nothing past it.
+mlines[4]["message"]["content"] = [{"type": "tool_use", "id": "made-up-call-2", "name": "Note", "input": {
+    "note": "such a file starts with " + PEM_BEGIN, "next": "Neighbourhoodwatchers keep this made-up line"}}]
+with open(pm, "w", encoding="utf-8") as f:
+    f.write("".join(json.dumps(l) + "\n" for l in mlines))
+os.utime(pm, (OLD, OLD))
+r = run(h11, "--send", "--session", "m-keys")
+stored = b"".join(OBJECTS.get(b.get("sha"), b"") for b in captures() if b["conversation"] == "m-keys").decode("utf-8")
+said = re.search(r"; (\d+) secrets? masked", r.stdout)
+markers = stored.count("[redacted: ")
+check("the secrets masked are the markers stored: overlapping matches of one key are one, a match across two values "
+      "one in each",
+      r.returncode == 0 and said and int(said.group(1)) == markers == 5, "said %s, stored %d; %s" % (
+          said and said.group(1), markers, r.stdout[-600:]))
+check("a key whose BEGIN line is one value and its body and END line the next: nothing of the body is stored, the "
+      "words outside the match are",
+      "INVENTEDBODYLINE" not in stored and "made-up words before it [redacted: " in stored
+      and "] and the made-up words after it" in stored and " keep this made-up line" in stored,
+      "%d bytes stored" % len(stored))
+check("no private key's BEGIN line and no key body is stored",
+      stored and "BEGIN INVENTED PRIVATE KEY" not in stored and "INVENTEDBODYLINE" not in stored,
+      "%d bytes stored" % len(stored))
 
 # ---- end of cases ------------------------------------------------------------------------
 
