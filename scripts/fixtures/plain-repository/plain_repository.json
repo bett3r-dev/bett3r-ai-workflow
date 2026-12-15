@@ -1,5 +1,5 @@
 {
-  "about": "PlainRepository's vectors (modules/branch_overrides/domain/repository.go), the one source for its Go test and the capture hook's: the plugin keeps a byte-identical copy and both tests name this file's sha256.",
+  "about": "How Blueprint, Steward and the plugin name a repository from a git remote: the one table for blueprint-pv4's reponame.Plain (reponame/reponame.go) and RepositoryProblem (modules/branch_overrides/domain/repository.go), steward-pv4's normalizeRemoteUrl (packages/spec/src/index.js) and the plugin's repository_of (plugins/bett3r-ai-workflow/bin/blueprint-pv4). Each repository keeps a byte-identical copy and its test names this file's sha256, so an edit here is an edit in all three. The rule: the scheme, the user and a numeric port are dropped, an scp-style ':' becomes '/', repeated '/' are one, a trailing '/' and '.git' are dropped, and the whole is lower case.",
   "plain": [
     {
       "remote": "git@github.com:Acme/Shop.git",
@@ -22,6 +22,54 @@
       "repository": "github.com/acme/shop"
     },
     {
+      "remote": "github.com:acme/shop",
+      "repository": "github.com/acme/shop"
+    },
+    {
+      "remote": "HTTPS://GitHub.com/Acme/Shop.GIT",
+      "repository": "github.com/acme/shop"
+    },
+    {
+      "remote": "ssh://git@github.com:22/acme/shop.git",
+      "repository": "github.com/acme/shop"
+    },
+    {
+      "remote": "git://localhost:9463/proof/shop.git",
+      "repository": "localhost/proof/shop"
+    },
+    {
+      "remote": "ssh://git@gitlab.acme.dev:2222/Team/App.git",
+      "repository": "gitlab.acme.dev/team/app"
+    },
+    {
+      "remote": "https://gitlab.acme.dev:8443/team/app",
+      "repository": "gitlab.acme.dev/team/app"
+    },
+    {
+      "remote": "git@gitlab.acme.dev:team/app.git",
+      "repository": "gitlab.acme.dev/team/app"
+    },
+    {
+      "remote": "gitlab.acme.dev:2222/team/app",
+      "repository": "gitlab.acme.dev/team/app"
+    },
+    {
+      "remote": "https://user:token@bitbucket.org/Team/Repo.git/",
+      "repository": "bitbucket.org/team/repo"
+    },
+    {
+      "remote": "git+ssh://git@host//a//b.git",
+      "repository": "host/a/b"
+    },
+    {
+      "remote": "file:///srv/x.git",
+      "repository": "/srv/x"
+    },
+    {
+      "remote": "/tmp/origin.git",
+      "repository": "/tmp/origin"
+    },
+    {
       "remote": " ",
       "repository": ""
     }
@@ -42,6 +90,14 @@
     {
       "repository": "git@github.com:Acme/Shop.git",
       "problem": "Name the repository as github.com/acme/shop, not git@github.com:Acme/Shop.git."
+    },
+    {
+      "repository": "localhost:9463/proof/shop",
+      "problem": "Name the repository as localhost/proof/shop, not localhost:9463/proof/shop."
+    },
+    {
+      "repository": "/tmp/origin",
+      "problem": "A folder is not a repository Blueprint can reach. Name its git URL."
     }
   ]
 }

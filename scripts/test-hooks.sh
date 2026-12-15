@@ -982,7 +982,7 @@ def stale(conversation):
             old[conversation] = rest
     json.dump(old, open(log_path + ".stale", "w"))
     return last
-ORG = {"github.com/acme/shop", "git.acme.test:2222/acme/shop"}
+ORG = {"github.com/acme/shop", "git.acme.test/acme/shop"}
 LAST = {}
 READS = {}
 RULES = [("github-pat", re.compile(r"ghp_[0-9a-zA-Z]{36}")),
@@ -1939,24 +1939,24 @@ else
       fail 'the same session in a clone of acme/shop asks about github.com/acme/shop and is captured' "requests [$creqs] about $cq"
     fi
 
-    # ── The repository is named from origin, as Blueprint's PlainRepository names it ──
+    # ── The repository is named from origin, as Blueprint's reponame.Plain names it ──
     cssh="$TMP/cssh"
     cap_clone "$cssh" ssh://git@git.acme.test:2222/acme/shop.git
     write_transcript "$TMP/claude-ssh.jsonl" claude-ssh plain
     capture_hook Stop claude-ssh "$TMP/claude-ssh.jsonl" CLAUDE_PROJECT_DIR="$cssh"
     cq=$( cap_query "$CAP_ASKED" )
-    cverdict=$( cap_sent "$TMP/claude-ssh.jsonl" '' git.acme.test:2222/acme/shop )
-    if [ "$cq" = '{"repository": "git.acme.test:2222/acme/shop"}' ] && [ "$cverdict" = ok ]; then
-      pass 'origin ssh://git@git.acme.test:2222/acme/shop.git: Blueprint is asked about git.acme.test:2222/acme/shop, and the turn is captured under it'
+    cverdict=$( cap_sent "$TMP/claude-ssh.jsonl" '' git.acme.test/acme/shop )
+    if [ "$cq" = '{"repository": "git.acme.test/acme/shop"}' ] && [ "$cverdict" = ok ]; then
+      pass 'origin ssh://git@git.acme.test:2222/acme/shop.git: Blueprint is asked about git.acme.test/acme/shop (the port dropped), and the turn is captured under it'
     else
-      fail 'origin ssh://git@git.acme.test:2222/acme/shop.git: Blueprint is asked about git.acme.test:2222/acme/shop, and the turn is captured under it' "asked about $cq" "$cverdict"
+      fail 'origin ssh://git@git.acme.test:2222/acme/shop.git: Blueprint is asked about git.acme.test/acme/shop (the port dropped), and the turn is captured under it' "asked about $cq" "$cverdict"
     fi
     cvec=$( python3 - "$CAPTURE_PY" "$CAP_VECTORS" <<'PYVEC' 2>&1
 import hashlib, importlib.machinery, importlib.util, json, sys
 sys.dont_write_bytecode = True
 raw = open(sys.argv[2], "rb").read()
-if hashlib.sha256(raw).hexdigest() != "c0261421c989fa89694e0dc28cbbaa34a60dc7bdbea4d91ac672462ba003d557":
-    print("the vectors' sha256 is %s, not the server's: copy blueprint-pv4 modules/branch_overrides/domain/testdata/plain_repository.json again" % hashlib.sha256(raw).hexdigest()); sys.exit()
+if hashlib.sha256(raw).hexdigest() != "943d5174937b508c1f33fa8223a8d96311816b532def9bfba6606557ace54f66":
+    print("the vectors' sha256 is %s, not the server's: copy blueprint-pv4 reponame/testdata/plain_repository.json again" % hashlib.sha256(raw).hexdigest()); sys.exit()
 loader = importlib.machinery.SourceFileLoader("blueprint_capture", sys.argv[1])
 mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("blueprint_capture", loader))
 loader.exec_module(mod)
@@ -1965,10 +1965,10 @@ bad = ["%r -> %r, expected %r" % (v["remote"], mod.repository_of(v["remote"]), v
 print("; ".join(bad) or "ok %d" % len(plain))
 PYVEC
 )
-    if [ "$cvec" = 'ok 6' ]; then
-      pass 'the capture names a repository as the server'"'"'s shared PlainRepository vectors say (a byte-identical copy, sha256 c0261421)'
+    if [ "$cvec" = 'ok 18' ]; then
+      pass 'the capture names a repository as the server'"'"'s shared repository-name table says (a byte-identical copy, sha256 943d5174)'
     else
-      fail 'the capture names a repository as the server'"'"'s shared PlainRepository vectors say (a byte-identical copy, sha256 c0261421)' "$cvec"
+      fail 'the capture names a repository as the server'"'"'s shared repository-name table says (a byte-identical copy, sha256 943d5174)' "$cvec"
     fi
 
     # A clone with no origin remote names no repository: nothing is sent.
@@ -4117,7 +4117,7 @@ print(r["sessionId"], r["branchAtConnect"], r["repository"])' "$PV4_RECORD" 2>&1
       *) fail 'connect --session with an id the host does not list prints CONNECT_NO_SESSION and writes no record' "exit $pstatus" "stdout: [$( cat "$TMP/pout" )]" ;;
     esac
 
-    # ── the repository as Blueprint keys it (PlainRepository: lower case, port kept) ──
+    # ── the repository as Blueprint keys it (reponame.Plain: lower case, port dropped) ──
     # pv4_plain <origin> <cards json> <expected repository>: connect finds the
     # card under Blueprint's spelling, asks HubCards in it and records it.
     pv4_plain(){
@@ -4139,12 +4139,12 @@ print(r["sessionId"], r["repository"], q)' "$PV4_RECORD" "$TMP/preq" 2>&1 )
         "exit $pstatus" "expected: 11111111-1111-4111-8111-111111111111 github.com/acme/shop ['github.com/acme/shop']" "actual: $pplain" "stdout: [$( cat "$TMP/pout" )]"
     fi
     pv4_plain ssh://git@Git.Acme.test:2222/Acme/Shop.git/ \
-      '[{"id":"66666666-6666-4666-8666-666666666666","name":"On a port","repository":"git.acme.test:2222/acme/shop","branch":"feat/x","column":"designing","discarded":false}]'
-    if [ "$pstatus" = 0 ] && [ "$pplain" = "66666666-6666-4666-8666-666666666666 git.acme.test:2222/acme/shop ['git.acme.test:2222/acme/shop']" ]; then
-      pass 'connect from an ssh:// origin with a port keeps the port, drops the user, .git and trailing slash'
+      '[{"id":"66666666-6666-4666-8666-666666666666","name":"On a port","repository":"git.acme.test/acme/shop","branch":"feat/x","column":"designing","discarded":false}]'
+    if [ "$pstatus" = 0 ] && [ "$pplain" = "66666666-6666-4666-8666-666666666666 git.acme.test/acme/shop ['git.acme.test/acme/shop']" ]; then
+      pass 'connect from an ssh:// origin with a port drops the port, the user, .git and trailing slash'
     else
-      fail 'connect from an ssh:// origin with a port keeps the port, drops the user, .git and trailing slash' \
-        "exit $pstatus" "expected: 66666666-6666-4666-8666-666666666666 git.acme.test:2222/acme/shop ['git.acme.test:2222/acme/shop']" "actual: $pplain" "stdout: [$( cat "$TMP/pout" )]"
+      fail 'connect from an ssh:// origin with a port drops the port, the user, .git and trailing slash' \
+        "exit $pstatus" "expected: 66666666-6666-4666-8666-666666666666 git.acme.test/acme/shop ['git.acme.test/acme/shop']" "actual: $pplain" "stdout: [$( cat "$TMP/pout" )]"
     fi
 
     # ── the refusals before any read ──
