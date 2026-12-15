@@ -31,11 +31,14 @@ Its state (D11), the first that holds:
   no repository           that folder is no git work tree, or has no origin
   captured live           the hook has a saved place of it (<state>/places/; it beats a
                           ledger: --send keeps its places in the ledger)
-  held by Blueprint       Blueprint holds lines of it (CaptureProgress, which does not say
-                          who captured them) and no ledger says Blueprint held nothing of
-                          it when its backfill started (fresh)
+  held by Blueprint       Blueprint holds lines of it (CaptureProgress), no ledger says
+                          Blueprint held nothing of it when its backfill started (fresh),
+                          and CaptureProgress does not say its capture was backfilled
+                          (an older server's answer carries no backfilled)
   backfilled              a backfill sent it whole: its ledger says done, and no file of it
-                          holds a line past what the backfill read (unsent)
+                          holds a line past what the backfill read (unsent); or, with no
+                          ledger trusted, CaptureProgress says its capture was backfilled
+                          (a backfill whose ledger is gone, BP.151)
   not the organisation's  Blueprint's CapturedRepositories does not list its repository
   still open              its transcript was written in the last OPEN_S seconds (a
                           ledger notwithstanding; --send checks it again under the lock)
@@ -408,21 +411,25 @@ class Blueprint:
         return self.ours[key]
 
     def progress(self, host, token, record):
-        """{thread: last line} Blueprint holds of the session, "erased", or None."""
+        """({thread: last line} Blueprint holds of the session, whether its capture was
+        backfilled: CaptureProgress's backfilled, the Conversation's mark set by its first
+        capture or skip, False from an older server that does not answer it), "erased", or
+        None."""
         to = C.Target(self.env, record["folder"], host, token, record["repository"], record["conversation"], "", {},
                       {"repository": record["repository"], "diverged": {}, "captured": None, "masked": 0})
         try:
-            stand = C.progress(to)
+            rows = C.progress_rows(to)
         except C.Erased:
             return "erased"
         except C.Unreachable as e:
             self.unreachable(host, e)
             return None
-        if isinstance(stand, str):
-            self.note(stand.replace("; nothing was sent", ": what it holds was not checked, the states are this "
+        if isinstance(rows, str):
+            self.note(rows.replace("; nothing was sent", ": what it holds was not checked, the states are this "
                                     "machine's"))
             return None
-        return stand
+        return ({(r.get("thread") or ""): str(r.get("last") or "") for r in rows},
+                any(r.get("backfilled") is True for r in rows))
 
     def unreachable(self, host, e):
         self.down.add(host)
@@ -441,16 +448,19 @@ def check(blueprint, record):
         if ours is False:
             record["state"], record["checked"] = "not the organisation's", True
             return
-        stand = blueprint.progress(host, token, record) if ours else None
-        record["checked"] = stand is not None
-        if stand == "erased":
+        answer = blueprint.progress(host, token, record) if ours else None
+        record["checked"] = answer is not None
+        if answer == "erased":
             record["state"] = "erased"
             return
+        stand, backfilled = answer or ({}, False)
         record["held"] = bool(stand)
         if stand and not trusted:
-            # Blueprint holds lines of it and no backfill that found it empty started it:
-            # captured live elsewhere, or a backfill whose ledger is gone (it does not say who).
-            record["state"] = "held by Blueprint"
+            # Blueprint holds lines of it and no backfill that found it empty started it: a
+            # backfill whose ledger is gone (or not trusted) when Blueprint says its capture
+            # was backfilled (BP.151), else captured live elsewhere (an older server, which
+            # does not say who, lands here too).
+            record["state"] = "backfilled" if backfilled else "held by Blueprint"
             return
     if record["open"]:
         record["state"] = "still open"
