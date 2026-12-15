@@ -15,8 +15,9 @@ One capture, in this order, every failure one line and nothing captured:
    system releases if the holder dies, waited for within the send's lifetime; every
    request has a total deadline and none runs past the lifetime (LIFETIME_S, REQUEST_S).
 2. The repository is named from the clone's origin remote by blueprint-pv4's repository_of
-   (Blueprint's PlainRepository rules; scripts/fixtures/plain-repository holds the server's
-   vectors, byte for byte).
+   (the rule Blueprint's reponame.Plain and Steward's normalizeRemoteUrl share: no scheme,
+   user, port or .git; scripts/fixtures/plain-repository holds blueprint-pv4's table, byte
+   for byte).
 3. Host: BLUEPRINT_HOST_URL, else the /blueprint connect record in the git dir, else the
    blueprint-pv4 connect record, else the one host blueprint-pv4 login signed this laptop in
    to. The record's sessionId is the Blueprint session the capture is about. Token:
