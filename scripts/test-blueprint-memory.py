@@ -715,6 +715,8 @@ check("a scenario and a KPI line: printed between the marks, and the instruction
       inside == ["[1] " + SC, "[2] " + KPI] and SCENARIO_WORDS in head and (PREFIX + "IncludeScenario with from set to its id and its title, given, when and then as the line gives them") in head
       and "at most one such question per answer" in head and "do not wait for the answer" in head
       and "repository " + REPO in head and "generation 1" in head, head[-900:])
+check("the scenario sentence records a no: DeclineScenario under this session's prefix with from set to its id (BP.155)",
+      (PREFIX + "DeclineScenario with from set to its id") in head and "no later session on this branch asks again" in head, head[-900:])
 mc = calls(before)
 args = ((mc[0]["body"].get("params") or {}).get("arguments") or {}) if mc else {}
 check("the arguments sent are unit 4's: repository, prompt and conversation, no branch (D7)",
@@ -727,7 +729,7 @@ with open(os.path.join(h, ".claude", ".claude.json"), "w") as f:
 r, _ = run_hook(UPS, prompt_payload(shop, PROMPT, "s-scen-notools"), environ(h, shop))
 ctx = context_of(r) or ""
 check("with no Blueprint MCP server in the session the scenario sentence is still there and names no tool",
-      SCENARIO_WORDS in ctx and "IncludeScenario" not in ctx and "mcp__" not in ctx and "[1] " + SC in ctx, ctx[:1200])
+      SCENARIO_WORDS in ctx and "IncludeScenario" not in ctx and "DeclineScenario" not in ctx and "mcp__" not in ctx and "[1] " + SC in ctx, ctx[:1200])
 
 DRAFT_WORDS = "changes what a user can do"
 
