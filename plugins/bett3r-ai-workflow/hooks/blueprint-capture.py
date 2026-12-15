@@ -39,7 +39,11 @@ One capture, in this order, every failure one line and nothing captured:
    many after it were not sent, and those wait for the next wake.
 6. Binary content (a {"type": "base64", "data": ...} source) becomes "[binary: <n> bytes]";
    every string value goes to POST /secret-check, the values joined by newlines into pieces
-   under 1 MiB, and a match is masked as [redacted: <rule>] in the values it covers.
+   under 1 MiB, each value checked at its own boundaries (a match running across the
+   newline between two values is checked again value by value: value_spans), and a match
+   is masked as [redacted: <rule>] in its value, overlapping matches as one marker, as is
+   a private key's BEGIN line no match covers (KEY_HEADER); the secrets masked are the
+   markers written.
    Text the check refuses is checked again line by line, TRIES times a line, and a run of
    lines it still refuses is sent as SkipCapture with its answer (fork CAH-1-F7). A line
    neither changed is sent byte for byte; a changed one is written again as compact JSON.
@@ -859,19 +863,64 @@ def secret_spans(host, token, text):
     return sorted(set(spans))  # a match in the overlap of two pieces comes back from both
 
 
+# A private key's BEGIN line (gitleaks' private-key opening). The secret check spans a key
+# whose body it can see; a BEGIN line whose key it cannot (prose after it, the body cut off
+# or in another value) is masked too, so no BEGIN line is ever stored.
+KEY_HEADER = re.compile(r"(?i)-----BEGIN[ A-Z0-9_-]{0,100}PRIVATE KEY(?: BLOCK)?-----")
+
+
 def redact(text, spans):
-    """Each span replaced by a marker; a span that starts inside the one before extends
-    that marker to its own end."""
-    out, last = [], 0
+    """(text with each span replaced by a marker, how many markers): a span that starts
+    inside the one before extends that marker to its own end, so overlapping matches (the
+    check answers every rule's) are one marker and counted once."""
+    out, last, markers = [], 0, 0
     for start, end, rule in spans:
         if start < last:
             last = max(last, end)
             continue
         out.append(text[last:start])
         out.append("[redacted: %s]" % rule)
+        markers += 1
         last = end
     out.append(text[last:])
-    return "".join(out)
+    return "".join(out), markers
+
+
+def value_spans(host, token, values):
+    """[[(start, end, rule)] of each value, in the value's own offsets], or a string saying
+    why the check could not run. The values go joined by newlines, so a few requests check
+    many values; a match that runs across the newline between two values is no match of
+    either, so each value it touches is checked again alone and keeps only its own
+    answer. Each value is thus checked at its own boundaries: a key split across two
+    values blanks neither one's neighbour."""
+    spans = secret_spans(host, token, "\n".join(values))
+    if isinstance(spans, str):
+        return spans
+    bounds, at = [], 0
+    for value in values:
+        bounds.append((at, at + len(value)))
+        at += len(value) + 1
+    out, alone = [], set()
+    for k, (start, end) in enumerate(bounds):
+        mine = []
+        for s, e, rule in spans:
+            if s < end and start < e:
+                if s < start or e > end:
+                    alone.add(k)
+                mine.append((s - start, e - start, rule))
+        out.append(mine)
+    for k in sorted(alone):
+        got = secret_spans(host, token, values[k])
+        if isinstance(got, str):
+            return got
+        out[k] = got
+    return out
+
+
+def key_headers(value, spans):
+    """The private-key BEGIN lines in value no span covers whole, as spans of their own."""
+    return [(m.start(), m.end(), "private-key") for m in KEY_HEADER.finditer(value)
+            if not any(s <= m.start() and m.end() <= e for s, e, _ in spans)]
 
 
 def fit(entry):
@@ -940,22 +989,21 @@ def masked(host, token, lines):
     changed = [unbinary(entry) for entry in entries]
     slots = [(i, c, k) for i, entry in enumerate(entries) for c, k in strings(entry, [])]
     values = [c[k] for _, c, k in slots]
-    spans = secret_spans(host, token, "\n".join(values))
+    spans = value_spans(host, token, values)
     if isinstance(spans, str):
         return spans
-    at = 0
-    for (i, c, k), value in zip(slots, values):
-        end = at + len(value)
-        mine = [(max(s, at) - at, min(e, end) - at, rule) for s, e, rule in spans if s < end and at < e]
+    secrets = 0
+    for (i, c, k), value, mine in zip(slots, values, spans):
+        mine = sorted(set(mine + key_headers(value, mine)))
         if mine:
-            c[k] = redact(value, mine)
+            c[k], markers = redact(value, mine)
+            secrets += markers
             changed[i] = True
-        at = end + 1
     # A lone surrogate (JSON "\\udXXX", as JavaScript writes half an emoji) is written back as that escape.
     out = [json.dumps(entry, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "backslashreplace") if changed[i]
            else raw for i, ((raw, _), entry) in enumerate(zip(lines, entries))]
     out = [line if len(line) + 1 < SEGMENT_BYTES else fit(entry) or line for line, entry in zip(out, entries)]
-    return [line + b"\n" for line in out], len(spans)
+    return [line + b"\n" for line in out], secrets
 
 
 def current_branch(project):
