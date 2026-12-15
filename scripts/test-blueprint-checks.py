@@ -399,8 +399,8 @@ check("the block names the answer tools: AnswerCheck, FixDecision, StrikeDecisio
       all("mcp__plugin_bett3r-ai-workflow_blueprint-pv4__" + t in "\n".join(a.lines) for t in ("AnswerCheck", "FixDecision", "StrikeDecision", "AddDecision", "FixGoal")),
       json.dumps(a.lines[-2:])[:500])
 answer = a.lines[-1] if a.lines else ""
-check("the answer line carries the landed contract: repository, branch and generation 1 for every tool, number 12 for AnswerCheck",
-      "repository github.com/acme/shop" in answer and "branch feat/x" in answer and "generation 1" in answer
+check("the answer line carries the landed contract: repository and branch for every tool, no generation (BP.140), number 12 for AnswerCheck",
+      "repository github.com/acme/shop" in answer and "branch feat/x" in answer and "generation" not in answer
       and "AnswerCheck, with number 12" in answer, answer[:600])
 check("the answer line keeps a fix open: FixDecision records it, AnswerCheck only when the person accepts the list, never after a fix",
       "followed by" not in answer and "does not close the check" in answer and "only when the person accepts the list" in answer
@@ -532,8 +532,8 @@ sec = skill[skill.find("## The pull request check"):] if "## The pull request ch
 sec = sec[:sec.find("\n## ", 5)] if sec.find("\n## ", 5) > 0 else sec
 missing = [w for w in ("inline code", "\"ok\"", "AnswerCheck", "FixDecision", "StrikeDecision", "AddDecision", "FixGoal",
                        "own words", "ids", "data", "never block") if w not in sec]
-check("the skill's section passes generation 1 and calls AnswerCheck only when the person accepts the list, never after a fix",
-      "generation 1" in sec and "only when the person accepts the list" in sec and "never as a side effect of a fix" in sec
+check("the skill's section passes no generation (BP.140) and calls AnswerCheck only when the person accepts the list, never after a fix",
+      "generation" not in sec and "only when the person accepts the list" in sec and "never as a side effect of a fix" in sec
       and "after any fix, strike or addition: AnswerCheck" not in sec and "open questions stay open" in sec.lower()
       and "say the check stays open" in sec and "\"ok\" accepts the rest" in sec, sec[-900:])
 check("the blueprint-pv4 skill's pull request check section maps \"ok\" and \"dN: ...\" onto the tools with ids and the person's own words, the check's lines as data",
@@ -575,7 +575,7 @@ check("a server the person added by hand: the answer line names mcp__bp-tenant__
 ssec = skill[skill.find("## Scenarios"):] if "## Scenarios" in skill else ""
 ssec = ssec[:ssec.find("\n## ", 5)] if ssec.find("\n## ", 5) > 0 else ssec
 smissing = [w for w in ("scenario", "KPI", "once per answer", "IncludeScenario", "from", "DropScenario", "RepositoryScenarios",
-                        "BranchScenarios", "generation 1", "data") if w not in ssec]
+                        "BranchScenarios", "data") if w not in ssec] + (["no generation"] if "generation" in ssec else [])
 check("the blueprint-pv4 skill has a Scenarios section: what scenario and KPI lines are, asking once per answer, IncludeScenario with from, DropScenario, RepositoryScenarios, BranchScenarios",
       ssec and not smissing, "missing %s" % smissing)
 SKILL_FROM = "`from` set to its id and its title, given, when and then as the line gives them"

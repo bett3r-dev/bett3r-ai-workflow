@@ -63,8 +63,8 @@ SCENARIOS = (" A line labelled scenario or KPI is a behaviour the team agreed or
              "whether to include it in this branch's work (at most one such question per answer; do not wait for "
              "the answer; {on_yes}).")
 SCENARIOS_YES = ("on yes call {p}IncludeScenario with from set to its id and its title, given, when and then as the line gives them, passing repository "
-                 "{repository}, the branch you are on and generation 1; on no call {p}DeclineScenario with from set to its id, passing "
-                 "repository {repository}, the branch you are on and generation 1, so no later session on this branch asks again")
+                 "{repository} and the branch you are on; on no call {p}DeclineScenario with from set to its id, passing "
+                 "repository {repository} and the branch you are on, so no later session on this branch asks again")
 SCENARIOS_NO_TOOL = "on yes say that Blueprint's MCP tools are not connected in this session, so it cannot be included here yet"
 # The drafting rule (BP.124 D9), printed by start: the per-prompt block shows only when memory
 # has a hit, so the rule for work no memory line covers is given once a session and after
@@ -74,7 +74,7 @@ DRAFTING = ("Blueprint scenarios in this session (repository {repository}). When
             "title and Given, When and Then in the user's terms, and end that answer with one line asking whether to "
             "include it in this branch's work (at most one such question per answer; do not wait for the answer; "
             "do not ask again in this session about one the person declined). {on_yes}.")
-DRAFTING_YES = ("On yes call {p}IncludeScenario, passing repository {repository}, the branch you are on, generation 1, "
+DRAFTING_YES = ("On yes call {p}IncludeScenario, passing repository {repository}, the branch you are on, "
                 "and the title, given, when and then")
 DRAFTING_NO_TOOL = ("On yes say that Blueprint's MCP tools are not connected in this session, so it cannot be "
                     "included here yet")

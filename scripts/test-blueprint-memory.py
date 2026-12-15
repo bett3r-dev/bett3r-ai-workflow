@@ -714,7 +714,7 @@ head = ctx.split("\n----- ")[0] if ctx else ""
 check("a scenario and a KPI line: printed between the marks, and the instruction above them carries the scenario sentence naming IncludeScenario under this session's prefix, with from set to its id and the line's title, given, when and then (the server requires title, when and then)",
       inside == ["[1] " + SC, "[2] " + KPI] and SCENARIO_WORDS in head and (PREFIX + "IncludeScenario with from set to its id and its title, given, when and then as the line gives them") in head
       and "at most one such question per answer" in head and "do not wait for the answer" in head
-      and "repository " + REPO in head and "generation 1" in head, head[-900:])
+      and "repository " + REPO in head and "generation" not in head, head[-900:])
 check("the scenario sentence records a no: DeclineScenario under this session's prefix with from set to its id (BP.155)",
       (PREFIX + "DeclineScenario with from set to its id") in head and "no later session on this branch asks again" in head, head[-900:])
 mc = calls(before)
@@ -759,7 +759,7 @@ made = reqs[before:]
 check("SessionStart (startup) in an organisation repository: one JSON object whose SessionStart additionalContext is the drafting rule, naming IncludeScenario under this session's prefix, exit 0",
       r.returncode == 0 and ctx is not None and DRAFT_WORDS in ctx and "no Blueprint memory line" in ctx
       and (PREFIX + "IncludeScenario") in ctx and "at most one such question per answer" in ctx and "repository " + REPO in ctx
-      and "generation 1" in ctx and r.stderr == "" and took < 5,
+      and "generation" not in ctx and r.stderr == "" and took < 5,
       "exit %s took %.2f out %r err %r" % (r.returncode, took, r.stdout[:600], r.stderr[:200]))
 check("SessionStart asks Blueprint only whether the repository is the organisation's, never PromptMemory",
       [q["path"] for q in made] == ["/api/conversations/captured-repositories"], json.dumps(made)[:400])
