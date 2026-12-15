@@ -57,7 +57,7 @@ sessions(env) is the list the look prints, oldest first; a send walks the same l
 taking each line's branch from branch_of(entry, record["inherited"]).
 
 --send (design "Key flow", D11, D12) sends the sessions to send or backfilling (SENDABLE),
-only those --session names when it is given, oldest first, a session's /clear predecessor
+only those --session names when it is given (and then looks at those alone), oldest first, a session's /clear predecessor
 before it, one at a time, each under the conversation's lock the hook takes. Before a
 session's first capture or skip is accepted its ledger is written ({conversation,
 started_at, repository, fresh, done: false}, the places the send keeps beside them); once
@@ -96,6 +96,9 @@ NOT_SENT = (("folder gone", "%d session%s in folders that are gone", "%d in fold
 FIELDS = ("conversation", "repository", "folder", "state", "branches", "no_branch", "bytes", "subagents",
           "first_at", "last_at", "follows", "lines")
 LOGIN = "\x60blueprint-pv4 login --host <url>\x60"
+# A transcript listed, then removed before it was read (Claude Code removes sessions all
+# the time): no session of this machine any more, so it is left out of the look and counted.
+GONE = "gone"
 
 
 def capture_module():
@@ -154,7 +157,8 @@ def summary(path, conversation):
     "cwd": the first line's; "first", "last_stamp": the earliest and latest (epoch,
     timestamp); "lines": how many; "froms": the derived-from entries [{id, via}]}. Only the
     lines that carry a uuid and the conversation's sessionId count (what a capture sends).
-    None when the file cannot be read."""
+    GONE when the file is no longer there (Claude Code removed it after it was listed),
+    None when it is there and cannot be read."""
     out = {"names": [], "last": "", "last_at": None, "cwd": None, "first": None, "last_stamp": None, "lines": 0,
            "froms": []}
     try:
@@ -185,6 +189,8 @@ def summary(path, conversation):
                     stamp = (at, entry["timestamp"])
                     out["first"] = stamp if out["first"] is None or stamp < out["first"] else out["first"]
                     out["last_stamp"] = stamp if out["last_stamp"] is None or stamp > out["last_stamp"] else out["last_stamp"]
+    except FileNotFoundError:
+        return GONE
     except OSError:
         return None
     return out
@@ -199,7 +205,7 @@ def predecessor_branch(env, path, conversation, seen=None, froms=None):
     seen = (seen or set()) | {conversation}
     if froms is None:
         got = summary(path, conversation)
-        froms = got["froms"] if got else []
+        froms = got["froms"] if isinstance(got, dict) else []
     for s in froms:
         if s.get("via") != "clear" or s["id"] in seen:
             continue
@@ -207,7 +213,7 @@ def predecessor_branch(env, path, conversation, seen=None, froms=None):
         if not found:
             continue
         theirs = summary(found, s["id"])
-        if theirs is None:
+        if not isinstance(theirs, dict):
             continue
         branch = theirs["last"] or predecessor_branch(env, found, s["id"], seen | {s["id"]}, theirs["froms"])
         if branch:
@@ -244,13 +250,13 @@ def look_at(env, path, now):
     its own: the public FIELDS, and transcript, threads ([(thread, agent type, path)] of
     its subagents), inherited (the branch a line naming none takes), branch (the one its
     last attributed line is on, where the look counts it) and open. A transcript that
-    cannot be read is "unreadable"."""
+    cannot be read is "unreadable"; one gone since it was listed is GONE (not listed)."""
     conversation = os.path.splitext(os.path.basename(path))[0]
     main = summary(path, conversation)
-    if main is None:
-        return unreadable(path, conversation)
+    if main is None or main is GONE:
+        return main if main is GONE else unreadable(path, conversation)
     subs = C.threads(path)
-    parts = [main] + [p for p in (summary(sp, conversation) for _, _, sp in subs) if p is not None]
+    parts = [main] + [p for p in (summary(sp, conversation) for _, _, sp in subs) if isinstance(p, dict)]
     if not sum(p["lines"] for p in parts):
         return None
     folder = next((p["cwd"] for p in parts if p["cwd"] is not None), "")
@@ -470,13 +476,23 @@ def check(blueprint, record):
         record["state"] = "to send"
 
 
-def sessions(env, blueprint=None):
+def sessions(env, blueprint=None, only=()):
     """(every session on this machine with its state, oldest first, so a /clear predecessor
-    comes before its successor (D12); the Blueprint that was asked)."""
+    comes before its successor (D12); the Blueprint that was asked). With only, the
+    sessions of those ids alone: a /clear predecessor is read where a successor needs it
+    (its branch, follows), and no other transcript is read. A transcript removed between
+    its listing and its reading is left out, and a note counts it."""
     C._request_s = C.PV4.seconds("BLUEPRINT_CAPTURE_REQUEST_S", C.REQUEST_S)
     now = time.time()
     blueprint = blueprint or Blueprint(env)
-    out = [r for r in (look_at(env, p, now) for p in transcripts(env)) if r]
+    paths = transcripts(env)
+    if only:
+        paths = [p for p in paths if os.path.splitext(os.path.basename(p))[0] in only]
+    looked = [look_at(env, p, now) for p in paths]
+    gone = sum(r is GONE for r in looked)
+    if gone:
+        blueprint.note("%s removed while the look ran: not listed" % plural(gone, "session"))
+    out = [r for r in looked if r and r is not GONE]
     for record in out:
         check(blueprint, record)
     if not blueprint.signed_in:
@@ -734,7 +750,7 @@ def main(argv, env):
             return 1
         blueprint = Blueprint(env)
         blueprint.login("")
-        records, blueprint = sessions(env, blueprint)
+        records, blueprint = sessions(env, blueprint, only)
         lines, code = send(env, records, blueprint, only)
         print("\n".join(lines))
         return code
