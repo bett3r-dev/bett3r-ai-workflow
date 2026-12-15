@@ -39,9 +39,8 @@ One capture, in this order, every failure one line and nothing captured:
    many after it were not sent, and those wait for the next wake.
 6. Binary content (a {"type": "base64", "data": ...} source) becomes "[binary: <n> bytes]";
    every string value goes to POST /secret-check, the values joined by newlines into pieces
-   under 1 MiB, each value checked at its own boundaries (a match running across the
-   newline between two values is checked again value by value: value_spans), and a match
-   is masked as [redacted: <rule>] in its value, overlapping matches as one marker, as is
+   under 1 MiB, a match cut at the boundaries of the values it covers (value_spans), and
+   each value's part masked as [redacted: <rule>], overlapping matches as one marker, as is
    a private key's BEGIN line no match covers (KEY_HEADER); the secrets masked are the
    markers written.
    Text the check refuses is checked again line by line, TRIES times a line, and a run of
@@ -889,31 +888,17 @@ def redact(text, spans):
 def value_spans(host, token, values):
     """[[(start, end, rule)] of each value, in the value's own offsets], or a string saying
     why the check could not run. The values go joined by newlines, so a few requests check
-    many values; a match that runs across the newline between two values is no match of
-    either, so each value it touches is checked again alone and keeps only its own
-    answer. Each value is thus checked at its own boundaries: a key split across two
-    values blanks neither one's neighbour."""
+    many values; a match is cut at the boundaries of the values it covers, each value
+    masking its own part of it: a key whose BEGIN line is one value and its body the next
+    is masked in both, and no text outside the match is masked."""
     spans = secret_spans(host, token, "\n".join(values))
     if isinstance(spans, str):
         return spans
-    bounds, at = [], 0
+    out, start = [], 0
     for value in values:
-        bounds.append((at, at + len(value)))
-        at += len(value) + 1
-    out, alone = [], set()
-    for k, (start, end) in enumerate(bounds):
-        mine = []
-        for s, e, rule in spans:
-            if s < end and start < e:
-                if s < start or e > end:
-                    alone.add(k)
-                mine.append((s - start, e - start, rule))
-        out.append(mine)
-    for k in sorted(alone):
-        got = secret_spans(host, token, values[k])
-        if isinstance(got, str):
-            return got
-        out[k] = got
+        end = start + len(value)
+        out.append([(max(s, start) - start, min(e, end) - start, rule) for s, e, rule in spans if s < end and start < e])
+        start = end + 1
     return out
 
 

@@ -17,8 +17,8 @@ made up.
 
 The proof's findings (BP.150): a transcript removed between the look's listing and its reading
 is left out and counted, never unreadable; --send --session reads only the named sessions and
-their /clear predecessors; and the secrets masked are the markers stored, each value checked at
-its own boundaries, with no private key's BEGIN line stored (the stub's secret check answers
+their /clear predecessors; and the secrets masked are the markers stored, a match cut at the
+boundaries of the values it covers and each part masked, with no private key's BEGIN line stored (the stub's secret check answers
 stand-ins of blueprint-pv4's three private-key rules too).
 """
 import base64, email.parser, email.policy, hashlib
@@ -844,8 +844,8 @@ check("--send --session reads only the named session and its /clear predecessor 
       and re.search(r"^sent n-named \(github.com/acme/shop, feat/named\)", r.stdout, re.M),
       "read %s; %s %s" % (sorted(read), r.stdout[-600:], r.stderr[-300:]))
 
-# 3. The secrets masked are the markers stored, each value checked at its own boundaries,
-# and no private key's BEGIN line stored.
+# 3. The secrets masked are the markers stored, a match cut at the boundaries of the values it
+# covers, each part masked, and no private key's BEGIN line stored.
 h11 = home("masks")
 body = "\n".join("INVENTEDBODYLINE%02dAAAAAAAAAAAAAAAA" % k for k in range(3))
 pm = transcript(h11, "m-keys", shop, ["main", "main"])
@@ -853,12 +853,12 @@ with open(pm, encoding="utf-8") as f:
     mlines = [json.loads(l) for l in f]
 # One key whole in one value: the three rules' overlapping spans are one marker.
 mlines[2]["message"]["content"] = "made-up key: " + PEM_BEGIN + "\n" + body + "\n" + PEM_END + " (made up)"
-# A key whose BEGIN line and body are one value and its END line the next: a match across
-# the two values blanks neither the other's words.
+# A key whose BEGIN line is one value and its body and END line the next: the match runs
+# across both, each value's part is masked (one marker each), the words around it are kept.
 mlines[3]["message"]["content"] = [{"type": "tool_use", "id": "made-up-call", "name": "Write", "input": {
-    "head": PEM_BEGIN + "\n" + body, "tail": PEM_END + " and the made-up words after it"}}]
-# A BEGIN line in prose, the next value opening with a long word: no key, so the neighbour
-# keeps its word, and the BEGIN line is still masked.
+    "head": "made-up words before it " + PEM_BEGIN, "tail": body + "\n" + PEM_END + " and the made-up words after it"}}]
+# A BEGIN line in prose, the next value opening with a long word: the match takes that word
+# (over-masking, as the server's rules do by design) and nothing past it.
 mlines[4]["message"]["content"] = [{"type": "tool_use", "id": "made-up-call-2", "name": "Note", "input": {
     "note": "such a file starts with " + PEM_BEGIN, "next": "Neighbourhoodwatchers keep this made-up line"}}]
 with open(pm, "w", encoding="utf-8") as f:
@@ -868,12 +868,14 @@ r = run(h11, "--send", "--session", "m-keys")
 stored = b"".join(OBJECTS.get(b.get("sha"), b"") for b in captures() if b["conversation"] == "m-keys").decode("utf-8")
 said = re.search(r"; (\d+) secrets? masked", r.stdout)
 markers = stored.count("[redacted: ")
-check("the secrets masked are the markers stored: overlapping matches of one key are one, a key across two values "
-      "one, a BEGIN line in prose one",
-      r.returncode == 0 and said and int(said.group(1)) == markers == 3, "said %s, stored %d; %s" % (
+check("the secrets masked are the markers stored: overlapping matches of one key are one, a match across two values "
+      "one in each",
+      r.returncode == 0 and said and int(said.group(1)) == markers == 5, "said %s, stored %d; %s" % (
           said and said.group(1), markers, r.stdout[-600:]))
-check("each value is checked at its own boundaries: a match across two values blanks neither neighbour's words",
-      PEM_END + " and the made-up words after it" in stored and "Neighbourhoodwatchers keep this made-up line" in stored,
+check("a key whose BEGIN line is one value and its body and END line the next: nothing of the body is stored, the "
+      "words outside the match are",
+      "INVENTEDBODYLINE" not in stored and "made-up words before it [redacted: " in stored
+      and "] and the made-up words after it" in stored and " keep this made-up line" in stored,
       "%d bytes stored" % len(stored))
 check("no private key's BEGIN line and no key body is stored",
       stored and "BEGIN INVENTED PRIVATE KEY" not in stored and "INVENTEDBODYLINE" not in stored,
