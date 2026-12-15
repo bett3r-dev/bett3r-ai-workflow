@@ -173,27 +173,36 @@ def git(*args):
     return out.stdout.strip() if out.returncode == 0 else ""
 
 
+_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+_PORT = re.compile(r":[0-9]*\Z")
+_SLASHES = re.compile(r"/{2,}")
+
+
 def repository_of(remote):
-    """The origin URL as Blueprint keys a repository, mirroring its Go
-    PlainRepository (modules/branch_overrides/domain/repository.go): host and
-    path, lower case, with no scheme, user, scp ':' or .git; a port is kept.
-    git@github.com:Acme/Shop.git and https://github.com/acme/shop are both
-    github.com/acme/shop. HubCards filters on that spelling exactly."""
-    r = remote.strip()
-    i = r.find("://")
-    if i >= 0:
-        r = r[i + 3:]
+    """The origin URL as Blueprint keys a repository: host and path, lower case,
+    with no scheme, user, port or .git, by the one rule Blueprint's reponame.Plain
+    (reponame/reponame.go) and Steward's normalizeRemoteUrl also follow, held equal
+    by the table scripts/fixtures/plain-repository/plain_repository.json copies.
+    The scheme is dropped; in the host part before the first '/', the user (up to
+    its last '@') and a numeric port are dropped, and otherwise an scp-style ':'
+    becomes '/'; repeated '/' are one; a trailing '/' and '.git' are dropped.
+    git@github.com:Acme/Shop.git, https://github.com/acme/shop and
+    ssh://git@github.com:22/acme/shop.git are all github.com/acme/shop. A port is
+    a way to reach a repository, not part of its name. HubCards filters on that
+    spelling exactly."""
+    r = _SCHEME.sub("", remote.strip(), count=1)
+    host, slash, rest = r.partition("/")
+    host = host[host.rfind("@") + 1:]
+    if _PORT.search(host):
+        host = _PORT.sub("", host)
     else:
-        at = r.find("@")
-        if at >= 0:  # scp form: user@host:path
-            r = r[at + 1:].replace(":", "/", 1)
-    at = r.find("@")
-    if 0 <= at < (r + "/").find("/"):
-        r = r[at + 1:]
-    r = r.rstrip("/")
+        host = host.replace(":", "/", 1)
+    if slash:
+        host += "/" + rest
+    r = _SLASHES.sub("/", host).rstrip("/").lower()
     if r.endswith(".git"):
         r = r[:-4]
-    return r.lower().rstrip("/")
+    return r.rstrip("/")
 
 
 # ---- talking to the host ----------------------------------------------------
