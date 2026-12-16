@@ -57,7 +57,7 @@ TOOLS = (" For a record's whole text call {p}OpenEntry with its id; for a conver
 # The scenario sentence (BP.124 D9), always in the instruction: a line labelled scenario or KPI
 # may be asked about once, at the end of an answer. Its tool only where a Blueprint MCP
 # server is in the session; else it says the answer cannot be recorded here. A no is recorded
-# too (BP.155, the owner's ruling of 2026-12-16 on OQ-345): DeclineScenario rules the scenario
+# too (BP.155, the owner's ruling of 2026-12-16 on OQ-348): DeclineScenario rules the scenario
 # out for the whole team, so only a clear no to the scenario itself is one, and memory then
 # shows it labelled ruled out, which is never asked about.
 SCENARIOS = (" A line labelled scenario or KPI is a behaviour the team agreed or included: if this branch's work "

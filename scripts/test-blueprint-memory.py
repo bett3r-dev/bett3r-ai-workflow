@@ -715,11 +715,11 @@ check("a scenario and a KPI line: printed between the marks, and the instruction
       inside == ["[1] " + SC, "[2] " + KPI] and SCENARIO_WORDS in head and (PREFIX + "IncludeScenario with from set to its id and its title, given, when and then as the line gives them") in head
       and "at most one such question per answer" in head and "do not wait for the answer" in head
       and "repository " + REPO in head and "generation" not in head, head[-900:])
-check("the scenario sentence records a clear no for the team: DeclineScenario under this session's prefix with from set to its id and the reason, never on not now, silence or this branch not touching it, said in one line (BP.155, OQ-345)",
+check("the scenario sentence records a clear no for the team: DeclineScenario under this session's prefix with from set to its id and the reason, never on not now, silence or this branch not touching it, said in one line (BP.155, OQ-348)",
       (PREFIX + "DeclineScenario with from set to its id") in head and "only on a clear no to the scenario itself" in head
       and "not now" in head and "silence" in head and "this branch does not touch it" in head and "reason when the person gave one" in head
       and "say in one line that it is now ruled out for the team" in head, head[-1200:])
-check("the scenario sentence says a line labelled ruled out is never asked about (BP.155, OQ-345)",
+check("the scenario sentence says a line labelled ruled out is never asked about (BP.155, OQ-348)",
       "Never ask about a line labelled ruled out." in head, head[-1200:])
 mc = calls(before)
 args = ((mc[0]["body"].get("params") or {}).get("arguments") or {}) if mc else {}
