@@ -57,14 +57,18 @@ TOOLS = (" For a record's whole text call {p}OpenEntry with its id; for a conver
 # The scenario sentence (BP.124 D9), always in the instruction: a line labelled scenario or KPI
 # may be asked about once, at the end of an answer. Its tool only where a Blueprint MCP
 # server is in the session; else it says the answer cannot be recorded here. A no is recorded
-# too (BP.155): DeclineScenario keeps the branch from being asked about that line again.
+# too (BP.155, the owner's ruling of 2026-12-16 on OQ-345): DeclineScenario rules the scenario
+# out for the whole team, so only a clear no to the scenario itself is one, and memory then
+# shows it labelled ruled out, which is never asked about.
 SCENARIOS = (" A line labelled scenario or KPI is a behaviour the team agreed or included: if this branch's work "
              "touches it and it is not already included on this branch, end your answer with one line asking "
              "whether to include it in this branch's work (at most one such question per answer; do not wait for "
-             "the answer; {on_yes}).")
+             "the answer; {on_yes}). Never ask about a line labelled ruled out.")
 SCENARIOS_YES = ("on yes call {p}IncludeScenario with from set to its id and its title, given, when and then as the line gives them, passing repository "
-                 "{repository} and the branch you are on; on no call {p}DeclineScenario with from set to its id, passing "
-                 "repository {repository} and the branch you are on, so no later session on this branch asks again")
+                 "{repository} and the branch you are on; only on a clear no to the scenario itself (not \"not now\", "
+                 "silence or \"this branch does not touch it\") call {p}DeclineScenario with from set to its id, passing "
+                 "repository {repository}, the branch you are on and reason when the person gave one, and say in one line "
+                 "that it is now ruled out for the team")
 SCENARIOS_NO_TOOL = "on yes say that Blueprint's MCP tools are not connected in this session, so it cannot be included here yet"
 # The drafting rule (BP.124 D9), printed by start: the per-prompt block shows only when memory
 # has a hit, so the rule for work no memory line covers is given once a session and after
