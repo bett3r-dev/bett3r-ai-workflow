@@ -1,6 +1,6 @@
 ---
 name: blueprint-pv4
-description: "pv4 tenant board (`mcp__plugin_bett3r-ai-workflow_blueprint-pv4__*`, or a hand-added `mcp__blueprint-pv4__*`; /api/mcp): before its first tool call, when its tools are missing, to answer a Blueprint pull request check, or to weigh Blueprint memory lines in a prompt. The TS board (`mcp__blueprint__*`) is blueprint-design."
+description: "pv4 tenant board (`mcp__plugin_bett3r-blueprint_blueprint-pv4__*`, or a hand-added `mcp__blueprint-pv4__*`; /api/mcp): before its first tool call, when its tools are missing, to answer a Blueprint pull request check, or to weigh Blueprint memory lines in a prompt. The TS board (`mcp__blueprint__*`) is blueprint-design."
 ---
 
 # Designing on a pv4 tenant
@@ -9,7 +9,7 @@ A pv4 tenant serves its design board over MCP at `POST https://<tenant host>/api
 
 ## Connect
 
-The plugin connects it: its MCP server `blueprint-pv4` (`bin/blueprint-mcp`) serves the tenant's tools as `mcp__plugin_bett3r-ai-workflow_blueprint-pv4__*` in every session of a repository the organisation has in Blueprint, signed in with the laptop's login, the same one the conversation capture uses. Its instructions in your context say which state it is in.
+The plugin connects it: its MCP server `blueprint-pv4` (`bin/blueprint-mcp`) serves the tenant's tools as `mcp__plugin_bett3r-blueprint_blueprint-pv4__*` in every session of a repository the organisation has in Blueprint, signed in with the laptop's login, the same one the conversation capture uses. Its instructions in your context say which state it is in.
 
 - **Not signed in**: the person signs this laptop in once, by device code: `! blueprint-pv4 login --host https://<tenant host>`. It prints a URL and a code to approve there, then keeps the `pv4s_` token owner-only in `~/.config/blueprint-pv4/credentials.json`. The tools appear in the running session within a minute.
 - **No tools in an organisation repository**: `blueprint-pv4 whoami` says whether the sign-in still holds; the tools appear once the tenant answers. In a repository that is not the organisation's, and in a Blueprint worktree, the server serves none by design.

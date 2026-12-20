@@ -243,7 +243,7 @@ ANSWER = ("When the person answers, record it with Blueprint's tools, passing re
           "strike, addition, drop or inclusion does not close the check: after recording one, say the check stays open and that \"ok\" accepts the rest. Call "
           "{p}AnswerCheck, with number {number} too, only when the person accepts the list (\"ok\" or the like), "
           "never as a side effect of a fix; open questions stay open. The "
-          "bett3r-ai-workflow:blueprint-pv4 skill has the rules.")
+          "bett3r-blueprint:blueprint-pv4 skill has the rules.")
 
 
 def seconds(env, name, default):
@@ -410,14 +410,14 @@ class Checks:
 
 PLUGIN = os.path.dirname(HERE)
 SERVER = "blueprint-pv4"  # the plugin's .mcp.json server, bin/blueprint-mcp (BP.120)
-PLUGIN_NAME = "bett3r-ai-workflow"
+PLUGIN_NAME = "bett3r-blueprint"
 PLUGIN_TOOLS = "mcp__plugin_%s_%s__" % (PLUGIN_NAME, SERVER)
 # The one line where no Blueprint MCP server is in the session: the check still shows, and
 # the person learns how to answer it.
 CONNECT = ("Blueprint's MCP tools are not connected in this session, so the answer cannot be recorded here "
            "yet. Tell the person: sign this laptop in with blueprint-pv4 login --host {host}, enable "
            "plugin:" + PLUGIN_NAME + ":" + SERVER + " in /mcp, then answer the check; the "
-           "bett3r-ai-workflow:blueprint-pv4 skill has the rest.")
+           "bett3r-blueprint:blueprint-pv4 skill has the rest.")
 
 
 def tools_prefix(env, project, host):

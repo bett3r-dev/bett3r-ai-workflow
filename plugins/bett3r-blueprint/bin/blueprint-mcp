@@ -2,7 +2,7 @@
 """Blueprint's MCP tools in every session of an organisation repository (BP.120).
 
 The plugin's .mcp.json starts this as the stdio MCP server blueprint-pv4 in every session
-where the plugin is enabled, so its tools are mcp__plugin_bett3r-ai-workflow_blueprint-pv4__*.
+where the plugin is enabled, so its tools are mcp__plugin_bett3r-blueprint_blueprint-pv4__*.
 It is a bridge: each JSON-RPC request Claude Code writes on stdin goes to the tenant's
 POST <host>/api/mcp (pv4 mcp/mcp.go: one JSON object per post, no stream) with the
 laptop's sign-in as Bearer, and the answer comes back on stdout, one line, under the same id.
@@ -199,7 +199,7 @@ def decide(env):
         return State(False, "%s is not one of the organisation's repositories at %s" % (repository, host))
     return State(True, "on: %s for %s" % (host, repository), host=host, token=token, repository=repository,
                  note="Blueprint, the organisation's design board and memory, serves these tools for %s, signed in "
-                      "as this laptop. Before writing to it, read the bett3r-ai-workflow:blueprint-pv4 skill." % repository)
+                      "as this laptop. Before writing to it, read the bett3r-blueprint:blueprint-pv4 skill." % repository)
 
 
 # ---- the bridge -------------------------------------------------------------------

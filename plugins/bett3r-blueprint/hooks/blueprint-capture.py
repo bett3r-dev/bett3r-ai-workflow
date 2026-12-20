@@ -1160,6 +1160,20 @@ def upload(host, token, data):
 # ---- the capture --------------------------------------------------------------
 
 def no_login():
+    """The status line when no host was found: several sign-ins with none chosen is told
+    apart from no sign-in at all, since the cure differs (name one, or sign out of the
+    one no longer used)."""
+    try:
+        PV4.signed_in_host("")
+    except PV4.Refused as refused:
+        said = str(refused)
+        if said.startswith("CONNECT_HOST_REQUIRED") and "signed in to " in said:
+            hosts = said.split("signed in to ", 1)[1].split(";", 1)[0]
+            return ("this laptop is signed in to several Blueprint hosts (%s) and this checkout names none: "
+                    "set BLUEPRINT_HOST_URL, run /blueprint connect here, or `blueprint-pv4 logout --host <url>` "
+                    "for one no longer used; nothing was sent" % hosts)
+    except Exception:
+        pass
     return "no Blueprint login on this laptop: run `blueprint-pv4 login --host <url>`; nothing was sent"
 
 

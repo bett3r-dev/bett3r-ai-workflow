@@ -181,10 +181,16 @@ EOF
 step repeat-causes fast <<'EOF'
 python3 scripts/check-repeat-causes.py
 EOF
-step hooks full 'plugins/bett3r-ai-workflow/hooks/*' 'plugins/bett3r-ai-workflow/monitors/*' 'scripts/test-blueprint-checks.py' 'plugins/*/hooks/*' 'plugins/bett3r-ai-workflow/bin/blueprint-pv4' 'plugins/bett3r-ai-workflow/bin/blueprint-send' 'scripts/test-hooks.sh' 'scripts/fixtures/blueprint-pending/*' 'scripts/fixtures/plain-repository/*' <<'EOF'
+# bett3r-blueprint's hooks, monitor, bin and MCP server (split out of bett3r-ai-workflow 0.130.0).
+step hooks full 'plugins/bett3r-blueprint/hooks/*' 'plugins/bett3r-blueprint/monitors/*' 'plugins/bett3r-blueprint/bin/*' 'plugins/bett3r-blueprint/.mcp.json' 'plugins/bett3r-blueprint/README.md' 'plugins/bett3r-blueprint/skills/blueprint-pv4/*' 'scripts/test-blueprint-checks.py' 'scripts/test-blueprint-memory.py' 'scripts/test-blueprint-backfill.py' 'scripts/test-hooks.sh' 'scripts/fixtures/blueprint-pending/*' 'scripts/fixtures/plain-repository/*' <<'EOF'
 sh scripts/test-hooks.sh
 HOOK_SH=dash sh scripts/test-hooks.sh
 HOOK_SH=bash sh scripts/test-hooks.sh
+EOF
+step lane-git-guard full 'plugins/bett3r-ai-workflow/hooks/*' 'scripts/test-lane-git-guard.sh' <<'EOF'
+sh scripts/test-lane-git-guard.sh
+HOOK_SH=dash sh scripts/test-lane-git-guard.sh
+HOOK_SH=bash sh scripts/test-lane-git-guard.sh
 EOF
 step xp-layer-hooks full 'plugins/bett3r-xp-layer/*' 'scripts/test-xp-layer-hooks.sh' <<'EOF'
 sh scripts/test-xp-layer-hooks.sh
@@ -197,10 +203,10 @@ EOF
 # the plugin. So `bin/*`, `scripts/*` and the fixtures are in the surface too
 # (GH-429 slice 1, F5/D6): without them a diff touching lane-step-parse.py alone
 # printed SKIP for the only suite that guards it.
-step flow-seams full 'plugins/bett3r-ai-workflow/commands/*' 'plugins/bett3r-ai-workflow/agents/*' 'plugins/bett3r-ai-workflow/skills/*' 'plugins/bett3r-ai-workflow/bin/*' 'plugins/bett3r-ai-workflow/scripts/*' 'scripts/fixtures/lane-step/*' 'docs/adr/*' 'plugins/bett3r-pv3-ai-skills/*' 'scripts/test-flow-seams.sh' <<'EOF'
+step flow-seams full 'plugins/bett3r-ai-workflow/commands/*' 'plugins/bett3r-ai-workflow/agents/*' 'plugins/bett3r-ai-workflow/skills/*' 'plugins/bett3r-ai-workflow/hooks/*' 'plugins/bett3r-ai-workflow/CONTEXT-PROVIDERS.md' 'plugins/bett3r-blueprint/skills/*' 'plugins/bett3r-ai-workflow/bin/*' 'plugins/bett3r-ai-workflow/scripts/*' 'scripts/fixtures/lane-step/*' 'docs/adr/*' 'plugins/bett3r-pv3-ai-skills/*' 'scripts/test-flow-seams.sh' <<'EOF'
 sh scripts/test-flow-seams.sh
 EOF
-step blueprint-design full 'plugins/bett3r-ai-workflow/skills/blueprint-design/*' 'plugins/bett3r-ai-workflow/skills/blueprint-pending/*' 'plugins/bett3r-ai-workflow/hooks/*' 'plugins/bett3r-ai-workflow/bin/*' 'scripts/test-blueprint-design.sh' 'scripts/fixtures/blueprint-design/*' <<'EOF'
+step blueprint-design full 'plugins/bett3r-blueprint/skills/blueprint-design/*' 'plugins/bett3r-blueprint/skills/blueprint-pending/*' 'plugins/bett3r-blueprint/hooks/*' 'plugins/bett3r-blueprint/commands/blueprint.md' 'plugins/bett3r-ai-workflow/commands/design.md' 'plugins/bett3r-ai-workflow/commands/design-multi.md' 'plugins/bett3r-ai-workflow/skills/grill/*' 'plugins/bett3r-ai-workflow/agents/design-lane.md' 'plugins/bett3r-ai-workflow/bin/*' 'plugins/bett3r-blueprint/bin/*' 'scripts/test-blueprint-design.sh' 'scripts/fixtures/blueprint-design/*' <<'EOF'
 sh scripts/test-blueprint-design.sh
 PREFLIGHT_SH=dash sh scripts/test-blueprint-design.sh
 PREFLIGHT_SH=bash sh scripts/test-blueprint-design.sh

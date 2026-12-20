@@ -52,12 +52,15 @@
 #     for s in sh dash bash; do PREFLIGHT_SH=$s sh scripts/test-blueprint-design.sh; done
 
 ROOT=$( CDPATH= cd -- "$( dirname -- "$0" )/.." && pwd )
+# /design, grill and /design-multi ship in bett3r-ai-workflow; the board half (the
+# blueprint-* skills, hooks and commands) in bett3r-blueprint since the workflow's 0.130.0.
 PLUGIN="$ROOT/plugins/bett3r-ai-workflow"
+BP_PLUGIN="$ROOT/plugins/bett3r-blueprint"
 COMMAND_MD="$PLUGIN/commands/design.md"
-BOARD_MD="$PLUGIN/skills/blueprint-design/BOARD-SETUP.md"
-PREFLIGHT_MD="$PLUGIN/skills/blueprint-design/PREFLIGHT.md"
-SKILL_MD="$PLUGIN/skills/blueprint-design/SKILL.md"
-PENDING_MD="$PLUGIN/skills/blueprint-pending/SKILL.md"
+BOARD_MD="$BP_PLUGIN/skills/blueprint-design/BOARD-SETUP.md"
+PREFLIGHT_MD="$BP_PLUGIN/skills/blueprint-design/PREFLIGHT.md"
+SKILL_MD="$BP_PLUGIN/skills/blueprint-design/SKILL.md"
+PENDING_MD="$BP_PLUGIN/skills/blueprint-pending/SKILL.md"
 GRILL_MD="$PLUGIN/skills/grill/SKILL.md"
 DESIGN_MULTI_MD="$PLUGIN/commands/design-multi.md"
 LANE_MD="$PLUGIN/agents/design-lane.md"
@@ -368,10 +371,10 @@ assert_launch 'board-lockfile' 'a "blueprint" script alone is not a board script
 #
 # The entry is synthesized rather than borrowed from a real cache, so the
 # assertion says the same thing on CI as on the machine that ships this plugin.
-# The sibling entry is appended *after* it and is load-bearing: the marketplace
-# directory shares this plugin's name, so a pattern one `*` too loose reads
-# `bett3r-pv3-ai-skills` as this plugin, and since the last match on `PATH`
-# wins, that mistake shows up here as `8.8.8`.
+# The sibling entries are appended *after* it and are load-bearing: the marketplace
+# directory is named `bett3r-ai-workflow`, so a pattern one `*` too loose reads
+# `bett3r-pv3-ai-skills` (or the workflow plugin itself) as this plugin, and since
+# the last match on `PATH` wins, that mistake shows up here as `8.8.8` or `7.7.7`.
 
 printf '\nthe plugin line (which build of this plugin the session loaded)\n'
 
@@ -381,11 +384,12 @@ cp -R "$FIXTURES/no-blueprint/." "$work/"
 # The marketplace segment is spelled out rather than abbreviated, because the
 # doubled name is the whole trap: `.claude-plugin/marketplace.json` is itself
 # named `bett3r-ai-workflow` and the cache is keyed by that field, so
-# `cache/bett3r-ai-workflow/bett3r-ai-workflow/<version>/bin` is the only shape
-# this repo ever produces for its own users. A fixture that abbreviates it to
+# `cache/bett3r-ai-workflow/bett3r-blueprint/<version>/bin` is the only shape
+# this repo ever produces for its own users (the preflight ships in
+# bett3r-blueprint since bett3r-ai-workflow 0.130.0). A fixture that abbreviates it to
 # `mkt` cannot tell a correct pattern from a loose one, and this case passes
 # either way — which is the same as not having it.
-loaded_path="/tmp/x/plugins/cache/bett3r-ai-workflow/bett3r-ai-workflow/9.9.9/bin:/tmp/x/plugins/cache/bett3r-ai-workflow/bett3r-pv3-ai-skills/8.8.8/bin"
+loaded_path="/tmp/x/plugins/cache/bett3r-ai-workflow/bett3r-blueprint/9.9.9/bin:/tmp/x/plugins/cache/bett3r-ai-workflow/bett3r-ai-workflow/7.7.7/bin:/tmp/x/plugins/cache/bett3r-ai-workflow/bett3r-pv3-ai-skills/8.8.8/bin"
 out=$( cd "$work" && PATH="$loaded_path:$CLEAN_PATH" BLUEPRINT_BOARD_PORT=1 "$PREFLIGHT_SH" "$PREFLIGHT" 2>"$TMP/err" )
 expected='plugin: loaded
   version: 9.9.9
@@ -1458,8 +1462,8 @@ assert_md "$BOARD_MD" 'the status field that says whether anybody would hear the
 
 printf '\nthe SessionStart hook (arming, at t=0, with no human in the loop)\n'
 
-SESSION_HOOK="$PLUGIN/hooks/blueprint-session-channel.sh"
-HOOKS_JSON="$PLUGIN/hooks/hooks.json"
+SESSION_HOOK="$BP_PLUGIN/hooks/blueprint-session-channel.sh"
+HOOKS_JSON="$BP_PLUGIN/hooks/hooks.json"
 
 if [ ! -f "$SESSION_HOOK" ]; then
   fail 'the SessionStart hook ships' "no file at $SESSION_HOOK"
@@ -1784,7 +1788,7 @@ connection: hosted
 # The command and the prose rows. Presence only: what they promise is a review.
 printf '\ncommands/blueprint.md and the hosted prose rows (BP-277)\n'
 
-BLUEPRINT_CMD_MD="$PLUGIN/commands/blueprint.md"
+BLUEPRINT_CMD_MD="$BP_PLUGIN/commands/blueprint.md"
 ADR_018_MD="$ROOT/docs/adr/ADR-018-the-plugin-speaks-to-a-hosted-server-through-a-local-listener.md"
 
 assert_md "$BLUEPRINT_CMD_MD" 'the command takes connect, disconnect and status' '| `connect '

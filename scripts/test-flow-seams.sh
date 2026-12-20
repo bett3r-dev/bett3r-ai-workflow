@@ -34,13 +34,16 @@
 # MARKER_PY selects the interpreter that parses the extracted YAML block.
 
 ROOT=$( CDPATH= cd -- "$( dirname -- "$0" )/.." && pwd )
+# The Blueprint client (its skills, hooks and bin) moved to plugins/bett3r-blueprint in
+# bett3r-ai-workflow 0.130.0; the seams below that cite it read it there.
 PLUGIN="$ROOT/plugins/bett3r-ai-workflow"
+BP_PLUGIN="$ROOT/plugins/bett3r-blueprint"
 START_MD="$PLUGIN/commands/start.md"
 DESIGN_MD="$PLUGIN/commands/design.md"
 PLAN_MD="$PLUGIN/commands/plan.md"
 BUILD_MD="$PLUGIN/commands/build.md"
 PROVIDERS_MD="$PLUGIN/CONTEXT-PROVIDERS.md"
-PENDING_MD="$PLUGIN/skills/blueprint-pending/SKILL.md"
+PENDING_MD="$BP_PLUGIN/skills/blueprint-pending/SKILL.md"
 UNIT_LANE_MD="$PLUGIN/agents/unit-lane.md"
 PROVISIONER_MD="$PLUGIN/agents/provisioner.md"
 RUN_REPORT_MD="$PLUGIN/commands/run-report.md"
@@ -1456,7 +1459,7 @@ fi
 # trailing /dev/null forces the file-name prefix even when `find` hands grep a
 # single file. Byte-compile caches are not source and are gitignored.
 census="$TMP/old-design-path.census"
-find "$CENSUS_ROOT" -type f ! -path '*/__pycache__/*' \
+find "$CENSUS_ROOT" "${BP_CENSUS_ROOT:-$BP_PLUGIN}" -type f ! -path '*/__pycache__/*' \
   -exec grep -naF -e "$OLD_DESIGN_PATH" /dev/null {} + > "$census"
 if [ -s "$census" ]; then
   # One context line per offending site: file:line, then the text, so the
@@ -1475,13 +1478,24 @@ fi
 # ZERO census alone stays green when a reader's reference is simply deleted.
 for f in commands/design.md commands/plan.md commands/verify-build.md agents/verifier.md \
          skills/handoff/SKILL.md skills/handon/SKILL.md skills/critique/SKILL.md \
-         skills/blueprint-design/SKILL.md skills/blueprint-design/BOARD-SETUP.md README.md; do
+         README.md; do
   if [ ! -f "$CENSUS_ROOT/$f" ]; then
     fail "$f reaches the design through work-docs-path" "file not found: $f"
   elif grep -qF 'work-docs-path' "$CENSUS_ROOT/$f"; then
     pass "$f reaches the design through work-docs-path"
   else
     fail "$f reaches the design through work-docs-path" "no \`work-docs-path\` in $f"
+  fi
+done
+# The board-mode half of /design ships in bett3r-blueprint (since 0.130.0).
+for f in skills/blueprint-design/SKILL.md skills/blueprint-design/BOARD-SETUP.md; do
+  bp_root=${BP_CENSUS_ROOT:-$BP_PLUGIN}
+  if [ ! -f "$bp_root/$f" ]; then
+    fail "bett3r-blueprint $f reaches the design through work-docs-path" "file not found: $f"
+  elif grep -qF 'work-docs-path' "$bp_root/$f"; then
+    pass "bett3r-blueprint $f reaches the design through work-docs-path"
+  else
+    fail "bett3r-blueprint $f reaches the design through work-docs-path" "no \`work-docs-path\` in $f"
   fi
 done
 
@@ -2982,7 +2996,7 @@ present "$PLAN_MD" 'routes as its table does' '/plan defers model routing to /bu
 
 # The stash/reset/checkout guard is a hook, not prose: hooks.json registers
 # lane-git-guard.sh under PreToolUse, matched on the Bash tool (the script itself
-# is driven by scripts/test-hooks.sh). The artifacts that carried the NEVER list
+# is driven by scripts/test-lane-git-guard.sh). The artifacts that carried the NEVER list
 # now carry one sentence naming the sanctioned alternative.
 HOOKS_JSON="$PLUGIN/hooks/hooks.json"
 "$MARKER_PY" - "$HOOKS_JSON" > "$TMP/hook-out" 2>&1 <<'PYH'
