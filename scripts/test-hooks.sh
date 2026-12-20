@@ -1983,6 +1983,21 @@ PYSF
       fail 'no token, and no login at all: silent, nothing sent, and the status is one line naming blueprint-pv4 login' \
         "requests [$cnotoken] [$cnohost]" "status: [$cnotokenout] [$cnohostout]"
     fi
+    # Two sign-ins and nothing naming one: nothing is sent, and the status line names
+    # both hosts and the ways to choose, not "no Blueprint login" (2026-12-20: a dead
+    # throwaway host beside the real one read as no login at all).
+    mkdir -p "$TMP/chome-two/.config/blueprint-pv4"
+    printf '{"hosts": {"http://127.0.0.1:%s": {"token": "pv4s_ana"}, "https://other.example": {"token": "pv4s_other"}}}\n' "$CAPTURE_PORT" \
+      >"$TMP/chome-two/.config/blueprint-pv4/credentials.json"
+    capture_hook Stop claude-nosign "$TMP/claude-nosign.jsonl" HOME="$TMP/chome-two"
+    ctwo=$( creq_paths ) ctwoout=$( tail -n 1 "$TMP/chome-two/.local/state/blueprint/capture/worker.log" 2>/dev/null )
+    case "$ctwoout" in *'signed in to several Blueprint hosts'*'https://other.example'*'BLUEPRINT_HOST_URL'*) ctwosaid=1 ;; *) ctwosaid=0 ;; esac
+    if [ -z "$ctwo" ] && [ "$ctwosaid" = 1 ] && [ ! -s "$TMP/cout" ] && [ ! -s "$TMP/cerr" ]; then
+      pass 'two sign-ins and no record or BLUEPRINT_HOST_URL: silent, nothing sent, and the status names both hosts and how to choose one'
+    else
+      fail 'two sign-ins and no record or BLUEPRINT_HOST_URL: silent, nothing sent, and the status names both hosts and how to choose one' \
+        "requests [$ctwo]" "status: [$ctwoout]"
+    fi
     # A blueprint-pv4 connect record names the host and the Blueprint session, even
     # where this laptop is signed in to two hosts; a /blueprint connect record (the
     # blueprint CLI's token) is read before it; BLUEPRINT_HOST_URL and
