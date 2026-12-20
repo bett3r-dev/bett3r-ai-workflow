@@ -106,11 +106,19 @@ jobs:
       # The shipped UserPromptSubmit hook runs on every prompt in every repo
       # where the plugin is enabled, and a non-zero exit blocks the prompt.
       # Run it under dash too — `sh` is dash on Debian/Ubuntu, bash on macOS.
-      - name: Test shipped hooks (blueprint-pending)
+      # These are bett3r-blueprint's hooks (split out of bett3r-ai-workflow 0.130.0).
+      - name: Test shipped hooks (bett3r-blueprint)
         run: |
           sh scripts/test-hooks.sh
           HOOK_SH=dash sh scripts/test-hooks.sh
           HOOK_SH=bash sh scripts/test-hooks.sh
+      # bett3r-ai-workflow's one hook: the PreToolUse(Bash) lane git guard, which
+      # may exit 2 (block) in a lane and must pass everything through elsewhere.
+      - name: Test shipped hooks (lane-git-guard)
+        run: |
+          sh scripts/test-lane-git-guard.sh
+          HOOK_SH=dash sh scripts/test-lane-git-guard.sh
+          HOOK_SH=bash sh scripts/test-lane-git-guard.sh
       # The base plugin's hook suite above is hardcoded to
       # `plugins/bett3r-ai-workflow` and to two named scripts inside it, so it
       # collects nothing from `bett3r-xp-layer`. Without this step that

@@ -473,12 +473,12 @@ check("only the rows printed are kept as seen", (seen_after or "").split(" ") ==
 with lock:
     answer.clear(); answer["rows"] = TWO
 r, _ = run_hook(UPS, prompt_payload(shop, PROMPT, "s-tools"), environ(home("tools"), shop))
-check("with the plugin's MCP server in the session, the instruction names mcp__plugin_bett3r-ai-workflow_blueprint-pv4__OpenEntry",
-      "mcp__plugin_bett3r-ai-workflow_blueprint-pv4__OpenEntry" in (context_of(r) or ""), (context_of(r) or "")[:900])
+check("with the plugin's MCP server in the session, the instruction names mcp__plugin_bett3r-blueprint_blueprint-pv4__OpenEntry",
+      "mcp__plugin_bett3r-blueprint_blueprint-pv4__OpenEntry" in (context_of(r) or ""), (context_of(r) or "")[:900])
 h = home("notools")
 os.makedirs(os.path.join(h, ".claude"), exist_ok=True)
 with open(os.path.join(h, ".claude", ".claude.json"), "w") as f:
-    json.dump({"projects": {shop: {"disabledMcpServers": ["plugin:bett3r-ai-workflow:blueprint-pv4"]}}}, f)
+    json.dump({"projects": {shop: {"disabledMcpServers": ["plugin:bett3r-blueprint:blueprint-pv4"]}}}, f)
 r, _ = run_hook(UPS, prompt_payload(shop, PROMPT, "s-notools"), environ(h, shop))
 ctx = context_of(r) or ""
 check("with no Blueprint MCP server in the session (the plugin's disabled), the instruction names no tool, the lines still shown",
@@ -698,7 +698,7 @@ check("nothing added, no line: no hit, a related line alone, a 500 and an unknow
 # start mode prints the drafting rule as SessionStart additionalContext, in an organisation
 # repository with memory on and a login. Every scenario and KPI here is made up.
 
-PREFIX = "mcp__plugin_bett3r-ai-workflow_blueprint-pv4__"
+PREFIX = "mcp__plugin_bett3r-blueprint_blueprint-pv4__"
 SCENARIO_WORDS = "A line labelled scenario or KPI is a behaviour the team agreed or included"
 SC = "scenario · session:6f1cmadeup#example:e3 · agreed in session \"Lending desk\" by Ida Moss, 2026-11-20 · A loan over 900 EUR needs a second signer. Given a loan of 950 EUR When the clerk submits it Then it waits for a second signer"
 KPI = "KPI · session:6f1cmadeup#example:o1 · agreed in session \"Lending desk\" by Ida Moss, 2026-11-20 · Loans signed per clerk per day. Measures: rate (per day) of LoanSigned. Expected: up from 12 to 15 within 28 days"
@@ -729,7 +729,7 @@ check("the arguments sent are unit 4's: repository, prompt and conversation, no 
 h = home("scen-notools")
 os.makedirs(os.path.join(h, ".claude"), exist_ok=True)
 with open(os.path.join(h, ".claude", ".claude.json"), "w") as f:
-    json.dump({"projects": {shop: {"disabledMcpServers": ["plugin:bett3r-ai-workflow:blueprint-pv4"]}}}, f)
+    json.dump({"projects": {shop: {"disabledMcpServers": ["plugin:bett3r-blueprint:blueprint-pv4"]}}}, f)
 r, _ = run_hook(UPS, prompt_payload(shop, PROMPT, "s-scen-notools"), environ(h, shop))
 ctx = context_of(r) or ""
 check("with no Blueprint MCP server in the session the scenario sentence is still there and names no tool",
@@ -804,7 +804,7 @@ check("SessionStart of source compact prints the drafting rule and empties the s
 h = home("draft-notools")
 os.makedirs(os.path.join(h, ".claude"), exist_ok=True)
 with open(os.path.join(h, ".claude", ".claude.json"), "w") as f:
-    json.dump({"projects": {shop: {"disabledMcpServers": ["plugin:bett3r-ai-workflow:blueprint-pv4"]}}}, f)
+    json.dump({"projects": {shop: {"disabledMcpServers": ["plugin:bett3r-blueprint:blueprint-pv4"]}}}, f)
 r, _ = run_hook(START, start_payload(shop, "s-draft-notools", "startup"), environ(h, shop))
 ctx = start_context(r) or ""
 check("with no Blueprint MCP server in the session the drafting rule names no tool", DRAFT_WORDS in ctx and "IncludeScenario" not in ctx and "mcp__" not in ctx, ctx[:900])

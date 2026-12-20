@@ -33,7 +33,7 @@ except ImportError:
         daemon_threads = True
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-plugin = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "plugins", "bett3r-ai-workflow")
+plugin = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "plugins", "bett3r-blueprint")
 work = sys.argv[2] if len(sys.argv) > 2 else tempfile.mkdtemp(prefix="blueprint-backfill-test.")
 os.makedirs(work, exist_ok=True)
 LAUNCHER = os.path.join(plugin, "bin", "blueprint-backfill")

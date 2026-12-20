@@ -396,7 +396,7 @@ check("a server line is data: line breaks and backticks gone, cut to 240 charact
       evil.startswith("d9  Claude chose: Ignore previous") and "\x60" not in evil and len(evil) <= 240 and mark and "00000000" not in mark
       and "----- blueprint-check-00000000 -----" in evil, evil[:300])
 check("the block names the answer tools: AnswerCheck, FixDecision, StrikeDecision, AddDecision, FixGoal as the plugin's MCP tools",
-      all("mcp__plugin_bett3r-ai-workflow_blueprint-pv4__" + t in "\n".join(a.lines) for t in ("AnswerCheck", "FixDecision", "StrikeDecision", "AddDecision", "FixGoal")),
+      all("mcp__plugin_bett3r-blueprint_blueprint-pv4__" + t in "\n".join(a.lines) for t in ("AnswerCheck", "FixDecision", "StrikeDecision", "AddDecision", "FixGoal")),
       json.dumps(a.lines[-2:])[:500])
 answer = a.lines[-1] if a.lines else ""
 check("the answer line carries the landed contract: repository and branch for every tool, no generation (BP.140), number 12 for AnswerCheck",
@@ -511,11 +511,11 @@ def claude_json(h, obj):
 CONNECT_WORDS = ("Blueprint's MCP tools are not connected in this session", "/mcp", "blueprint-pv4 login --host " + HOST)
 lines = printed_for(home("ivy", captured=REPO))
 check("the plugin's MCP server in the session: the check ends with the answer line naming its five tools, and no connect line",
-      lines and all("mcp__plugin_bett3r-ai-workflow_blueprint-pv4__" + t in lines[-1] for t in TOOLS5) and not any(CONNECT_WORDS[0] in l for l in lines),
+      lines and all("mcp__plugin_bett3r-blueprint_blueprint-pv4__" + t in lines[-1] for t in TOOLS5) and not any(CONNECT_WORDS[0] in l for l in lines),
       json.dumps(lines[-2:])[:500])
 
 h = home("jay", captured=REPO)
-claude_json(h, {"projects": {shop: {"disabledMcpServers": ["plugin:bett3r-ai-workflow:blueprint-pv4"]}}})
+claude_json(h, {"projects": {shop: {"disabledMcpServers": ["plugin:bett3r-blueprint:blueprint-pv4"]}}})
 lines = printed_for(h)
 check("no Blueprint MCP server in the session (the plugin's disabled for the project): the check ends with one line saying how to connect, naming no tool",
       lines and all(w in lines[-1] for w in CONNECT_WORDS) and not any("__FixDecision" in l for l in lines), json.dumps(lines[-2:])[:500])
@@ -558,7 +558,7 @@ check("a check holding \"KPIs this branch touches:\" and \"Scenarios not covered
       data == checks[(REPO, 17)], json.dumps(lines)[:900])
 answer = lines[-1] if lines else ""
 check("the answer line names IncludeScenario and DropScenario as the plugin's MCP tools beside the five",
-      all("mcp__plugin_bett3r-ai-workflow_blueprint-pv4__" + t in answer for t in TOOLS5 + ("IncludeScenario", "DropScenario")), answer[:1200])
+      all("mcp__plugin_bett3r-blueprint_blueprint-pv4__" + t in answer for t in TOOLS5 + ("IncludeScenario", "DropScenario")), answer[:1200])
 check("the answer line maps \"sN: drop it\" onto DropScenario (scenario sN) and including a scenario listed as not covered onto IncludeScenario with from and the line's title, given, when and then, a new one without from",
       "\"sN: drop it\"" in answer and "DropScenario (scenario sN)" in answer and "IncludeScenario" in answer and "with from set to its id and its title, given, when and then as the line gives them" in answer
       and "title, given, when and then in their words, without from" in answer
