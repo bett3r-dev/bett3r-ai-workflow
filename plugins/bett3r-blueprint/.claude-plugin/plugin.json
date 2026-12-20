@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
+  "name": "bett3r-blueprint",
+  "version": "1.0.0",
+  "description": "The Blueprint client for any Claude Code session: the blueprint-pv4 MCP server (bin/blueprint-mcp) and CLI (login, connect, listen), the conversation capture of each turn to Blueprint (BLUEPRINT_CAPTURE=off turns it off), memory in every prompt (BLUEPRINT_MEMORY=off), the pull request check (a PostToolUse hook and the blueprint-checks monitor), the BLUEPRINT design-board hooks (the pending-edit count, the summon channel, the note before compaction), /blueprint, /blueprint-send and /blueprint-backfill, and the blueprint-design, blueprint-pending and blueprint-pv4 skills. Every hook fails open, never blocks, and is inert outside a repository the organisation has in Blueprint or a .blueprint/ board. Split out of bett3r-ai-workflow 0.130.0; install it alongside that plugin, or alone.",
+  "author": {
+    "name": "Tomas Ruiz",
+    "email": "tomasruizr@gmail.com"
+  },
+  "repository": "https://github.com/bett3r-dev/bett3r-ai-workflow",
+  "keywords": [
+    "blueprint",
+    "mcp",
+    "capture",
+    "memory",
+    "pull-request-check",
+    "design-board"
+  ]
+}

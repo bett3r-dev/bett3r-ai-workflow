@@ -6,14 +6,19 @@
     "email": "tomasruizr@gmail.com"
   },
   "metadata": {
-    "description": "Bett3r internal AI development tooling: the project-agnostic vertical-slice workflow, the PV3 DDD framework skills, the Blueprint routine lane and the pv4 + Blueprint plugin.",
-    "version": "0.55.0"
+    "description": "Bett3r internal AI development tooling: the project-agnostic vertical-slice workflow, the PV3 DDD framework skills, the Blueprint routine lane, the pv4 + Blueprint plugin and the Blueprint client.",
+    "version": "0.56.0"
   },
   "plugins": [
     {
       "name": "bett3r-ai-workflow",
       "source": "./plugins/bett3r-ai-workflow",
-      "description": "Vertical-slice, dual-gated development flow: grill the design, slice it (tracer bullet first), drive each slice to green with executor + verifier + test loop, commit per slice, commit each work item's record beside the code, and land a PR that links it. Project-agnostic \u2014 reads the host repo's conventions at runtime."
+      "description": "Vertical-slice, dual-gated development flow: grill the design, slice it (tracer bullet first), drive each slice to green with executor + verifier + test loop, commit per slice, commit each work item's record beside the code, and land a PR that links it. Project-agnostic \u2014 reads the host repo's conventions at runtime. The Blueprint client (MCP server, capture, memory, pull request check, board hooks) moved to bett3r-blueprint; install it alongside to keep it."
+    },
+    {
+      "name": "bett3r-blueprint",
+      "source": "./plugins/bett3r-blueprint",
+      "description": "The Blueprint client for any Claude Code session: the blueprint-pv4 MCP server (bin/blueprint-mcp) and CLI (login, connect, listen), the conversation capture of each turn to Blueprint (BLUEPRINT_CAPTURE=off turns it off), memory in every prompt (BLUEPRINT_MEMORY=off), the pull request check (a PostToolUse hook and the blueprint-checks monitor), the BLUEPRINT design-board hooks (the pending-edit count, the summon channel, the note before compaction), /blueprint, /blueprint-send and /blueprint-backfill, and the blueprint-design, blueprint-pending and blueprint-pv4 skills. Every hook fails open, never blocks, and is inert outside a repository the organisation has in Blueprint or a .blueprint/ board. Split out of bett3r-ai-workflow 0.130.0; install it alongside that plugin, or alone."
     },
     {
       "name": "bett3r-pv3-ai-skills",

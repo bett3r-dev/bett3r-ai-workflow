@@ -22,11 +22,13 @@ The capability half of the board-mode gate: what is on disk in this checkout. Ru
 # `CLAUDE_PLUGIN_ROOT` is substituted for *hook* invocations only, so it is
 # unset here and cannot answer this. `PATH` can: the cache `bin` directory of
 # every enabled plugin is on it, and that directory is keyed by the version —
-#     …/plugins/cache/<marketplace>/bett3r-ai-workflow/<version>/bin
-# The marketplace directory happens to share this plugin's name, which is why
-# the pattern insists on a path segment *before* the plugin one: without it the
-# sibling `bett3r-pv3-ai-skills` under the same marketplace would read as this
-# plugin, and report its version as ours.
+#     …/plugins/cache/<marketplace>/bett3r-blueprint/<version>/bin
+# This skill ships in `bett3r-blueprint` (split out of `bett3r-ai-workflow`
+# at its 0.130.0), whose marketplace directory is `bett3r-ai-workflow`. The
+# pattern insists on a path segment *before* the plugin one and on the plugin
+# segment itself, so neither the marketplace directory nor a sibling plugin
+# under it (`bett3r-ai-workflow`, `bett3r-pv3-ai-skills`) reads as this
+# plugin and reports its version as ours.
 blueprint_plugin_version=''
 blueprint_path_rest=$PATH
 while [ -n "$blueprint_path_rest" ]; do
@@ -36,7 +38,7 @@ while [ -n "$blueprint_path_rest" ]; do
     *)   blueprint_path_rest='' ;;
   esac
   case $blueprint_path_entry in
-    */plugins/cache/*/bett3r-ai-workflow/*/bin)
+    */plugins/cache/*/bett3r-blueprint/*/bin)
       blueprint_plugin_version=${blueprint_path_entry%/bin}
       blueprint_plugin_version=${blueprint_plugin_version##*/} ;;
   esac
