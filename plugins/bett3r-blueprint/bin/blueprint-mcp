@@ -21,9 +21,15 @@ At initialize it decides, in this order, and nothing in it ever fails the connec
 4. a server the person added by hand for the same endpoint (user or local scope in
    Claude Code's .claude.json, or the project's .mcp.json, any name, the URL's origin the
    host's and its path /api/pv4/mcp or /api/mcp): off, so there are never two copies;
-5. GET /api/conversations/captured-repositories?repository=<origin's repository>: no row,
-   off (not one of the organisation's repositories); no answer, a 401 or another status,
-   off for now.
+5. GET /api/conversations/captured-repositories?repository=<origin's repository>: a row,
+   on; no answer, a 401 or another status, off for now; no row (not one of the
+   organisation's repositories yet), 6.
+6. tools/list asked of the tenant once: when this sign-in may call ADD_TOOL there, the
+   bridge serves the tools in BOOTSTRAP_TOOLS alone, so the repository can be added to
+   Blueprint from the session with no trip to the board, and the instructions say so;
+   when it may not (an older tenant, or a role without it), off, as quiet as before.
+   After each call made in that state it asks 5 again, and once the repository has its
+   row it serves every tool and sends notifications/tools/list_changed.
 
 Off answers initialize and ping, lists no tools and answers a tools/call as an error
 naming why. While off for a reason that can change (3, or 5 without an answer) it decides
@@ -51,6 +57,12 @@ REPOSITORIES_PATH = "/api/conversations/captured-repositories"
 VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"]
 CHECK_S = 5.0  # the organisation question at initialize: a session never waits longer on it
 CALL_S = 120.0  # one forwarded request
+# What a signed-in session of a repository the organisation does not have yet is served:
+# the command that makes it a project (blueprint-pv4 modules/branch_overrides, CreateProject,
+# which an admin's laptop may call) and the reads that say whether it is one. Nothing else, so Blueprint stays out of
+# the repositories that are not its own.
+ADD_TOOL = "CreateProject"
+BOOTSTRAP_TOOLS = (ADD_TOOL, "Projects", "CapturedRepositories")
 
 
 def _capture():
@@ -141,8 +153,9 @@ def added_by_hand(env, project, host):
 # ---- deciding ---------------------------------------------------------------------
 
 class State:
-    def __init__(self, on, why, again=False, host="", token="", repository="", note=""):
+    def __init__(self, on, why, again=False, host="", token="", repository="", note="", only=None):
         self.on, self.why, self.again = on, why, again
+        self.only = only  # the tool names served while the repository is not the organisation's; None: all
         self.host, self.token, self.repository = host, token, repository
         self.note = note  # the instructions; "" sends none
 
@@ -196,10 +209,35 @@ def decide(env):
     if status != 200 or not isinstance(rows, list):
         return State(False, "Blueprint at %s answered %d to whether %s is the organisation's" % (host, status, repository), again=True)
     if not any(isinstance(r, dict) and r.get("repository") == repository for r in rows):
-        return State(False, "%s is not one of the organisation's repositories at %s" % (repository, host))
+        only = bootstrap_tools(env, host, token)
+        if ADD_TOOL not in only:
+            return State(False, "%s is not one of the organisation's repositories at %s" % (repository, host))
+        return State(True, "bootstrap: %s is not one of the organisation's repositories at %s yet; serving %s"
+                     % (repository, host, ", ".join(only)), host=host, token=token, repository=repository, only=only,
+                     note="This laptop is signed in to Blueprint at %s, and %s is not one of the organisation's "
+                          "repositories there yet, so only the tools that add it are served. Only when the person asks "
+                          "to add this repository to Blueprint, call %s with repository %s; Blueprint's other tools "
+                          "then appear in this session, StartChange among them, which starts a session on it. "
+                          "Otherwise leave them alone." % (host, repository, ADD_TOOL, repository))
     return State(True, "on: %s for %s" % (host, repository), host=host, token=token, repository=repository,
                  note="Blueprint, the organisation's design board and memory, serves these tools for %s, signed in "
                       "as this laptop. Before writing to it, read the bett3r-blueprint:blueprint-pv4 skill." % repository)
+
+
+def bootstrap_tools(env, host, token):
+    """The BOOTSTRAP_TOOLS this sign-in may call at host, in that order; () when the tenant
+    does not answer, or offers none of them (pv4 lists a caller the tools of its role)."""
+    req = urllib.request.Request(host + MCP_PATH, method="POST",
+                                 data=json.dumps({"jsonrpc": "2.0", "id": 0, "method": "tools/list"}).encode(),
+                                 headers={"Content-Type": "application/json", "Accept": "application/json",
+                                          "Authorization": "Bearer " + token})
+    try:
+        with urllib.request.urlopen(req, timeout=seconds(env, "BLUEPRINT_MCP_CHECK_S", CHECK_S)) as res:
+            answer = json.loads(res.read() or b"null")
+        offered = {t.get("name") for t in answer["result"]["tools"] if isinstance(t, dict)}
+    except (urllib.error.URLError, OSError, ValueError, KeyError, TypeError):
+        return ()
+    return tuple(name for name in BOOTSTRAP_TOOLS if name in offered)
 
 
 # ---- the bridge -------------------------------------------------------------------
@@ -283,6 +321,26 @@ class Bridge:
             return {"jsonrpc": "2.0", "id": msg.get("id"), "result": {"content": [{"type": "text", "text": why}], "isError": True}}
         return {"jsonrpc": "2.0", "id": msg.get("id"), "error": {"code": -32603, "message": why}}
 
+    def bootstrap(self, msg, state):
+        """A request while the repository is not the organisation's yet: only state.only is
+        listed and called, and a call is followed by asking again whether it is by now."""
+        if msg.get("method") == "tools/list":
+            answer = self.forward(msg, state)
+            tools = answer.get("result", {}).get("tools")
+            if isinstance(tools, list):
+                answer["result"]["tools"] = [t for t in tools if isinstance(t, dict) and t.get("name") in state.only]
+            return self.write(answer)
+        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+        if params.get("name") not in state.only:
+            return self.answer(msg.get("id"), {"isError": True, "content": [{"type": "text", "text":
+                "Blueprint serves only %s here until %s is one of the organisation's repositories: add it with %s first."
+                % (", ".join(state.only), state.repository, ADD_TOOL)}]})
+        self.write(self.forward(msg, state))
+        now = self.decide()
+        if now.on and now.only is None:
+            self.state = now
+            self.write({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+
     def handle(self, msg):
         id_, method = msg.get("id"), msg.get("method")
         if method == "initialize":
@@ -290,6 +348,8 @@ class Bridge:
         if method == "ping":
             return self.answer(id_, {})
         state = self.state or self.decide()
+        if state.on and state.only is not None and method in ("tools/list", "tools/call"):
+            return self.bootstrap(msg, state)
         if state.on and method in ("tools/list", "tools/call"):
             return self.write(self.forward(msg, state))
         if method == "tools/list":

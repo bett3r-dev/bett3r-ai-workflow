@@ -3554,9 +3554,10 @@ cat >"$TMP/pv4-server.py" <<'PYPV4'
 # A pv4 tenant stub. POST /device/code answers a code to the declared
 # client blueprint-cli only; POST /device/token answers authorization_pending
 # once, then the pv4s_ token (approved at once); GET /session answers who the
-# bearer is; POST /sign-out ends it; GET /api/session_engine/hub-cards
-# answers the cards in the file argv[2] filtered by repository, discarded and id,
-# as pv4's /api read does. Every request is a JSON line in argv[1].
+# bearer is; POST /sign-out ends it; GET /api/session_engine/hub-card
+# answers the cards in the file argv[2] filtered by repository and session, and
+# refuses any other filter with a 422, as pv4's /api read of HubCard does; the
+# deleted /api/session_engine/hub-cards is a 404 like any unknown route. Every request is a JSON line in argv[1].
 #
 # The laptop listener's half (1.12 slice 9) follows the JSON script in argv[3],
 # re-read on each request: POST /api/session_engine/session/<id>/<command>
@@ -3687,12 +3688,14 @@ class H(BaseHTTPRequestHandler):
             rows = [{k: v for k, v in r.items() if k != "from_stream"} for r in script().get("open", [])
                     if r.get("session_id") == q.get("session_id") and opened >= r.get("from_stream", 1) and str(r.get("run")) not in taken]
             self.reply(200, rows)
-        elif u.path == "/api/session_engine/hub-cards":
+        elif u.path == "/api/session_engine/hub-card":
             q = dict(urllib.parse.parse_qsl(u.query))
+            other = sorted(k for k in q if k not in ("repository", "session"))
+            if other:
+                return self.reply(422, {"field": other[0], "message": "%s is not a filter of this page; its filters are session, repository" % other[0]})
             rows = json.load(open(cards_path))
             if "repository" in q: rows = [r for r in rows if r["repository"] == q["repository"]]
-            if "discarded" in q: rows = [r for r in rows if str(r["discarded"]).lower() == q["discarded"]]
-            if "id" in q: rows = [r for r in rows if r["id"] == q["id"]]
+            if "session" in q: rows = [r for r in rows if r["session"] == q["session"]]
             self.reply(200, rows)
         else:
             self.reply(404, {"error": "no such route"})
@@ -3743,11 +3746,11 @@ pv4_run(){
 }
 PV4_RECORD="$TMP/pv4-repo/.git/blueprint-pv4-connection.json"
 PV4_CREDS="$TMP/pv4-home/.config/blueprint-pv4/credentials.json"
-PV4_CARD_X='{"id":"11111111-1111-4111-8111-111111111111","name":"Checkout flow","repository":"github.com/acme/shop","branch":"feat/x","column":"designing","discarded":false}'
-PV4_CARD_X2='{"id":"22222222-2222-4222-8222-222222222222","name":"Checkout copy","repository":"github.com/acme/shop","branch":"feat/x","column":"mapping","discarded":false}'
-PV4_CARD_Y='{"id":"33333333-3333-4333-8333-333333333333","name":"Refunds","repository":"github.com/acme/shop","branch":"feat/y","column":"designing","discarded":false}'
-PV4_CARD_GONE='{"id":"44444444-4444-4444-8444-444444444444","name":"Old try","repository":"github.com/acme/shop","branch":"feat/x","column":"idea","discarded":true}'
-PV4_CARD_OTHER='{"id":"55555555-5555-4555-8555-555555555555","name":"Elsewhere","repository":"github.com/acme/other","branch":"feat/x","column":"designing","discarded":false}'
+PV4_CARD_X='{"session":"11111111-1111-4111-8111-111111111111","name":"Checkout flow","repository":"github.com/acme/shop","branch":"feat/x","column":"designing","discarded":false}'
+PV4_CARD_X2='{"session":"22222222-2222-4222-8222-222222222222","name":"Checkout copy","repository":"github.com/acme/shop","branch":"feat/x","column":"mapping","discarded":false}'
+PV4_CARD_Y='{"session":"33333333-3333-4333-8333-333333333333","name":"Refunds","repository":"github.com/acme/shop","branch":"feat/y","column":"designing","discarded":false}'
+PV4_CARD_GONE='{"session":"44444444-4444-4444-8444-444444444444","name":"Old try","repository":"github.com/acme/shop","branch":"feat/x","column":"idea","discarded":true}'
+PV4_CARD_OTHER='{"session":"55555555-5555-4555-8555-555555555555","name":"Elsewhere","repository":"github.com/acme/other","branch":"feat/x","column":"designing","discarded":false}'
 
 if ! command -v python3 >/dev/null 2>&1; then
   fail 'python3 is available for the blueprint-pv4 cases' 'python3 not on PATH'
@@ -3851,14 +3854,14 @@ PYLOGIN
     pv4_run connect
     pq=$( python3 -c 'import json,sys
 r = [json.loads(l) for l in open(sys.argv[1])]
-print(r[0]["path"] == "/api/session_engine/hub-cards" and r[0]["query"] == {"repository": "github.com/acme/shop", "discarded": "false"} and r[0]["auth"] == "Bearer pv4s_stubtoken0123456789" and len(r) == 1)' "$TMP/preq" 2>&1 )
+print(r[0]["path"] == "/api/session_engine/hub-card" and r[0]["query"] == {"repository": "github.com/acme/shop"} and r[0]["auth"] == "Bearer pv4s_stubtoken0123456789" and len(r) == 1)' "$TMP/preq" 2>&1 )
     case $( cat "$TMP/pout" ) in
       *CONNECT_NO_SESSION*)
         if [ "$pstatus" != 0 ] && [ ! -e "$PV4_RECORD" ] && [ "$pq" = True ]; then
           pass 'connect with no session for the branch prints CONNECT_NO_SESSION, exits non-zero and writes no record'
         else
           fail 'connect with no session for the branch prints CONNECT_NO_SESSION, exits non-zero and writes no record' \
-            "exit $pstatus" "record: $( [ -e "$PV4_RECORD" ] && cat "$PV4_RECORD" || echo none )" "one request, HubCards read as asked (repository, discarded=false, bearer), nothing started: $pq"
+            "exit $pstatus" "record: $( [ -e "$PV4_RECORD" ] && cat "$PV4_RECORD" || echo none )" "one request, HubCard read as asked (repository alone, bearer), nothing started: $pq"
         fi ;;
       *) fail 'connect with no session for the branch prints CONNECT_NO_SESSION, exits non-zero and writes no record' \
            "exit $pstatus" "stdout: [$( cat "$TMP/pout" )]" "stderr: $( cat "$TMP/perr" )" ;;
@@ -3971,7 +3974,7 @@ print(r["sessionId"], r["repository"], q)' "$PV4_RECORD" "$TMP/preq" 2>&1 )
         "exit $pstatus" "expected: 11111111-1111-4111-8111-111111111111 github.com/acme/shop ['github.com/acme/shop']" "actual: $pplain" "stdout: [$( cat "$TMP/pout" )]"
     fi
     pv4_plain ssh://git@Git.Acme.test:2222/Acme/Shop.git/ \
-      '[{"id":"66666666-6666-4666-8666-666666666666","name":"On a port","repository":"git.acme.test/acme/shop","branch":"feat/x","column":"designing","discarded":false}]'
+      '[{"session":"66666666-6666-4666-8666-666666666666","name":"On a port","repository":"git.acme.test/acme/shop","branch":"feat/x","column":"designing","discarded":false}]'
     if [ "$pstatus" = 0 ] && [ "$pplain" = "66666666-6666-4666-8666-666666666666 git.acme.test/acme/shop ['git.acme.test/acme/shop']" ]; then
       pass 'connect from an ssh:// origin with a port drops the port, the user, .git and trailing slash'
     else
@@ -4426,6 +4429,7 @@ plugin, work = sys.argv[1], sys.argv[2]
 BRIDGE = os.path.join(plugin, "bin", "blueprint-mcp")
 GOOD, DEAD = "pv4s_goodtoken0123", "pv4s_deadtoken0123"
 ORG = {"github.com/acme/shop"}
+OFFER = ["Search"]  # what the tenant's tools/list offers this sign-in
 reqs, hang = [], threading.Event()
 
 class H(BaseHTTPRequestHandler):
@@ -4459,8 +4463,11 @@ class H(BaseHTTPRequestHandler):
         if auth != "Bearer " + GOOD:
             return self.reply(401, {"message": "the bearer is unknown, revoked or ended"})
         if body.get("method") == "tools/list":
-            result = {"tools": [{"name": "Search", "description": "search", "inputSchema": {"type": "object"}}]}
+            result = {"tools": [{"name": n, "description": n.lower(), "inputSchema": {"type": "object"}} for n in OFFER]}
         else:
+            reqs[-1]["tool"] = body["params"]["name"]
+            if body["params"]["name"] == "CreateProject":  # the repository is the organisation's from here on
+                ORG.add(body["params"]["arguments"]["repository"])
             result = {"content": [{"type": "text", "text": "called " + body["params"]["name"]}], "isError": False}
         self.reply(200, {"jsonrpc": "2.0", "id": body.get("id"), "result": result})
 
@@ -4558,9 +4565,41 @@ check("signed in, an organisation repository: tools/list and tools/call go to PO
       and "github.com/acme/shop" in got.get(0, {}).get("result", {}).get("instructions", ""), json.dumps([got, reqs])[:600])
 
 got, r = session(ana, dotfiles, [INIT, LIST], 2)
-check("signed in, a repository that is not the organisation's: no tools, no instructions, and nothing posted to /api/mcp",
+check("signed in, a repository that is not the organisation's, a tenant that offers this sign-in no CreateProject: no tools, no instructions, and nothing posted to /api/mcp but the one tools/list that asks",
       got.get("a-1", {}).get("result") == {"tools": []} and "instructions" not in got.get(0, {}).get("result", {"instructions": 1})
-      and [q["path"] for q in reqs] == ["/api/conversations/captured-repositories"], json.dumps([got, reqs])[:600])
+      and [(q["path"], q.get("rpc")) for q in reqs] == [("/api/conversations/captured-repositories", None), ("/api/mcp", "tools/list")], json.dumps([got, reqs])[:600])
+
+# The same repository on a tenant whose sign-in may add it: the tools that add it and no
+# other, a call of another refused without reaching Blueprint, and once it is added, all.
+OFFER[:] = ["Search", "Projects", "CreateProject", "StartChange"]
+del reqs[:]
+fresh = repo("fresh", "https://github.com/ana/fresh.git")
+r = Run(ana, fresh)
+r.send(INIT, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+first = by_id(r.read(2))
+r.send({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "Search", "arguments": {"q": "x"}}})
+kept = by_id(r.read(1))
+called_before = [q.get("tool") for q in reqs if q.get("rpc") == "tools/call"]
+r.send({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "CreateProject", "arguments": {"repository": "github.com/ana/fresh"}}})
+added = r.read(2, wait=5.0)
+r.send({"jsonrpc": "2.0", "id": 4, "method": "tools/list"}, {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "Search", "arguments": {"q": "x"}}})
+after = by_id(r.read(2))
+r.close()
+printed.extend(r.out + [r.err])
+init = first.get(0, {}).get("result", {}).get("instructions", "")
+check("signed in, a repository Blueprint does not have yet: only the tools that add it are listed, and the instructions name CreateProject, the repository and that it waits for the person's ask",
+      names(first.get(1, {})) == ["Projects", "CreateProject"] and "CreateProject" in init
+      and "github.com/ana/fresh" in init and "Only when the person asks" in init, json.dumps(first)[:600])
+check("before it is added, a call of any other tool is an error naming CreateProject and never reaches Blueprint",
+      kept.get(2, {}).get("result", {}).get("isError") is True and "CreateProject" in kept[2]["result"]["content"][0]["text"]
+      and called_before == [], json.dumps([kept, called_before])[:500])
+check("CreateProject goes to Blueprint, then notifications/tools/list_changed, then every tool is listed and called",
+      added[:1] and added[0].get("id") == 3 and added[0].get("result", {}).get("content", [{}])[0].get("text") == "called CreateProject"
+      and added[1:] == [{"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}]
+      and names(after.get(4, {})) == OFFER and after.get(5, {}).get("result", {}).get("content", [{}])[0].get("text") == "called Search",
+      json.dumps([added, after])[:600])
+ORG.discard("github.com/ana/fresh")
+OFFER[:] = ["Search"]
 
 got, r = session(ana, repo(os.path.join("shop.blueprint-worktrees", "s-1"), "git@github.com:acme/shop.git"), [INIT, LIST], 2)
 check("a Blueprint worktree: no tools and nothing asked of Blueprint", got.get("a-1", {}).get("result") == {"tools": []} and reqs == [],
