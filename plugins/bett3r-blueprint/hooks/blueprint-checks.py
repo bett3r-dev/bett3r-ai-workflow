@@ -55,6 +55,8 @@ LIFETIME_S = 60.0  # one report, every request in it included
 GH_PR_CREATE = re.compile(r"(?:^|[\s;&|(\x60])gh\s+(?:-R\s+\S+\s+|--repo[=\s]\S+\s+)?pr\s+create\b")
 HEAD_FLAG = re.compile(r"(?:^|\s)(?:-H|--head)[=\s]+(['\"]?)([^\s'\"]+)\1")
 PULL_URL = re.compile(r"https?://[A-Za-z0-9.-]+(?::\d+)?/[^/\s\"']+/[^/\s\"']+/pull/(\d+)")
+PULL_REPOSITORY = re.compile(r"(https?://[A-Za-z0-9.-]+(?::\d+)?/[^/\s\"']+/[^/\s\"']+)/pull/\d+")
+GH_S = 15.0  # one gh pr view, asked only for a pull request opened from another checkout
 MCP_CREATE = re.compile(r"^mcp__.+__create_pull_request$")
 DESIGN_RUN = re.compile(r"\.blueprint-worktrees/.")
 
@@ -138,16 +140,48 @@ def pull_request_of(payload):
     return {"number": int(found.group(1)), "url": found.group(0), "head": head}
 
 
+def placed(capture, project, pr):
+    """pr with the repository and the branch it is of. The repository is the one its URL
+    names, not the session's: a session opens pull requests in other checkouts too (a
+    worktree of another repository, gh pr create -R), and one reported under the session's
+    repository and branch gets that branch's check, read from conversations about other
+    work. The branch is the call's --head or head; else, in the session's own repository,
+    the branch git is on; else what gh says the pull request's head is, since the session's
+    checkout is not the one it was opened from. "" where neither is known."""
+    remote = capture.origin(project)
+    here = capture.repository_of(remote) if remote else ""
+    named = PULL_REPOSITORY.match(pr.get("url") or "")
+    repository = capture.repository_of(named.group(1)) if named else here
+    head = pr.get("head") or ""
+    if not head and repository:
+        head = capture.current_branch(project) if repository == here else head_of(project, pr["url"])
+    return dict(pr, repository=repository, head=head or "", elsewhere=bool(repository and repository != here))
+
+
+def head_of(project, url):
+    """The head branch gh names for the pull request at url, or ""."""
+    try:
+        out = subprocess.run(["gh", "pr", "view", url, "--json", "headRefName", "-q", ".headRefName"], cwd=project or None,
+                             capture_output=True, text=True, check=False, stdin=subprocess.DEVNULL, timeout=GH_S)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return out.stdout.strip() if out.returncode == 0 else ""
+
+
 def report(env, project, pr, session_id):
     """(failed, one line): ReportPullRequestOpened for pr, bounded, failing open."""
     capture = capture_module()
     capture._deadline = time.monotonic() + capture.PV4.seconds("BLUEPRINT_CHECKS_REPORT_LIFETIME_S", LIFETIME_S)
     capture._request_s = capture.PV4.seconds("BLUEPRINT_CAPTURE_REQUEST_S", capture.REQUEST_S)
-    remote = capture.origin(project)
-    repository = capture.repository_of(remote) if remote else ""
+    if "repository" not in pr:
+        pr = placed(capture, project, pr)
+    repository = pr["repository"]
     if not repository:
         return False, "this clone has no origin remote; pull request #%d was not reported" % pr["number"]
-    branch = pr.get("head") or capture.current_branch(project)
+    branch = pr.get("head")
+    if not branch and pr.get("elsewhere"):
+        return False, ("pull request #%d is of %s, not this session's repository, and gh did not name its branch; "
+                       "it was not reported" % (pr["number"], repository))
     if not branch:
         return False, "pull request #%d was opened from no branch git names; it was not reported" % pr["number"]
     host = capture.target(env, project)[0]
@@ -157,7 +191,9 @@ def report(env, project, pr, session_id):
     if not token:
         return True, capture.no_token(host)
     try:
-        ours = capture.organisations(env, host, token, session_id or "pull-request", repository)
+        # The session keeps one answer, its own repository's: another repository's is asked under its own name.
+        asked_as = (session_id or "pull-request") + ("-" + repository if pr.get("elsewhere") else "")
+        ours = capture.organisations(env, host, token, asked_as, repository)
         if isinstance(ours, str):
             return True, ours
         if not ours:
@@ -179,15 +215,14 @@ def run_pull_request(env, raw):
     pr = job.get("pr") if isinstance(job.get("pr"), dict) else {}
     project = text(job, "project")
     capture = capture_module()
-    if pr and not pr.get("head"):  # the branch is resolved once, for the report and for its record
-        pr = dict(pr, head=capture.current_branch(project) or "")
+    if pr:  # the repository and the branch are resolved once, for the report and for its record
+        pr = placed(capture, project, pr)
     try:
         failed, line = report(env, project, pr, text(job, "session_id"))
     except Exception as e:  # a worker has nobody to tell but its log
         failed, line = True, "the pull request report failed (%s: %s)" % (type(e).__name__, e)
     log_line(env, capture, "PostToolUse", text(job, "session_id"), line)
-    remote = capture.origin(project)
-    name = "%s-%s" % (capture.repository_of(remote) if remote else "no-origin", pr.get("number", ""))
+    name = "%s-%s" % (pr.get("repository") or "no-origin", pr.get("number", ""))
     capture.write_json(os.path.join(capture.state_dir(env), "pull-requests", capture.slug(name) + ".json"), {
         "at": utc_now()[:19] + "Z", "number": pr.get("number"), "url": pr.get("url"), "branch": pr.get("head") or "",
         "failed": failed, "outcome": line})

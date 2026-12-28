@@ -285,6 +285,40 @@ r, _ = run_hook(pr_args, bash_payload("gh pr create --fill", "https://github.com
 check("a repository that is not the organisation's: only the organisation question is asked, nothing reported",
       r.returncode == 0 and [q["path"] for q in reqs[before:]] == ["/api/conversations/captured-repositories"], json.dumps(reqs[before:])[:300])
 
+# A pull request opened from the session in another repository's checkout: it is that
+# repository's, on the branch gh names, never the session's repository and branch.
+def gh_stub(name, script):
+    folder = os.path.join(work, "bin-" + name)
+    os.makedirs(folder, exist_ok=True)
+    with open(os.path.join(folder, "gh"), "w") as f:
+        f.write("#!/bin/sh\n" + script + "\n")
+    os.chmod(os.path.join(folder, "gh"), 0o755)
+    return folder + os.pathsep + os.environ.get("PATH", "")
+
+TOOLS_URL = "https://github.com/Acme/Tools/pull/20"
+ORG.add("github.com/acme/tools")
+before = len(logged("/api/branch_overrides/report-pull-request-opened"))
+names_it = gh_stub("names", 'printf "%s\\n" "$*" >>"' + os.path.join(work, "gh-asked") + '"; echo feat/t')
+r, _ = run_hook(pr_args, bash_payload("cd ../tools && gh pr create --fill", TOOLS_URL, shop, session="s-else"), environ(ana, shop, dict(fg, PATH=names_it)))
+rep = logged("/api/branch_overrides/report-pull-request-opened")[before:]
+asked = open(os.path.join(work, "gh-asked")).read() if os.path.exists(os.path.join(work, "gh-asked")) else ""
+check("gh pr create in another repository's checkout: reported as PR 20 of github.com/acme/tools on the branch gh names (feat/t), not of the session's repository and branch",
+      r.returncode == 0 and len(rep) == 1 and rep[0]["body"].get("repository") == "github.com/acme/tools" and rep[0]["body"].get("branch") == "feat/t"
+      and rep[0]["body"].get("number") == 20 and "pr view " + TOOLS_URL in asked, json.dumps([rep, asked])[:400])
+check("its local record is kept under the pull request's repository",
+      os.path.exists(os.path.join(ana, ".local", "state", "blueprint", "capture", "pull-requests", "github.com_acme_tools-20.json")))
+before = len(logged("/api/branch_overrides/report-pull-request-opened"))
+r, _ = run_hook(pr_args, bash_payload("cd ../tools && gh pr create --fill", TOOLS_URL.replace("20", "21"), shop, session="s-else"), environ(ana, shop, dict(fg, PATH=gh_stub("fails", "exit 1"))))
+check("there, when gh does not name the branch: nothing is reported, and the worker's line says why",
+      r.returncode == 0 and len(logged("/api/branch_overrides/report-pull-request-opened")) == before
+      and any("#21 is of github.com/acme/tools" in l.get("outcome", "") and "not reported" in l.get("outcome", "") for l in worker_log(ana)), json.dumps(worker_log(ana))[-300:])
+before = len(logged("/api/branch_overrides/report-pull-request-opened"))
+r, _ = run_hook(pr_args, bash_payload("gh pr create -R acme/tools --head feat/h --fill", TOOLS_URL.replace("20", "22"), shop, session="s-else"), environ(ana, shop, dict(fg, PATH=gh_stub("unasked", "exit 1"))))
+rep = logged("/api/branch_overrides/report-pull-request-opened")[before:]
+check("gh pr create -R another repository with --head: reported under that repository and head, gh not asked",
+      len(rep) == 1 and rep[0]["body"].get("repository") == "github.com/acme/tools" and rep[0]["body"].get("branch") == "feat/h", json.dumps(rep)[:300])
+ORG.discard("github.com/acme/tools")
+
 before = len(reqs)
 r, _ = run_hook(pr_args, bash_payload("gh pr create --fill", PR_URL, shop), environ(ana, shop, dict(fg, BLUEPRINT_CAPTURE="off")))
 check("BLUEPRINT_CAPTURE=off: nothing is asked or reported", r.returncode == 0 and len(reqs) == before)
