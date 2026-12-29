@@ -22,7 +22,8 @@ its hub-cards route were deleted in blueprint-pv4 6f6befe2d) and keeps the cards
 discarded whose branch is the checkout's: one is written
 to $(git rev-parse --git-dir)/blueprint-pv4-connection.json as {host, sessionId,
 branchAtConnect, connectedAt, repository}; several print CONNECT_SEVERAL listing them, none
-prints CONNECT_NO_SESSION, naming how to start one (Blueprint's StartChange tool) and the
+prints CONNECT_NO_SESSION, naming how to start one (Blueprint's StartChange tool, which
+through the plugin's bridge, bin/blueprint-mcp, writes this record itself) and the
 repository's sessions that have no branch yet, which --session connects; neither writes a
 record, and nothing is started on the host.
 --session <id> records the session the host lists under that id (?session=<id>), whatever
@@ -38,7 +39,9 @@ GET /api/session_engine/open-laptop-rings?session_id=<id> and does the same for 
 still open, since pv4 replays no push; each run is printed and answered once. While it runs
 it holds $(git rev-parse --git-dir)/blueprint-pv4-listen.pid, one line `<pid> <sessionId>`,
 which the SessionStart hook reads; it removes the file when it ends (SIGTERM, SIGINT,
-SIGHUP or a refusal). disconnect sends DetachLaptop for the record's session and SIGTERMs
+SIGHUP or a refusal). A checkout has one listener: where one already holds the session,
+listen prints LISTEN_HELD; where this checkout's listener holds another session (the
+checkout was connected to a new one since), it stops that one and takes its place. disconnect sends DetachLaptop for the record's session and SIGTERMs
 the listener the pid file names.
 
 Refusals print one line starting with their code (CONNECT_NO_SESSION, CONNECT_SEVERAL,
@@ -449,6 +452,16 @@ def listener(git_dir, session):
     return int(pid)
 
 
+def is_listener(pid):
+    """Whether pid is a blueprint-pv4 listen (ps names it so): a pid file can outlive its
+    listener and name a pid the system gave to something else, which is never signalled."""
+    try:
+        out = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, check=False, timeout=TIMEOUT)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return "blueprint-pv4" in out.stdout and " listen" in out.stdout
+
+
 def one_line(text):
     """An ask as one line for a Monitor: each line break and the blanks around it a space."""
     return re.sub(r"\s*[\r\n]+\s*", " ", str(text or "")).strip()
@@ -614,7 +627,17 @@ def cmd_listen(args):
         raise Refused("CONNECT_NO_ORIGIN: this directory is not a git checkout")
     held = listener(git_dir, None)
     if held and held != os.getpid():
-        raise Refused("LISTEN_HELD: a listener (pid %d) already runs in this checkout; `blueprint-pv4 disconnect` stops it" % held)
+        if listener(git_dir, args.session) or not is_listener(held):
+            raise Refused("LISTEN_HELD: a listener (pid %d) already runs in this checkout; `blueprint-pv4 disconnect` stops it" % held)
+        # The checkout was connected to another session since (a session started from here):
+        # one listener per checkout, so the older one goes and this one takes its place.
+        try:
+            os.kill(held, signal.SIGTERM)
+        except OSError:
+            pass
+        deadline = time.monotonic() + STOP_WAIT_S
+        while listener(git_dir, None) == held and time.monotonic() < deadline:
+            time.sleep(0.05)
     _, record = read_record()
     host, token = signed_in_host(args.host or (record or {}).get("host"))
     pid_path = os.path.join(git_dir, LISTEN_PID)
