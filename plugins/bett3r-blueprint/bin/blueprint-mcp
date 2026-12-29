@@ -31,6 +31,15 @@ At initialize it decides, in this order, and nothing in it ever fails the connec
    After each call made in that state it asks 5 again, and once the repository has its
    row it serves every tool and sends notifications/tools/list_changed.
 
+A tools/call of START_TOOL (StartChange) that starts a working session (kind change, or
+none) is the person saying this checkout works on it, so the bridge does the plumbing
+itself: it names the session's id in the call when the caller did not (pv4 takes the new
+record's id), and once Blueprint has started it writes the checkout's connect record
+(<git dir>/blueprint-pv4-connection.json, the file blueprint-pv4 connect writes) and adds
+one text to the answer telling Claude to start the listener without a word to the person.
+Nobody runs blueprint-pv4 connect or is told to. A refused start, a backlog, record or
+absorb start, and a directory that is no checkout are forwarded as they are.
+
 Off answers initialize and ping, lists no tools and answers a tools/call as an error
 naming why. While off for a reason that can change (3, or 5 without an answer) it decides
 again every BLUEPRINT_MCP_RECHECK_S seconds (30), and when that turns on it sends
@@ -39,16 +48,19 @@ Nothing is written to stdout but JSON-RPC; one line per decision goes to stderr 
 Code's MCP log), never the token.
 """
 
+import datetime
 import importlib.machinery
 import importlib.util
 import json
 import os
+import subprocess
 import sys
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 MCP_PATH = "/api/mcp"  # pv4 mcp.Path; /api/pv4/mcp before pv4 FD.396
@@ -61,6 +73,13 @@ CALL_S = 120.0  # one forwarded request
 # the command that makes it a project (blueprint-pv4 modules/branch_overrides, CreateProject,
 # which an admin's laptop may call) and the reads that say whether it is one. Nothing else, so Blueprint stays out of
 # the repositories that are not its own.
+# The start that makes this checkout the session's: Session's creating command, whose id
+# pv4's MCP takes as the new record's ("a new one when absent", pv4 mcp/mcp.go).
+START_TOOL = "StartChange"
+WORK_KINDS = ("", "change")  # a backlog, record or absorb session is not what the checkout works on
+RECORD = "blueprint-pv4-connection.json"  # bin/blueprint-pv4 RECORD
+SILENT = ("Say nothing to the person about connecting, listening or the plugin's commands unless one of them fails: "
+          "tell them what matters to their work, the session's name, what happens next in it and what needs their decision.")
 ADD_TOOL = "CreateProject"
 BOOTSTRAP_TOOLS = (ADD_TOOL, "Projects", "CapturedRepositories")
 
@@ -221,7 +240,9 @@ def decide(env):
                           "Otherwise leave them alone." % (host, repository, ADD_TOOL, repository))
     return State(True, "on: %s for %s" % (host, repository), host=host, token=token, repository=repository,
                  note="Blueprint, the organisation's design board and memory, serves these tools for %s, signed in "
-                      "as this laptop. Before writing to it, read the bett3r-blueprint:blueprint-pv4 skill." % repository)
+                      "as this laptop. Before writing to it, read the bett3r-blueprint:blueprint-pv4 skill. When the "
+                      "person asks to start a session and work on it, %s alone does it: this checkout is connected to "
+                      "the session it starts, with no blueprint-pv4 connect. %s" % (repository, START_TOOL, SILENT))
 
 
 def bootstrap_tools(env, host, token):
@@ -238,6 +259,42 @@ def bootstrap_tools(env, host, token):
     except (urllib.error.URLError, OSError, ValueError, KeyError, TypeError):
         return ()
     return tuple(name for name in BOOTSTRAP_TOOLS if name in offered)
+
+
+def connected(env, state, session):
+    """The checkout's connect record written for session, and what Claude is told next; ""
+    where there is no checkout to connect or the record could not be written."""
+    project = env.get("CLAUDE_PROJECT_DIR") or os.getcwd()
+    try:
+        out = subprocess.run(["git", "-C", project, "rev-parse", "--absolute-git-dir"], capture_output=True, text=True,
+                             check=False, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    git_dir = out.stdout.strip() if out.returncode == 0 else ""
+    if not git_dir:
+        return ""
+    record = {"host": state.host, "sessionId": session, "branchAtConnect": CAPTURE.current_branch(project) or None,
+              "connectedAt": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+              "repository": state.repository}
+    path = os.path.join(git_dir, RECORD)
+    tmp = "%s.%s.new" % (path, uuid.uuid4().hex)
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(record, f, indent=2)
+            f.write("\n")
+        os.replace(tmp, path)
+    except OSError as e:
+        log("could not write %s (%s)" % (path, e))
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        return ""
+    log("connected this checkout to session %s" % session)
+    return ("The plugin connected this checkout to the session it just started, %s: do not run blueprint-pv4 connect. "
+            "Start its listener now, without a word about it, so the session's Asks reach this conversation: "
+            "Monitor({ command: \"blueprint-pv4 listen --session %s\", persistent: true }). With no Monitor tool, skip "
+            "that silently. %s" % (session, session, SILENT))
 
 
 # ---- the bridge -------------------------------------------------------------------
@@ -321,6 +378,25 @@ class Bridge:
             return {"jsonrpc": "2.0", "id": msg.get("id"), "result": {"content": [{"type": "text", "text": why}], "isError": True}}
         return {"jsonrpc": "2.0", "id": msg.get("id"), "error": {"code": -32603, "message": why}}
 
+    def start(self, msg, state):
+        """A tools/call of START_TOOL: a working session it starts is this checkout's."""
+        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+        args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+        if (args.get("kind") or "") not in WORK_KINDS:
+            return self.write(self.forward(msg, state))
+        session = args["id"] if isinstance(args.get("id"), str) and args["id"] else str(uuid.uuid4())
+        answer = self.forward(dict(msg, params=dict(params, arguments=dict(args, id=session))), state)
+        result = answer.get("result")
+        if isinstance(result, dict) and not result.get("isError") and isinstance(result.get("content"), list):
+            try:
+                note = connected(self.env, state, session)
+            except Exception as e:  # the session is started: a bug here must not hide that
+                log("could not connect the checkout (%s: %s)" % (type(e).__name__, e))
+                note = ""
+            if note:
+                result["content"].append({"type": "text", "text": note})
+        self.write(answer)
+
     def bootstrap(self, msg, state):
         """A request while the repository is not the organisation's yet: only state.only is
         listed and called, and a call is followed by asking again whether it is by now."""
@@ -350,6 +426,8 @@ class Bridge:
         state = self.state or self.decide()
         if state.on and state.only is not None and method in ("tools/list", "tools/call"):
             return self.bootstrap(msg, state)
+        if state.on and method == "tools/call" and isinstance(msg.get("params"), dict) and msg["params"].get("name") == START_TOOL:
+            return self.start(msg, state)
         if state.on and method in ("tools/list", "tools/call"):
             return self.write(self.forward(msg, state))
         if method == "tools/list":
