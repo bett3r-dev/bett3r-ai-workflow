@@ -2,7 +2,7 @@
 """A conversation's sidekick session: the local files, the session's id, and the batch of forks.
 
   blueprint-sidekick.py hook    hooks/blueprint-sidekick.sh, on SessionStart and
-                                UserPromptSubmit: the event on stdin, nothing printed
+                                UserPromptSubmit: the event on stdin; prints at a prompt alone
 
 A sidekick session follows one Claude Code conversation (blueprint-pv4
 docs/prs/2026-12-30-blueprint-follows-claude-code/contract.md, sections 1 and 7). Two files,
@@ -23,8 +23,10 @@ owner-only, each written whole by rename:
 The batch of forks is what a design round left for this conversation: the open forks Claude or
 the person answers and the open Rules questions, read from Blueprint and written as data
 between two marks under a fixed instruction (contract.md, "The batch of forks"). The listener
-prints it after each round; what was printed is kept in the conversation's record, so a fork
-is printed once, and again only when it changed (its seq).
+prints it after each round, the hook at a prompt when no listener is alive; what was printed
+is kept in the conversation's record, so a fork is printed once, and again only when it
+changed (its seq). At each prompt the hook also names the answers of Claude's the person was
+not told, until MarkAnswersShown. It waits for Blueprint PROMPT_S at most and fails open.
 
 Nothing is written for a subagent or in one of Blueprint's own worktrees. At SessionStart
 the files of Claude Codes that are gone are removed.
@@ -44,6 +46,8 @@ import time
 import unicodedata
 import uuid
 
+STARTED = time.monotonic()  # the prompt's bound counts from here, module loads included
+PROMPT_S = 1.5  # a prompt never waits longer on Blueprint
 HERE = os.path.dirname(os.path.abspath(__file__))
 # pv4 dispatch.KeyID's namespace; the plugin and Blueprint derive the same id (section 1).
 KEY_NAMESPACE = bytes.fromhex("8f3c5e0a6b2d4f719a14c27e05d8934b")
@@ -275,7 +279,7 @@ def number(value):
         return 0
 
 
-def waiting(host, token, session, deadline, request_s=10.0):
+def waiting(host, token, session, deadline, request_s, with_rules=True):
     """(LaptopWaits' rows, the open Rules questions) of session, both read by deadline (on
     time.monotonic). Unread when Blueprint did not say what waits; the questions alone
     unread are none, the next read's to show."""
@@ -286,6 +290,8 @@ def waiting(host, token, session, deadline, request_s=10.0):
         raise Unread(str(e))
     if status != 200 or waits is None:
         raise Unread("%s answered %d" % (host, status))
+    if not with_rules:
+        return waits, []
     try:
         status, rules = CAPTURE.get_rows(host, token, RULES_PATH, {"session": session, "status": "open"})
     except CAPTURE.Unreachable:
@@ -424,6 +430,22 @@ def sweep(env):
                 pass
 
 
+def prompt(env, conversation):
+    """What waits for the conversation, printed for Claude beside the prompt: the forks and
+    rules only when no listener prints them, the answers not yet told always."""
+    record = read_sidekick(env, conversation)
+    host = record.get("host")
+    if not host or record.get("discarded"):
+        return
+    token = CAPTURE.token_of(env, host)
+    if not token:
+        return
+    alone = not listening(env, conversation, record["sessionId"])
+    bound = STARTED + CAPTURE.PV4.seconds("BLUEPRINT_SIDEKICK_PROMPT_S", PROMPT_S)
+    waits, rules = waiting(host, token, record["sessionId"], bound, PROMPT_S, with_rules=alone)
+    show(env, conversation, record["sessionId"], waits, rules, sys.stdout, forks=alone, untold=True)
+
+
 def hook(env, payload):
     def text(key):
         return payload[key] if isinstance(payload.get(key), str) else ""
@@ -437,6 +459,8 @@ def hook(env, payload):
     before = current(env, pid).get("conversation")
     CAPTURE.write_json(session_path(env, pid), {
         "conversation": conversation, "transcript": text("transcript_path"), "cwd": cwd, "at": now()})
+    if payload.get("hook_event_name") == "UserPromptSubmit":
+        return prompt(env, conversation)
     if payload.get("hook_event_name") != "SessionStart":
         return
     if text("source") in ("clear", "fork") and before and before != conversation and not read_sidekick(env, conversation):

@@ -9,7 +9,7 @@ process standing in for Claude Code (its pid is CLAUDE_PID). The MCP bridge runs
 .mcp.json declares it, this process its parent, against a stub host on an ephemeral port
 that keeps sidekick sessions by the contract's rules. Every conversation is made up.
 """
-import hashlib, json, os, re, signal, stat, subprocess, sys, threading, time, uuid
+import hashlib, json, os, re, signal, socket, stat, subprocess, sys, threading, time, uuid
 from urllib.parse import urlsplit, parse_qs
 from http.server import BaseHTTPRequestHandler, HTTPServer
 try:
@@ -641,6 +641,81 @@ check("once the session is discarded it prints nothing more and does not end, si
 listed.stop()
 check("stopped, it exits 0 and no pid file names it", listed.p.returncode == 0
       and [n for n in os.listdir(state(ivy, "sidekick")) if n.endswith(".pid") and open(state(ivy, "sidekick", n)).read().startswith("%d " % listed.p.pid)] == [], listed.text()[-300:])
+
+# ---- the prompt: what no listener brought, and what the person was not told ------------------
+
+def prompted(h, conversation, extra=None):
+    """(what UserPromptSubmit printed, how long it took)."""
+    body = {"session_id": conversation, "transcript_path": os.path.join(work, conversation + ".jsonl"), "cwd": shop,
+            "hook_event_name": "UserPromptSubmit", "prompt": "go on"}
+    began = time.monotonic()
+    r = subprocess.run([hook_sh, HOOK], input=json.dumps(body), capture_output=True, text=True, encoding="utf-8", timeout=60,
+                       env=environ(h, shop, dict({"CLAUDE_PID": PID}, **(extra or {}))))
+    return (r.stdout if (r.returncode, r.stderr) == (0, "") else "exit %d: %s" % (r.returncode, r.stderr)), time.monotonic() - began
+
+jan = signed_in("prompted")
+in_conversation(jan, "c-prompted")
+at = len(reqs)
+check("a prompt in a conversation with no sidekick session asks Blueprint nothing and prints nothing", prompted(jan, "c-prompted")[0] == "" and len(reqs) == at)
+bridge(jan, start(30, "Export to CSV"))
+U = expected_id("c-prompted", 1)
+with lock:
+    waits[U] = [fork("F1", 4, "Which columns?"), fork("F2", 5, "Who may export?", state="unshown", chosen="b",
+                options=json.dumps([{"id": "a", "label": "Anyone"}, {"id": "b", "label": "The owner"}]))]
+    questions[U] = [rule("Q1", "An export of nothing")]
+UNTOLD = "F2 not yet told: Who may export?, you answered The owner"
+said = prompted(jan, "c-prompted")[0]
+check("with no listener alive the prompt brings the batch as the listener prints it, then the answers not yet told",
+      marked(said) == framed("Export to CSV", U, "F1 (seq 4) for you: Which columns?", "  a: Yes", "  b: No",
+                             "rule Q1: An export of nothing", "  a: accept it", "  b: refuse it", UNTOLD), said)
+said = prompted(jan, "c-prompted")[0]
+check("the next one brings the answers not yet told alone, in the same frame, until they are told",
+      marked(said) == framed("Export to CSV", U, UNTOLD), said)
+with lock:
+    waits[U] = [fork("F1", 4, "Which columns?")]
+check("and with nothing left prints nothing", prompted(jan, "c-prompted")[0] == "")
+
+before = reads(U)
+listed = Listen(jan, U)
+until(lambda: reads(U) > before)
+with lock:
+    waits[U] = [fork("F1", 6, "Which columns, again?")]
+quiet = prompted(jan, "c-prompted")[0]
+with lock:
+    waits[U].append(fork("F2", 5, "Who may export?", state="unshown", chosen="a"))
+said = prompted(jan, "c-prompted")[0]
+check("with the listener alive the prompt leaves the forks to it, and still brings the answers not yet told",
+      quiet == "" and marked(said) == framed("Export to CSV", U, "F2 not yet told: Who may export?, you answered Yes"), json.dumps([quiet, said]))
+listed.p.kill(); listed.p.wait()
+said = prompted(jan, "c-prompted")[0]
+check("a listener that died without removing its pid file is not one: the prompt brings its forks", "F1 (seq 6) for you: Which columns, again?" in said, said)
+with open(state(jan, "sidekick", "c-prompted.pid"), "w") as f:
+    f.write("%s %s\n" % (PID, U))
+with lock:
+    waits[U] = [fork("F1", 7, "Whose pid is it?")]
+check("nor is a process that took its pid", "Whose pid is it?" in prompted(jan, "c-prompted")[0])
+
+for status in (401, 500):
+    with lock:
+        waits[U] = [fork("F1", 100 + status, "Unread")]
+        how["waits"] = status
+    said = prompted(jan, "c-prompted")[0]
+    with lock:
+        how.clear()
+    check("Blueprint answering %d adds nothing to the prompt" % status, said == "", said)
+silent = socket.socket(); silent.bind(("127.0.0.1", 0)); silent.listen(8)  # takes the connection and never answers
+side = state(jan, "sidekick", "c-prompted.json")
+kept = load(side)
+for what, port in (("that never answers", silent.getsockname()[1]), ("that is down", 1)):
+    host = "http://127.0.0.1:%d" % port
+    put(os.path.join(jan, ".config", "blueprint-pv4", "credentials.json"), {"hosts": {HOST: {"token": TOKEN}, host: {"token": TOKEN}}})
+    put(side, dict(kept, host=host))
+    said, took = prompted(jan, "c-prompted")
+    check("a host %s adds nothing, and the prompt waits 1.5 s for it at most (1 s more given to a busy machine)" % what, said == "" and took < 2.5, "%.2f s: %s" % (took, said))
+silent.close()
+put(side, dict(kept, discarded=True))
+at = len(reqs)
+check("a discarded session's forks are asked for no more", prompted(jan, "c-prompted")[0] == "" and len(reqs) == at)
 
 # ---- end of cases ------------------------------------------------------------------------
 
