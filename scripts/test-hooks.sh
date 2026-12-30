@@ -4822,6 +4822,25 @@ if [ "$memory_ran" = 0 ]; then
   fail 'the blueprint-memory suite ran' "$(tail -n 20 "$TMP/memory.out")"
 fi
 
+# ── A conversation's sidekick session (hooks/blueprint-sidekick.sh, bin/blueprint-mcp) ──
+#
+# The hook records which conversation this Claude Code is in, and the MCP bridge keys
+# the sidekick session on it. Cases in scripts/test-blueprint-sidekick.py.
+
+printf '\nblueprint-sidekick (Blueprint follows a conversation)\n'
+
+python3 "$ROOT/scripts/test-blueprint-sidekick.py" "$PLUGIN" "$TMP/sidekick" "$HOOK_SH" >"$TMP/sidekick.out" 2>&1
+sidekick_ran=0
+while IFS= read -r line; do
+  case $line in
+    "PASS "*) sidekick_ran=1; pass "${line#PASS }" ;;
+    "FAIL "*) sidekick_ran=1; fail "${line#FAIL }" ;;
+  esac
+done <"$TMP/sidekick.out"
+if [ "$sidekick_ran" = 0 ]; then
+  fail 'the blueprint-sidekick suite ran' "$(tail -n 20 "$TMP/sidekick.out")"
+fi
+
 # ── Backfill of past local conversations (bin/blueprint-backfill, BP.126) ──
 #
 # The look lists every Claude Code session on this machine by repository and branch,
