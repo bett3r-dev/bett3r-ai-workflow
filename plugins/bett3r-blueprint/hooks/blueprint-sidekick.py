@@ -15,7 +15,7 @@ owner-only, each written whole by rename:
       that Claude Code is in now. The hook writes it; bin/blueprint-mcp, its child, reads
       it. The folder also holds the capture's <conversation>.json files, never touched here.
   sidekick/<conversation>.json        {host, repository, sessionId, name, connectedAt,
-      printed, landing, rules, touching, commit, pushed, discarded}: the sidekick session the
+      printed, recommended, landing, rules, touching, commit, pushed, discarded}: the sidekick session the
       conversation has. bin/blueprint-mcp writes it when it starts or finds one; the hook hands it on to
       the conversation a /clear or a fork puts in the same Claude Code, since a conversation
       that follows another continues its session.
@@ -23,11 +23,12 @@ owner-only, each written whole by rename:
       listen, which holds it while it runs; the hook hands it on the same way.
 
 The batch of forks is what a design round left for this conversation: the open forks Claude or
-the person answers and the open Rules questions, read from Blueprint and written as data
+the person answers, with what colleagues recommend on them, the open Rules questions and the
+sessions of others that change the same elements, each once (TouchingSessions), read from Blueprint and written as data
 between two marks under a fixed instruction (contract.md, "The batch of forks"). The listener
 prints it after each round, the hook at a prompt when no listener is alive; what was printed
 is kept in the conversation's record, so a fork is printed once, and again only when it
-changed (its seq). At each prompt the hook also names the answers of Claude's the person was
+changed (its seq) or a colleague recommended something on it. At each prompt the hook also names the answers of Claude's the person was
 not told, until MarkAnswersShown. It waits for Blueprint PROMPT_S at most and fails open.
 
 At Stop the newest commit made in the checkout since the session was connected is reported to
@@ -71,6 +72,7 @@ KEY_NAME = "ConversationSession"
 LINEAGE_MAX = 50  # conversations back: no chain of /clear is that long, a loop would be
 WAITS_PATH = "/api/session_engine/laptop-waits"
 RULES_PATH = "/api/rules/rules-questions"
+TOUCHING_PATH = "/api/session_engine/touching-sessions"
 COMMIT_PATH = "/api/session_engine/report-session-commit"
 REPORT_S = 30.0  # one commit's report, the wait for the one before it included
 REPORT_WAIT_S = 10.0  # a run nobody watches may be killed when it ends: its Stop waits this long
@@ -79,6 +81,7 @@ MINE_PATH = "/api/session_engine/my-sidekicks"
 MINE_MAX = 3  # sessions named at a session's start
 LOCK_S = 2.0  # a record is read, changed and written in milliseconds
 LINE_CHARS = 240  # a line of a batch is cut here, whatever the server sent
+NAME_CHARS = 40  # a colleague's name is cut here
 LABEL_CHARS = 120  # an option's label is cut here when its line is too long, so "(recommended" stays
 LANDING_CHARS = 600  # a landing line says what both sides do and why: each text cut at LABEL_CHARS, the line here
 BATCH_CHARS = 8000  # a block's lines; what does not fit is the next block's (a hook's text is cut at 10,000)
@@ -193,7 +196,7 @@ def keep_sidekick(env, conversation, host, repository, session, name, before="")
         record = next((r for r in (read_sidekick(env, c) for c in (conversation, before) if c)
                        if r.get("sessionId") == session), None)
         if record is None:
-            record = {"connectedAt": now(), "printed": {}, "landing": {}, "rules": [], "touching": [], "commit": "", "pushed": False}
+            record = {"connectedAt": now(), "printed": {}, "recommended": {}, "landing": {}, "rules": [], "touching": [], "commit": "", "pushed": False}
         record.update({"host": host, "repository": repository, "sessionId": session, "name": name, "discarded": False})
         write_sidekick(env, conversation, record)
 
@@ -403,29 +406,39 @@ def rows_of(host, token, path, query, deadline, request_s):
     return rows
 
 
-def waiting(host, token, session, deadline, request_s, with_rules=True):
-    """(LaptopWaits' rows, the open Rules questions) of session, both read by deadline (on
-    time.monotonic). Unread when Blueprint did not say what waits; the questions alone
-    unread are none, the next read's to show."""
+def waiting(host, token, session, deadline, request_s, whole=True):
+    """(LaptopWaits' rows, the open Rules questions, TouchingSessions' rows not linked yet) of
+    session, read by deadline (on time.monotonic); without whole, the first alone. Unread
+    when Blueprint did not say what waits; either of the others unread is none, the next
+    read's to show."""
     waits = rows_of(host, token, WAITS_PATH, {"session_id": session}, deadline, request_s)
-    if not with_rules:
-        return waits, []
+    if not whole:
+        return waits, [], []
+    try:
+        touching = rows_of(host, token, TOUCHING_PATH, {"session_id": session}, deadline, request_s)
+    except Unread:
+        touching = []
     try:
         status, rules = CAPTURE.get_rows(host, token, RULES_PATH, {"session": session, "status": "open"})
     except CAPTURE.Unreachable:
         rules = None
     # One raised on the map (fork) is a fork above, and answered there only.
-    return waits, [r for r in rules or [] if status == 200 and r.get("status") == "open" and not r.get("fork")]
+    return (waits, [r for r in rules or [] if status == 200 and r.get("status") == "open" and not r.get("fork")],
+            [r for r in touching if r.get("other") and r.get("linked") is not True])
+
+
+def listed(value):
+    """The objects of a field that is a JSON list of them."""
+    try:
+        value = json.loads(value) if isinstance(value, str) else value
+    except ValueError:
+        value = None
+    return [o for o in value if isinstance(o, dict)] if isinstance(value, list) else []
 
 
 def options_of(row):
     """[(id, label)] of a LaptopWaits row, whose options are JSON [{id, label}]."""
-    options = row.get("options")
-    try:
-        options = json.loads(options) if isinstance(options, str) else options
-    except ValueError:
-        options = None
-    return [(plain(o.get("id")), plain(o.get("label"))) for o in options if isinstance(o, dict)] if isinstance(options, list) else []
+    return [(plain(o.get("id")), plain(o.get("label"))) for o in listed(row.get("options"))]
 
 
 def option_line(ident, label, more=""):
@@ -441,7 +454,29 @@ def fork_lines(row):
     recommended, why = plain(row.get("recommended")), plain(row.get("why"))
     for ident, label in options_of(row):
         out.append(option_line(ident, label, "" if ident != recommended else " (recommended: %s)" % why if why else " (recommended)"))
-    return out
+    return out + colleague_lines(row)
+
+
+def colleague_lines(row):
+    """What each colleague who does not own the session would choose on the fork."""
+    return [cut("  %s recommends %s%s" % (cut(plain(by.get("name")), NAME_CHARS) or "a colleague", plain(by.get("option")),
+                                          ": " + plain(by["why"]) if plain(by.get("why")) else ""))
+            for by in listed(row.get("recommended_by")) if plain(by.get("option"))]
+
+
+def advice(row):
+    """A short mark of what colleagues recommend on the fork, "" for nothing: a
+    recommendation leaves the fork's seq alone, so it says when a printed fork has a new one."""
+    lines = colleague_lines(row)
+    return hashlib.sha1("\n".join(lines).encode("utf-8")).hexdigest()[:8] if lines else ""
+
+
+def touching_line(row):
+    """A colleague's session that changes the same elements. The session's id stays whole
+    however long the names are, since LinkSession takes it."""
+    return cut("same elements as \"%s\", %s's session %s: %s" % (
+        cut(quoted(row.get("name")), LABEL_CHARS - 20), cut(plain(row.get("owner_name")), NAME_CHARS) or "a colleague",
+        plain(row.get("other")), plain(row.get("elements"))))
 
 
 def rule_lines(row):
@@ -459,14 +494,18 @@ def untold_line(row):
                                                          dict(options_of(row)).get(chosen) or chosen))
 
 
-def new_items(record, waits, rules):
-    """[(lines, kind, key, seq)] of what waits and was not printed yet, each fork and rule whole."""
-    printed = record.get("printed") if isinstance(record.get("printed"), dict) else {}
-    told = record.get("rules") if isinstance(record.get("rules"), list) else []
+def new_items(record, waits, rules, touching):
+    """[(lines, kind, key, what is kept of it)] of what waits and was not printed yet, each
+    fork and rule whole, then each session that changes the same elements. A fork is printed
+    again when its seq is newer or a colleague recommended something else on it."""
+    printed, advised = (record.get(k) if isinstance(record.get(k), dict) else {} for k in ("printed", "recommended"))
+    told, met = (record.get(k) if isinstance(record.get(k), list) else [] for k in ("rules", "touching"))
     forks = [r for r in waits if r.get("state") == "open" and r.get("fork")]
-    return ([(fork_lines(r), "fork", str(r["fork"]), number(r.get("seq"))) for r in forks
-             if str(r["fork"]) not in printed or number(r.get("seq")) > number(printed[str(r["fork"])])]
-            + [(rule_lines(r), "rule", str(r["key"]), 0) for r in rules if r.get("key") and str(r["key"]) not in told])
+    return ([(fork_lines(r), "fork", str(r["fork"]), (number(r.get("seq")), advice(r))) for r in forks
+             if str(r["fork"]) not in printed or number(r.get("seq")) > number(printed[str(r["fork"])])
+             or advice(r) not in ("", advised.get(str(r["fork"])))]
+            + [(rule_lines(r), "rule", str(r["key"]), None) for r in rules if r.get("key") and str(r["key"]) not in told]
+            + [([touching_line(r)], "touching", str(r["other"]), None) for r in touching if str(r["other"]) not in met])
 
 
 def quoted(name):
@@ -488,16 +527,16 @@ def tools_prefix(env, host):
     return checks.tools_prefix(env, project, host) or checks.PLUGIN_TOOLS
 
 
-def show(env, conversation, session, waits, rules, out, forks=True, untold=False):
-    """Prints one block of what waits for the conversation on session: with forks, each fork
-    and Rules question not printed yet, kept as printed once out has taken it; with untold,
-    a line for each answer of Claude's the person was not told. True when more is left than
-    one block holds. Prints nothing when there is nothing, or its record left session."""
+def show(env, conversation, session, waits, rules, touching, out, forks=True, untold=False):
+    """Prints one block of what waits for the conversation on session: with forks, each fork,
+    Rules question and session on the same elements not printed yet, kept as printed once out
+    has taken it; with untold, a line for each answer of Claude's the person was not told.
+    True when more is left than one block holds. Prints nothing when there is nothing, or its record left session."""
     with changing(env, conversation):
         record = read_sidekick(env, conversation)
         if record.get("sessionId") != session or record.get("discarded"):
             return False
-        items = new_items(record, waits, rules) if forks else []
+        items = new_items(record, waits, rules, touching) if forks else []
         lines, taken, size = [], [], 0
         for item in items:
             more = sum(len(l) + 1 for l in item[0])
@@ -516,10 +555,12 @@ def show(env, conversation, session, waits, rules, out, forks=True, untold=False
                         + (PERSONS_RULE if any(kind == "rule" and key in persons for _, kind, key, _ in taken) else "")))
         out.flush()
         if taken:
-            printed = dict(record["printed"]) if isinstance(record.get("printed"), dict) else {}
-            printed.update({key: seq for _, kind, key, seq in taken if kind == "fork"})
-            told = list(record["rules"]) if isinstance(record.get("rules"), list) else []
-            write_sidekick(env, conversation, dict(record, printed=printed, rules=told + [k for _, kind, k, _ in taken if kind == "rule"]))
+            printed, advised = (dict(record[k]) if isinstance(record.get(k), dict) else {} for k in ("printed", "recommended"))
+            for key, (seq, mark) in [(key, kept) for _, kind, key, kept in taken if kind == "fork"]:
+                printed[key], advised[key] = seq, mark
+            kept = {field: (record[field] if isinstance(record.get(field), list) else []) + [k for _, kind, k, _ in taken if kind == what]
+                    for field, what in (("rules", "rule"), ("touching", "touching"))}
+            write_sidekick(env, conversation, dict(record, printed=printed, recommended=advised, **kept))
         return len(taken) < len(items)
 
 
@@ -853,9 +894,9 @@ def prompt(env, conversation):
         return
     alone = not listening(env, conversation, record["sessionId"])
     bound = STARTED + CAPTURE.PV4.seconds("BLUEPRINT_SIDEKICK_PROMPT_S", PROMPT_S)
-    waits, rules = waiting(host, token, record["sessionId"], bound, PROMPT_S, with_rules=alone)
+    waits, rules, touching = waiting(host, token, record["sessionId"], bound, PROMPT_S, whole=alone)
     out = Counted()
-    show(env, conversation, record["sessionId"], waits, rules, out, forks=alone, untold=True)
+    show(env, conversation, record["sessionId"], waits, rules, touching, out, forks=alone, untold=True)
     if record.get("commit"):
         rows = rows_of(host, token, LANDING_PATH, {"session_id": record["sessionId"]}, bound, PROMPT_S)
         show_landing(env, conversation, record["sessionId"], [r for r in rows if r.get("landed") is True], out, BATCH_CHARS - out.size)

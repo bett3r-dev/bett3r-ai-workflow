@@ -58,6 +58,14 @@ After each design round its forks arrive in one block, from the listener or besi
 4. **`words` are copied, never rephrased**: the plugin finds where the person typed them or answered them, sets `conversation` and `line` itself, and refuses words they did not say ("Send the person's exact words.").
 5. **`rule <key>`**: a question the rules check raised. Answer it with `AnswerQuestions` (`session` the session's id, `answers` of `key` and `option`); it is stored as assumed, so tell the person as in 1. `MarkAnswersShown` is not for rules. One marked `for the person` you cannot record, their words neither: ask it as in 2, and say that they record it on the session's Rules view in Blueprint.
 
+### Colleagues
+
+A session has one owner, who decides its forks: whoever started it, until they hand it over. Others recommend.
+
+1. **`<name> recommends <option>`** under a fork: what a colleague would choose. Weigh it beside Blueprint's own recommendation; on a `for you` fork you may still choose otherwise, but say whose advice you went against when you tell the person. On one of the person's, name it when you ask them.
+2. **`same elements as "<name>", <owner>'s session`**: a colleague is changing the same part of the design. Tell the person once, in one sentence: whose session, what it is called and the elements both change. Two ways on, theirs to choose: keep their own session, linked to the other (`LinkSession`, `id` this session's and `other` the one the line names), or open Blueprint and work in the colleague's. You never join a colleague's session from here, and never link one without their word. Go on with the work meanwhile.
+3. **A fork of a session the person does not own**: `ChooseOptions` is refused, `OnlyTheOwnerDecidesAFork`, or `AProductAnswerStands` when a product colleague already answered it. Tell the person who decides it. `RecommendOption` (`id`, `fork`, `option`, `why`, and `words`, their exact words) only when the person says so: it is their recommendation, never yours, and the owner sees it beside the fork. In a session they own it is refused: they decide there.
+
 ### Its landing
 
 The landing is where the code and what Blueprint recommended are compared. It only speaks: nothing in it holds a push, a merge or a pull request back.

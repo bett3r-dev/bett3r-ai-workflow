@@ -48,8 +48,8 @@ checkout was connected to a new one since), it stops that one and takes its plac
 A sidekick session (one a conversation here has, hooks/blueprint-sidekick.py) is listened to
 for its conversation, in no checkout: listen attaches no laptop and answers no ring. On each
 SidekickRoundEndedShown push of the same stream, and after each (re)connect, it reads what
-waits for the conversation (LaptopWaits, RulesQuestions) and prints the forks and rules not
-printed yet, one block a print, and nothing otherwise. It holds
+waits for the conversation (LaptopWaits, TouchingSessions, RulesQuestions) and prints the
+forks, rules and sessions on the same elements not printed yet, one block a print, and nothing otherwise. It holds
 <state>/sidekick/<conversation>.pid, one listener a conversation, follows a /clear, and ends
 with its Claude Code. disconnect sends DetachLaptop for the record's session and SIGTERMs
 the listener the pid file names.
@@ -866,9 +866,9 @@ class SidekickListener(Listener):
         opened again and it is read then."""
         if not self.ready():
             return
-        waits, rules = self.side.waiting(self.host, self.token, self.session, time.monotonic() + 2 * TIMEOUT, TIMEOUT)
+        waiting = self.side.waiting(self.host, self.token, self.session, time.monotonic() + 2 * TIMEOUT, TIMEOUT)
         try:
-            while self.side.show(self.env, self.conversation, self.session, waits, rules, sys.stdout):
+            while self.side.show(self.env, self.conversation, self.session, *waiting, sys.stdout):
                 pass
         except self.side.CAPTURE.Busy:
             raise OSError("the conversation's record is held")

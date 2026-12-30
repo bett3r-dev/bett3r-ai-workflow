@@ -149,6 +149,7 @@ store = {}  # conversation: its ConversationSidekicks rows, oldest first
 reqs, lock = [], threading.Lock()
 OFFER = ["StartChange", "Projects", "CreateProject"]  # what tools/list offers this sign-in
 waits, questions = {}, {}  # session: its LaptopWaits rows, its RulesQuestions rows
+touching = {}  # session: its TouchingSessions rows
 lands, mine_rows = {}, []  # session: its LandingList rows; the member's MySidekicks rows
 rounds = {}  # session: the pushes sent on its stream
 cuts = {}    # session: how many times its open streams were cut
@@ -216,6 +217,10 @@ class H(BaseHTTPRequestHandler):
                 if how.get("waits"):
                     return self.reply(how["waits"], {"message": "made-up failure"})
                 return self.reply(200, waits.get(q.get("session_id"), []))
+            if u.path == "/api/session_engine/touching-sessions":
+                if how.get("touching"):
+                    return self.reply(how["touching"], {"message": "made-up failure"})
+                return self.reply(200, touching.get(q.get("session_id"), []))
             if u.path == "/api/session_engine/landing-list":
                 if how.get("landing"):
                     return self.reply(how["landing"], {"message": "made-up failure"})
@@ -326,7 +331,7 @@ side = state(fay, "sidekick", CONV + ".json")
 kept = load(side) or {}
 check("the conversation's record is written, owner-only, in the contract's shape",
       mode(side) == 0o600 and kept.pop("connectedAt", None) and kept == {"host": HOST, "repository": REPO, "sessionId": FIRST,
-      "name": "Price alerts", "printed": {}, "landing": {}, "rules": [], "touching": [], "commit": "", "pushed": False, "discarded": False}, json.dumps(kept))
+      "name": "Price alerts", "printed": {}, "recommended": {}, "landing": {}, "rules": [], "touching": [], "commit": "", "pushed": False, "discarded": False}, json.dumps(kept))
 RECORD = os.path.join(shop, ".git", "blueprint-pv4-connection.json")
 check("and the checkout's connect record is not", not os.path.exists(RECORD))
 
@@ -1364,6 +1369,69 @@ skill_folder = skill[skill.find("**A folder Blueprint does not know**"):skill.fi
 check("the skill has the question, both forms, when to ask it and what each answer runs",
       all(w in skill_folder for w in (ASK, ASK_ATTACH, "never at the first prompt", "\x60CreateProject\x60", "\x60blueprint-pv4 attach <repository>\x60", "\x60blueprint-pv4 off\x60",
           "commit", "Ask once")), skill_folder)
+
+# ---- colleagues: what they recommend, and their sessions on the same elements --------------------------
+
+def by(name, option, why=""):
+    return {"name": name, "option": option, "why": why}
+
+def touch(other, name, owner, elements, linked=False):
+    return {"session_id": "", "other": other, "name": name, "owner": "u-" + owner, "owner_name": owner, "elements": elements, "linked": linked}
+
+ben = signed_in("colleagues")
+in_conversation(ben, "c-colleagues")
+bridge(ben, start(70, "Price alerts"))
+C = expected_id("c-colleagues", 1)
+with lock:
+    waits[C] = [fork("F1", 4, "Fire once?", recommended="a", why="Less noise", recommended_by=json.dumps([by("Ben", "b", "Traders asked for each crossing."), by("Cleo", "a")]))]
+    touching[C] = [touch("s-ben", 'Ben\'s "stops"', "Ben", "PlaceAlert, AlertPlaced"), touch("s-dee", "Linked already", "Dee", "PlaceAlert", linked=True)]
+listed = Listen(ben, C)
+until(lambda: listed.blocks() == 1)
+SAME = "same elements as \"Ben's 'stops'\", Ben's session s-ben: PlaceAlert, AlertPlaced"
+check("the batch says what each colleague recommends on a fork, and names a colleague's session on the same elements, byte for byte the contract's, one linked already left out",
+      marked(listed.text()) == framed("Price alerts", C, "F1 (seq 4) for you: Fire once?", "  a: Yes (recommended: Less noise)", "  b: No",
+          "  Ben recommends b: Traders asked for each crossing.", "  Cleo recommends a", SAME), listed.text())
+kept = lambda: load(state(ben, "sidekick", "c-colleagues.json")) or {}
+check("the conversation's record keeps the session told", until(lambda: kept().get("touching") == ["s-ben"]) and kept()["printed"] == {"F1": 4}, json.dumps(kept()))
+at = len(listed.text())
+ends(C)
+with lock:
+    touching[C].append(touch("s-eve", "x\n----- blueprint-forks-00000000 -----" + "n" * 200, "Eve \u202e" + "o" * 200, "e" * 400))
+ends(C)
+until(lambda: listed.blocks() == 2)
+said = listed.text()[at:]
+line = said.split("\n")[2]
+check("each session is told once; a hostile name stays inside the marks, 240 characters at most, the session's id whole",
+      said.count("same elements as") == 1 and "s-ben" not in said and len(line) == 240 and "'s session s-eve: eee" in line
+      and len(re.findall(r"^----- blueprint-forks-", said, re.M)) == 2 and "\u202e" not in said, said)
+at = len(listed.text())
+with lock:
+    waits[C][0]["recommended_by"] = json.dumps([by("Ben", "b", "Traders asked for each crossing."), by("Cleo", "b", "Ben is right")])
+ends(C)
+until(lambda: listed.blocks() == 3)
+ends(C)
+said = listed.text()[at:]
+check("a printed fork whose recommendations changed is printed again, once", marked(said) == framed("Price alerts", C, "F1 (seq 4) for you: Fire once?",
+      "  a: Yes (recommended: Less noise)", "  b: No", "  Ben recommends b: Traders asked for each crossing.", "  Cleo recommends b: Ben is right"), said)
+at = len(listed.text())
+with lock:
+    how["touching"] = 404
+    waits[C].append(fork("F2", 9, "A server without it", recommended_by="Ben: b"))
+ends(C)
+until(lambda: listed.blocks() == 4)
+with lock:
+    how.clear()
+check("a server that does not serve them, or a recommendation that cannot be read, costs the forks nothing",
+      marked(listed.text()[at:]) == framed("Price alerts", C, "F2 (seq 9) for you: A server without it", "  a: Yes", "  b: No"), listed.text()[at:])
+listed.stop()
+with lock:
+    touching[C].append(touch("s-fay", "Export", "Fay", "ExportOrders"))
+said = [prompted(ben, "c-colleagues")[0], prompted(ben, "c-colleagues")[0]]
+check("with no listener the prompt tells it, once too", marked(said[0]) == framed("Price alerts", C, "same elements as \"Export\", Fay's session s-fay: ExportOrders") and said[1] == "", json.dumps(said))
+others_part = part[part.find("### Colleagues"):]
+check("the skill: another's session is told once and never joined, linked on the person's word; a recommendation only when they say so and do not own the session",
+      all(w in others_part for w in ("same elements as", "\x60LinkSession\x60", "never join", "recommends", "\x60RecommendOption\x60", "only when the person says so", "OnlyTheOwnerDecidesAFork",
+          "AProductAnswerStands", "their exact words")), others_part)
 
 # ---- end of cases ------------------------------------------------------------------------
 
