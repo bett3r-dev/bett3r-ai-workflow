@@ -111,7 +111,9 @@ FOLLOW = ("When a request is design work, open a sidekick session for it unasked
           "touches more than one part of the design; not for a question, a typo, a refactor with no behaviour change, a "
           "test fix or tooling. Sure: open it and tell the person the one line the answer gives. Unsure: ask them first. "
           "Then go on with the work: nothing waits for Blueprint. If they say it was no design work, DiscardSession, and "
-          "open or offer no other in this conversation unless they ask.")
+          "open or offer no other in this conversation unless they ask. Open none in a checkout whose branch is already "
+          "connected to a session (blueprint-pv4 status): that one holds the work. When its forks arrive, answer those for "
+          "you, and end your answer with at most one of the person's.")
 ADD_TOOL = "CreateProject"
 BOOTSTRAP_TOOLS = (ADD_TOOL, "Projects", "CapturedRepositories")
 

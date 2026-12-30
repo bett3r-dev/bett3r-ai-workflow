@@ -422,6 +422,18 @@ check("the skill: the same, and the capture goes on after a discard",
 check("neither says any more that every start waits for the person's ask; a session Blueprint leads still does",
       "so call it only on the person's ask" not in skill and "with these two kinds only on the person's ask" in skill
       and "When the person asks to start a session and work on it, StartChange alone does it (kind change)" in told, told)
+check("both say to open none where the branch is already connected to a session, which holds the work",
+      "Open none in a checkout whose branch is already connected to a session (blueprint-pv4 status): that one holds the work" in told
+      and "open no sidekick session, that session already holds the work" in part and "blueprint-pv4-connection.json" in part, told)
+check("the instructions say who answers a fork, and one of the person's at most", "answer those for you, and end your answer with at most one of the person's" in told, told)
+forks_part = part[part.find("### Its forks"):]
+check("the skill: any option on a fork for Claude, silent with because, else the report's words and MarkAnswersShown",
+      all(w in forks_part for w in ("Any option, not only the recommended one", "set `because`", "say nothing about it", "at the top of your next answer",
+          '"Blueprint asked whether <question>. I answered <answer>. Tell me if you disagree."', "call `MarkAnswersShown` with those forks")), forks_part)
+check("the skill: the person's fork is asked, one an answer, at its end, and sent in their exact words, which the plugin places",
+      all(w in forks_part for w in ("never answer it yourself", "at most one such question per answer, at its end", "go on without waiting", "`words`, their exact words",
+          "copied, never rephrased", "Silence is not agreement")), forks_part)
+check("the skill: a rules question is AnswerQuestions', the person's only theirs to record", all(w in forks_part for w in ("`AnswerQuestions`", "stored as assumed", "Rules view in Blueprint")), forks_part)
 check("the instructions fit Claude Code's 2,048 characters, with room for a long repository name", len(told) - len(REPO) + 120 <= 2048, "%d characters" % len(told))
 
 # ---- the listener: a batch of forks a round (blueprint-pv4 listen) -------------------------
