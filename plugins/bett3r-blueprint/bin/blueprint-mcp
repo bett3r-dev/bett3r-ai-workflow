@@ -50,6 +50,11 @@ whatever the caller sent, and once Blueprint has started it adds what Claude tel
 and does next. It writes <state>/sidekick/<conversation>.json and never the checkout's
 connect record. A DISCARD_TOOL call that discards it marks that file.
 
+A call of one of WORDS_TOOLS carrying words says the person said them, so the bridge finds
+where: the newest entry of this conversation's transcript in which they typed those words, or
+gave them as an answer to AskUserQuestion, and sets conversation and line, whatever the
+caller sent. Words found nowhere there are refused here and nothing is sent.
+
 Off answers initialize and ping, lists no tools and answers a tools/call as an error
 naming why. While off for a reason that can change (3, or 5 without an answer) it decides
 again every BLUEPRINT_MCP_RECHECK_S seconds (30), and when that turns on it sends
@@ -91,6 +96,11 @@ RECORD = "blueprint-pv4-connection.json"  # bin/blueprint-pv4 RECORD
 SILENT = ("Say nothing to the person about connecting, listening or the plugin's commands unless one of them fails: "
           "tell them what matters to their work, the session's name, what happens next in it and what needs their decision.")
 SIDEKICK_KIND = "sidekick"  # follows a conversation: never the checkout's session
+# The tools that take the person's own words, each with where in the conversation they were
+# said, which the bridge finds and sets (contract.md section 7): a session's fork answered,
+# a landing accepted, an option recommended. ChooseOptions has them in each of its choices.
+WORDS_TOOLS = ("ChooseOptions", "AcceptLanding", "RecommendOption")
+NOT_SAID = "Send the person's exact words."
 SIDEKICKS_PATH = "/api/session_engine/conversation-sidekicks"
 DISCARD_TOOL = "DiscardSession"
 UNSERVED = "No Steward serves this repository yet: the conversation is captured, and nothing is designed until one does."
@@ -535,6 +545,42 @@ class Bridge:
         result["content"].append({"type": "text", "text": "\n".join(lines)})
         return answer
 
+    def placed(self, msg):
+        """msg with the place of each of the person's words in it. NotNow when they said none
+        of the kind."""
+        params = msg["params"]
+        args = params.get("arguments")
+        if not isinstance(args, dict):
+            return msg
+
+        def place(entry):
+            if not isinstance(entry, dict) or not isinstance(entry.get("words"), str) or not entry["words"].strip():
+                return entry
+            record = SIDEKICK.current(self.env, os.getppid()) or SIDEKICK.current(self.env, self.env.get("CLAUDE_PID"))
+            if not record:
+                raise NotNow("Nothing was sent: the plugin has not recorded which conversation this is, so it cannot say where "
+                             "the person said that. Try again after their next prompt.")
+            line = SIDEKICK.said_at(record.get("transcript") or "", entry["words"])
+            if not line:
+                raise NotNow(NOT_SAID)
+            return dict(entry, conversation=record["conversation"], line=line)
+
+        args = place(args)
+        if isinstance(args.get("choices"), list):
+            args = dict(args, choices=[place(c) for c in args["choices"]])
+        return dict(msg, params=dict(params, arguments=args))
+
+    def words(self, msg, state):
+        """A call of one of WORDS_TOOLS."""
+        try:
+            msg = self.placed(msg)
+        except NotNow as e:
+            return self.answer(msg.get("id"), said(str(e), isError=True))
+        except Exception as e:  # an unanswered call would hang the session's turn
+            log("could not place the person's words (%s: %s)" % (type(e).__name__, e))
+            return self.answer(msg.get("id"), said("The plugin could not find where the person said that (%s)." % type(e).__name__, isError=True))
+        self.write(self.forward(msg, state))
+
     def discard(self, msg, state):
         """A DISCARD_TOOL call: once Blueprint has discarded it, the conversation's record says so."""
         answer = self.forward(msg, state)
@@ -579,6 +625,8 @@ class Bridge:
             return self.start(msg, state)
         if state.on and method == "tools/call" and isinstance(msg.get("params"), dict) and msg["params"].get("name") == DISCARD_TOOL:
             return self.discard(msg, state)
+        if state.on and method == "tools/call" and isinstance(msg.get("params"), dict) and msg["params"].get("name") in WORDS_TOOLS:
+            return self.words(msg, state)
         if state.on and method in ("tools/list", "tools/call"):
             return self.write(self.forward(msg, state))
         if method == "tools/list":

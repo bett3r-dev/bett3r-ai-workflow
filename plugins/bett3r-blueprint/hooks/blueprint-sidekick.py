@@ -202,6 +202,89 @@ def mtime(path):
         return 0.0
 
 
+# ---- the person's words ------------------------------------------------------------
+
+REMINDER = re.compile(r"(?s)<system-reminder>.*?</system-reminder>")
+COMMAND_ARGS = re.compile(r"(?s)<command-args>(.*?)</command-args>")
+# How a user entry Claude Code wrote itself opens: a local command's output, a notification.
+NOT_TYPED = ("<local-command-", "<bash-", "<task-notification", "<artifact-", "[Request interrupted")
+
+
+def folded(text):
+    return " ".join(text.split())
+
+
+def blocks_of(entry):
+    message = entry.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}]
+    return [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+
+
+def persons_texts(entry, asked):
+    """What the person said in a transcript entry: a message they typed, one they typed while
+    Claude worked (a queued_command attachment), or their answers to AskUserQuestion, whose
+    calls' ids are asked. Nothing for what Claude Code, a task, another agent or a tool wrote."""
+    if entry.get("isMeta") or entry.get("isSidechain") or entry.get("isCompactSummary"):
+        return []
+    queued = entry.get("attachment") if entry.get("type") == "attachment" else None
+    if isinstance(queued, dict):
+        origin = queued.get("origin")
+        human = isinstance(origin, dict) and origin.get("kind") == "human" and not queued.get("isMeta")
+        return [queued["prompt"]] if human and queued.get("type") == "queued_command" and isinstance(queued.get("prompt"), str) else []
+    origin = entry.get("origin")
+    if entry.get("type") != "user" or (isinstance(origin, dict) and origin.get("kind") != "human"):
+        return []
+    blocks = blocks_of(entry)
+    if any(b.get("type") == "tool_result" for b in blocks):
+        result = entry.get("toolUseResult")
+        if not isinstance(result, dict) or not any(b.get("tool_use_id") in asked for b in blocks if b.get("type") == "tool_result"):
+            return []
+        out = []
+        answers, notes = result.get("answers"), result.get("annotations")
+        for value in answers.values() if isinstance(answers, dict) else []:
+            out += [value] if isinstance(value, str) else [v for v in value if isinstance(v, str)] if isinstance(value, list) else []
+        for value in notes.values() if isinstance(notes, dict) else []:
+            out += [value["notes"]] if isinstance(value, dict) and isinstance(value.get("notes"), str) else []
+        return out
+    out = []
+    for block in blocks:
+        text = REMINDER.sub("", block["text"]).strip() if isinstance(block.get("text"), str) else ""
+        if text.startswith("<command-"):  # a slash command: what was typed after its name
+            args = COMMAND_ARGS.search(text)
+            text = args.group(1) if args else ""
+        if text and not text.startswith(NOT_TYPED):
+            out.append(text)
+    return out
+
+
+def said_at(transcript, words):
+    """The uuid of the newest entry of the transcript in which the person said words, blanks
+    folded, else ""."""
+    want, asked, found = folded(words), set(), ""
+    if not want:
+        return ""
+    try:
+        with open(transcript, "rb") as f:
+            for raw in f:
+                if b'"AskUserQuestion"' not in raw and b'"queued_command"' not in raw and b'"user"' not in raw:
+                    continue  # a transcript is tens of megabytes, most of it tools' output
+                try:
+                    entry = json.loads(raw.decode("utf-8", "replace"))
+                except ValueError:
+                    continue
+                if not isinstance(entry, dict):
+                    continue
+                if entry.get("type") == "assistant":
+                    asked.update(b.get("id") for b in blocks_of(entry) if b.get("type") == "tool_use" and b.get("name") == "AskUserQuestion")
+                elif isinstance(entry.get("uuid"), str) and any(want in folded(t) for t in persons_texts(entry, asked)):
+                    found = entry["uuid"]
+    except (OSError, TypeError):
+        return ""
+    return found
+
+
 # ---- its listener -----------------------------------------------------------------
 
 def pid_path(env, conversation):

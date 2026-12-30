@@ -717,6 +717,77 @@ put(side, dict(kept, discarded=True))
 at = len(reqs)
 check("a discarded session's forks are asked for no more", prompted(jan, "c-prompted")[0] == "" and len(reqs) == at)
 
+# ---- the bridge: the person's words and where they said them ---------------------------------
+
+kim = signed_in("words")
+WORDS = os.path.join(work, "projects", "c-words.jsonl")
+def entry(ident, kind="user", content=None, **more):
+    return dict({"type": kind, "uuid": ident, "sessionId": "c-words", "timestamp": "2026-12-30T10:00:00Z",
+                 "message": {"role": kind, "content": content}}, **more)
+def result(ident, call_id, text, **more):
+    return entry(ident, content=[{"type": "tool_result", "tool_use_id": call_id, "content": text}], **more)
+HUMAN = {"kind": "human"}
+in_conversation(kim, "c-words")
+with open(WORDS, "w", encoding="utf-8") as f:
+    for line in (
+        entry("u1", content="Fire once.\nNot on   every crossing, please", origin=HUMAN),
+        entry("u2", content=[{"type": "text", "text": "fire once is what I want, as I said"}, {"type": "image", "source": {}}]),
+        entry("a1", "assistant", [{"type": "text", "text": "So per account it is, and we mail the trader."}]),
+        entry("a2", "assistant", [{"type": "tool_use", "id": "ask1", "name": "AskUserQuestion", "input": {"questions": [{"question": "Who pays for the SMS?"}]}}]),
+        result("u3", "ask1", 'User has answered your questions: "Who pays for the SMS?"="The trader pays".', toolUseResult={
+            "questions": [{"question": "Who pays for the SMS?", "options": [{"label": "The trader pays"}, {"label": "We absorb the cost"}]}],
+            "answers": {"Who pays for the SMS?": "The trader pays"}, "annotations": {"Who pays for the SMS?": {"notes": "but the first ten are free"}}}),
+        entry("a3", "assistant", [{"type": "tool_use", "id": "bash1", "name": "Bash", "input": {"command": "cat notes"}}]),
+        result("u4", "bash1", "a tool printed this", toolUseResult={"stdout": "a tool printed this", "answers": {"q": "a tool answered this"}}),
+        entry("u5", content="a task reported this", origin={"kind": "task-notification"}),
+        entry("u6", content="the summary says this", isCompactSummary=True),
+        entry("u7", content="Claude Code noted this", isMeta=True),
+        entry("u8", content="a subagent was told this", isSidechain=True),
+        entry("u9", content="<local-command-stdout>a command printed that</local-command-stdout>"),
+        entry("u10", content="<command-message>plan</command-message><command-name>/plan</command-name><command-args>keep the old export</command-args>", origin=HUMAN),
+        {"type": "attachment", "uuid": "u11", "sessionId": "c-words", "attachment": {"type": "queued_command", "commandMode": "prompt", "origin": HUMAN, "prompt": "oh, and only on weekdays"}},
+        {"type": "attachment", "uuid": "u12", "sessionId": "c-words", "attachment": {"type": "queued_command", "commandMode": "prompt", "origin": {"kind": "peer"}, "prompt": "another agent wrote this"}}):
+        f.write(json.dumps(line, ensure_ascii=False) + "\n")
+
+def choose(ident, *choices, tool="ChooseOptions", **args):
+    """(the answer's texts, whether it is an error, what reached Blueprint)."""
+    since = len(reqs)
+    got = bridge(kim, call(ident, tool, **dict({"id": "s-1"}, **(dict(args, choices=list(choices)) if choices else args)))).get(ident)
+    return texts(got), error(got), called(tool, since)
+
+def choice(words, **more):
+    return dict({"fork": "F1", "option": "a", "seen": 4, "words": words}, **more)
+
+for what, words, at in (
+        ("typed, the newest of the messages that hold them", "once", "u2"),
+        ("typed over two lines, blanks folded", "Fire once. Not on every crossing", "u1"),
+        ("sent with other blanks than typed", "Not  on\nevery crossing", "u1"),
+        ("an answer chosen in AskUserQuestion", "The trader pays", "u3"),
+        ("a note written beside that answer", "the first ten are free", "u3"),
+        ("typed after a slash command", "keep the old export", "u10"),
+        ("typed while Claude worked", "only on weekdays", "u11")):
+    got = choose(40, choice(words))
+    check("the person's words, %s: the call goes with this conversation and that entry" % what,
+          got == (["called ChooseOptions"], False, [{"id": "s-1", "choices": [choice(words, conversation="c-words", line=at)]}]), json.dumps(got))
+for what, words in (("said only by Claude", "per account it is"), ("Claude's question", "Who pays for the SMS?"), ("an option the person did not choose", "We absorb the cost"),
+                    ("printed by a tool", "a tool printed this"), ("another tool's answers", "a tool answered this"), ("a background task's", "a task reported this"),
+                    ("a compaction's summary", "the summary says this"), ("Claude Code's own note", "Claude Code noted this"), ("a subagent's prompt", "a subagent was told this"),
+                    ("a local command's output", "a command printed that"), ("another agent's message", "another agent wrote this"), ("nobody's", "store them in the trader's own table")):
+    got = choose(41, choice(words, conversation="c-words", line="u1"))
+    check("words that are %s are refused here, and nothing is sent" % what, got == (["Send the person's exact words."], True, []), json.dumps(got))
+got = choose(42, choice("only on weekdays", conversation="c-made-up", line="made-up"), {"fork": "F2", "option": "b", "seen": 5, "because": "settled above"})
+check("a place the caller sent is replaced, and a choice with no words is as sent", got[2] == [{"id": "s-1", "choices": [
+      choice("only on weekdays", conversation="c-words", line="u11"), {"fork": "F2", "option": "b", "seen": 5, "because": "settled above"}]}], json.dumps(got))
+got = choose(43, choice("only on weekdays"), choice("nobody said this", fork="F2"))
+check("one choice whose words were not said refuses the whole call", got == (["Send the person's exact words."], True, []), json.dumps(got))
+got = choose(44, tool="AcceptLanding", lines=["l1"], words="keep the old export")
+check("AcceptLanding's words are placed the same way", got[2] == [{"id": "s-1", "lines": ["l1"], "words": "keep the old export", "conversation": "c-words", "line": "u10"}], json.dumps(got))
+got = choose(45, tool="FixDecision", words="nobody said this")
+check("another tool's argument of that name is its own", got == (["called FixDecision"], False, [{"id": "s-1", "words": "nobody said this"}]), json.dumps(got))
+os.unlink(state(kim, "sessions", PID + ".json"))
+got = choose(46, choice("only on weekdays"))
+check("with no conversation recorded the call is refused, saying why", got[1] and got[2] == [] and "has not recorded which conversation this is" in got[0][0], json.dumps(got))
+
 # ---- end of cases ------------------------------------------------------------------------
 
 for name, ok, detail in results:
