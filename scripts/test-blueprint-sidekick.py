@@ -73,8 +73,8 @@ shop = repo("shop")
 declared = json.load(open(os.path.join(plugin, "hooks", "hooks.json"), encoding="utf-8"))["hooks"]
 wired = [(event, entry.get("matcher"), x.get("command"), len(x["args"]), x.get("timeout")) for event in sorted(declared)
          for entry in declared[event] for x in entry["hooks"] if str(x["args"][0]).endswith("hooks/blueprint-sidekick.sh")]
-check("hooks.json declares sh hooks/blueprint-sidekick.sh once on SessionStart and once on UserPromptSubmit, no matcher, 5 s",
-      wired == [("SessionStart", None, "sh", 1, 5), ("UserPromptSubmit", None, "sh", 1, 5)], json.dumps(wired))
+check("hooks.json declares sh hooks/blueprint-sidekick.sh once each on SessionStart and UserPromptSubmit, 5 s, and on Stop, 15 s, no matcher",
+      wired == [("SessionStart", None, "sh", 1, 5), ("Stop", None, "sh", 1, 15), ("UserPromptSubmit", None, "sh", 1, 5)], json.dumps(wired))
 HOOK = os.path.join(plugin, "hooks", "blueprint-sidekick.sh")
 
 def hook(h, event, conversation, project=None, extra=None, **payload):
@@ -150,7 +150,8 @@ reqs, lock = [], threading.Lock()
 waits, questions = {}, {}  # session: its LaptopWaits rows, its RulesQuestions rows
 rounds = {}  # session: the pushes sent on its stream
 cuts = {}    # session: how many times its open streams were cut
-how = {}    # served: what the read says; sidekicks: a status other than 200; race: another start wins
+commits = []  # what ReportSessionCommit took
+how = {}    # commit: what ReportSessionCommit answers instead of 200; served: what the read says; sidekicks: a status other than 200; race: another start wins
 
 def expected_id(conversation, n):
     """Section 1's id, written out here on its own: pv4's dispatch.KeyID."""
@@ -220,6 +221,12 @@ class H(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))) or b"{}")
         params = body.get("params") or {}
         args = params.get("arguments") or {}
+        if self.path == "/api/session_engine/report-session-commit":
+            with lock:
+                reqs.append({"path": self.path, "body": body, "token": self.headers.get("Authorization")})
+                if not how.get("commit"):
+                    commits.append(body)
+            return self.reply(how.get("commit") or 200, {})
         with lock:
             reqs.append({"path": self.path, "tool": params.get("name"), "args": args})
             text, refused = "called %s" % params.get("name"), False
@@ -305,7 +312,7 @@ side = state(fay, "sidekick", CONV + ".json")
 kept = load(side) or {}
 check("the conversation's record is written, owner-only, in the contract's shape",
       mode(side) == 0o600 and kept.pop("connectedAt", None) and kept == {"host": HOST, "repository": REPO, "sessionId": FIRST,
-      "name": "Price alerts", "printed": {}, "rules": [], "touching": [], "commit": "", "discarded": False}, json.dumps(kept))
+      "name": "Price alerts", "printed": {}, "rules": [], "touching": [], "commit": "", "pushed": False, "discarded": False}, json.dumps(kept))
 RECORD = os.path.join(shop, ".git", "blueprint-pv4-connection.json")
 check("and the checkout's connect record is not", not os.path.exists(RECORD))
 
@@ -799,6 +806,133 @@ check("another tool's argument of that name is its own", got == (["called FixDec
 os.unlink(state(kim, "sessions", PID + ".json"))
 got = choose(46, choice("only on weekdays"))
 check("with no conversation recorded the call is refused, saying why", got[1] and got[2] == [] and "has not recorded which conversation this is" in got[0][0], json.dumps(got))
+
+# ---- the commits the conversation made ---------------------------------------------------------
+
+lea = signed_in("commits")
+far = os.path.join(work, "far.git")  # what git@github.com:Acme/Shop.git reaches, through a stand-in for ssh
+SSH = os.path.join(work, "ssh.sh")
+with open(SSH, "w") as f:
+    f.write('for last; do :; done\nexec "${last%%%% *}" "%s"\n' % far)
+upstream, tree = os.path.join(work, "upstream"), os.path.join(work, "tree")
+GIT = dict({k: v for k, v in os.environ.items() if not k.startswith("GIT_")}, GIT_CONFIG_GLOBAL=os.path.join(work, "gitconfig"), GIT_CONFIG_NOSYSTEM="1",
+           GIT_EDITOR="true", GIT_SSH_COMMAND="sh " + SSH, GIT_SSH_VARIANT="ssh")
+with open(GIT["GIT_CONFIG_GLOBAL"], "w") as f:
+    f.write('[user]\n\tname = Lea\n\temail = lea@example.com\n[init]\n\tdefaultBranch = master\n[commit]\n\tgpgsign = false\n')
+
+def git(folder, *args, ok=True):
+    r = subprocess.run(["git", "-C", folder] + list(args), capture_output=True, text=True, env=GIT)
+    if ok and r.returncode:
+        raise SystemExit("git %s: %s%s" % (" ".join(args), r.stdout, r.stderr))
+    return r.stdout.strip()
+
+def commit(folder, name, *more):
+    with open(os.path.join(folder, name), "a") as f:
+        f.write(name + "\n")
+    git(folder, "add", "-A")
+    git(folder, "commit", "-q", "-m", "work on " + name, *more)
+    return git(folder, "rev-parse", "HEAD")
+
+subprocess.run(["git", "init", "-q", "--bare", "-b", "master", far], check=True, env=GIT)
+subprocess.run(["git", "clone", "-q", far, upstream], check=True, env=GIT, stderr=subprocess.DEVNULL)
+base = commit(upstream, "base")
+git(upstream, "push", "-q", "origin", "master")
+subprocess.run(["git", "clone", "-q", "git@github.com:Acme/Shop.git", tree], check=True, env=GIT)
+
+def sidekick(h, conversation, session, **more):
+    put(state(h, "sidekick", conversation + ".json"), dict(SIDE, host=HOST, sessionId=session, name="Price alerts", printed={}, pushed=False,
+        connectedAt=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **more))
+
+def fire(h, event, conversation, cwd, extra=None, args=(), **payload):
+    """What the hook printed for the event, as Claude Code gives it, for a checkout at cwd."""
+    env = dict(environ(h, cwd, dict({"CLAUDE_PID": PID}, **(extra or {}))), **{k: v for k, v in GIT.items() if k.startswith("GIT_")})
+    r = subprocess.run([hook_sh, HOOK] + list(args), input=json.dumps(dict({"session_id": conversation, "transcript_path": "", "cwd": cwd,
+                       "hook_event_name": event}, **payload)), capture_output=True, text=True, encoding="utf-8", timeout=60, env=env)
+    return r.stdout if (r.returncode, r.stderr) == (0, "") else "exit %d: %s" % (r.returncode, r.stderr)
+
+WAITED = {"CLAUDE_CODE_ENTRYPOINT": "sdk-cli"}  # a run nobody watches: its Stop waits for the report
+def stopped(conversation, cwd=tree, h=lea):
+    """What Blueprint was told at the turn's end."""
+    at = len(commits)
+    out = fire(h, "Stop", conversation, cwd, extra=WAITED)
+    return commits[at:] if out == "" else out
+
+def told_of(sha, branch, pushed=False, session="s-lea"):
+    return [{"id": session, "sha": sha, "branch": branch, "pushed": pushed}]
+
+old = commit(tree, "before")
+git(tree, "reset", "-q", "--hard", base)
+time.sleep(1.1)  # connectedAt is to the second
+sidekick(lea, "c-lea", "s-lea")
+got = stopped("c-lea")
+check("a commit made before the session was connected, and a clone, are not reported", got == [], json.dumps(got))
+git(tree, "checkout", "-q", "-b", "alerts")
+one = commit(tree, "one")
+got = stopped("c-lea")
+check("at Stop a commit made in the checkout is reported, full sha, its branch, not pushed", got == told_of(one, "alerts") and len(one) == 40, json.dumps(got))
+kept = load(state(lea, "sidekick", "c-lea.json"))
+check("with the sign-in, and the conversation's record keeps it",
+      [r["token"] for r in reqs if r["path"].endswith("report-session-commit")] == ["Bearer " + TOKEN] and (kept["commit"], kept["pushed"]) == (one, False), json.dumps(kept))
+got = stopped("c-lea")
+check("a commit already reported is not again", got == [], json.dumps(got))
+two = commit(tree, "one", "--amend")
+got = stopped("c-lea")
+check("an amend is reported", two != one and got == told_of(two, "alerts"), json.dumps(got))
+
+theirs = commit(upstream, "theirs")
+git(upstream, "push", "-q", "origin", "master")
+git(tree, "checkout", "-q", "master")
+git(tree, "pull", "-q", "--ff-only", "origin", "master")
+got = stopped("c-lea")
+check("a commit a pull brought is not reported", git(tree, "rev-parse", "HEAD") == theirs and got == [], json.dumps(got))
+git(tree, "checkout", "-q", "alerts")
+got = stopped("c-lea")
+check("nor is a checkout", got == [], json.dumps(got))
+git(tree, "rebase", "-q", "master")
+three = git(tree, "rev-parse", "HEAD")
+got = stopped("c-lea")
+check("a rebase is reported", three != two and got == told_of(three, "alerts"), json.dumps(got))
+git(tree, "checkout", "-q", "-b", "spike")
+spike = commit(tree, "spike")
+git(tree, "checkout", "-q", "alerts")
+got = stopped("c-lea")
+check("a commit is reported with the branch it was made on, also when the turn ends on another", got == told_of(spike, "spike"), json.dumps(got))
+gone = commit(tree, "gone")
+git(tree, "reset", "-q", "--hard", three)
+got = stopped("c-lea")
+check("one that was undone is not reported", got == [], json.dumps(got))
+
+four = commit(tree, "four")
+sidekick(lea, "c-beside", "s-beside", commit=four)
+got = stopped("c-lea")
+check("nor is one another conversation reported as its own", got == [], json.dumps(got))
+sidekick(lea, "c-before", "s-lea", commit=four)
+os.unlink(state(lea, "sidekick", "c-beside.json"))
+got = stopped("c-lea")
+check("but a conversation before it on the same session is no other", got == told_of(four, "alerts"), json.dumps(got))
+
+five = commit(tree, "five")
+with lock:
+    how["commit"] = 500
+got = stopped("c-lea")
+with lock:
+    how.clear()
+check("a report Blueprint did not take leaves the record alone, and the next Stop makes it again",
+      got == [] and load(state(lea, "sidekick", "c-lea.json"))["commit"] == four and stopped("c-lea") == told_of(five, "alerts"))
+at = len(reqs)
+six = commit(tree, "six")
+put(state(lea, "sidekick", "c-lea.json"), dict(load(state(lea, "sidekick", "c-lea.json")), discarded=True))
+quiet = [stopped("c-lea"), stopped("c-none"), fire(lea, "Stop", "c-lea", tree, extra=WAITED, agent_id="a1")]
+put(state(lea, "sidekick", "c-lea.json"), dict(load(state(lea, "sidekick", "c-lea.json")), discarded=False, repository="github.com/acme/other"))
+quiet.append(stopped("c-lea"))
+check("a discarded session, a conversation with none, a subagent and a checkout of another repository report nothing",
+      quiet == [[], [], "", []] and len(reqs) == at, json.dumps(quiet))
+put(state(lea, "sidekick", "c-lea.json"), dict(load(state(lea, "sidekick", "c-lea.json")), repository=REPO))
+at = len(commits)
+out = fire(lea, "Stop", "c-lea", tree)
+check("in a session somebody watches the report is a detached worker's, and Stop prints nothing",
+      out == "" and until(lambda: len(commits) > at) and commits[at:] == told_of(six, "alerts"), out)
+until(lambda: load(state(lea, "sidekick", "c-lea.json"))["commit"] == six)
 
 # ---- end of cases ------------------------------------------------------------------------
 

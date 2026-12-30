@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """A conversation's sidekick session: the local files, the session's id, and the batch of forks.
 
-  blueprint-sidekick.py hook    hooks/blueprint-sidekick.sh, on SessionStart and
-                                UserPromptSubmit: the event on stdin; prints at a prompt alone
+  blueprint-sidekick.py hook         hooks/blueprint-sidekick.sh, on SessionStart,
+                                     UserPromptSubmit and Stop: the event on stdin; prints
+                                     at a prompt alone
+  blueprint-sidekick.py report <job> the worker that reports a commit
 
 A sidekick session follows one Claude Code conversation (blueprint-pv4
 docs/prs/2026-12-30-blueprint-follows-claude-code/contract.md, sections 1 and 7). Two files,
@@ -13,8 +15,8 @@ owner-only, each written whole by rename:
       that Claude Code is in now. The hook writes it; bin/blueprint-mcp, its child, reads
       it. The folder also holds the capture's <conversation>.json files, never touched here.
   sidekick/<conversation>.json        {host, repository, sessionId, name, connectedAt,
-      printed, rules, touching, commit, discarded}: the sidekick session the conversation
-      has. bin/blueprint-mcp writes it when it starts or finds one; the hook hands it on to
+      printed, rules, touching, commit, pushed, discarded}: the sidekick session the
+      conversation has. bin/blueprint-mcp writes it when it starts or finds one; the hook hands it on to
       the conversation a /clear or a fork puts in the same Claude Code, since a conversation
       that follows another continues its session.
   sidekick/<conversation>.pid         "<pid> <sessionId>" of its listener, bin/blueprint-pv4
@@ -28,6 +30,11 @@ is kept in the conversation's record, so a fork is printed once, and again only 
 changed (its seq). At each prompt the hook also names the answers of Claude's the person was
 not told, until MarkAnswersShown. It waits for Blueprint PROMPT_S at most and fails open.
 
+At Stop the newest commit made in the checkout since the session was connected is reported to
+Blueprint (ReportSessionCommit), by a detached worker, so the session's landing can be told
+apart from anybody else's. The checkout's reflog says what was made here: a commit a pull or a
+checkout brought is not one.
+
 Nothing is written for a subagent or in one of Blueprint's own worktrees. At SessionStart
 the files of Claude Codes that are gone are removed.
 """
@@ -40,6 +47,7 @@ import importlib.util
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import time
@@ -55,6 +63,9 @@ KEY_NAME = "ConversationSession"
 LINEAGE_MAX = 50  # conversations back: no chain of /clear is that long, a loop would be
 WAITS_PATH = "/api/session_engine/laptop-waits"
 RULES_PATH = "/api/rules/rules-questions"
+COMMIT_PATH = "/api/session_engine/report-session-commit"
+REPORT_S = 30.0  # one commit's report, the wait for the one before it included
+REPORT_WAIT_S = 10.0  # a run nobody watches may be killed when it ends: its Stop waits this long
 LOCK_S = 2.0  # a record is read, changed and written in milliseconds
 LINE_CHARS = 240  # a line of a batch is cut here, whatever the server sent
 LABEL_CHARS = 120  # an option's label is cut here when its line is too long, so "(recommended" stays
@@ -72,16 +83,16 @@ TOOLS = ("Tools: {p}ChooseOptions (id, choices of fork, option, seen = the seq, 
 PERSONS_RULE = " A rule for the person is recorded only by them, on the session's Rules view in Blueprint: tell them so when you ask it."
 
 
-def _capture():
-    """hooks/blueprint-capture.py as a module: its state folder, write by rename and lineage."""
+def script(name):
+    """hooks/<name>.py as a module (no bytecode written)."""
     sys.dont_write_bytecode = True
-    loader = importlib.machinery.SourceFileLoader("blueprint_capture", os.path.join(HERE, "blueprint-capture.py"))
-    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("blueprint_capture", loader))
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), os.path.join(HERE, name + ".py"))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
     loader.exec_module(module)
     return module
 
 
-CAPTURE = _capture()
+CAPTURE = script("blueprint-capture")  # its state folder, write by rename and lineage
 
 
 def now():
@@ -164,7 +175,7 @@ def keep_sidekick(env, conversation, host, repository, session, name, before="")
         record = next((r for r in (read_sidekick(env, c) for c in (conversation, before) if c)
                        if r.get("sessionId") == session), None)
         if record is None:
-            record = {"connectedAt": now(), "printed": {}, "rules": [], "touching": [], "commit": ""}
+            record = {"connectedAt": now(), "printed": {}, "rules": [], "touching": [], "commit": "", "pushed": False}
         record.update({"host": host, "repository": repository, "sessionId": session, "name": name, "discarded": False})
         write_sidekick(env, conversation, record)
 
@@ -443,9 +454,7 @@ def frame(record, lines, prefix, persons_rule=False):
 
 def tools_prefix(env, host):
     """The prefix of Blueprint's MCP tools in this session, as the pull request check names them."""
-    loader = importlib.machinery.SourceFileLoader("blueprint_checks", os.path.join(HERE, "blueprint-checks.py"))
-    checks = importlib.util.module_from_spec(importlib.util.spec_from_loader("blueprint_checks", loader))
-    loader.exec_module(checks)
+    checks = script("blueprint-checks")
     project = env.get("CLAUDE_PROJECT_DIR") or os.getcwd()
     return checks.tools_prefix(env, project, host) or checks.PLUGIN_TOOLS
 
@@ -483,6 +492,132 @@ def show(env, conversation, session, waits, rules, out, forks=True, untold=False
             told = list(record["rules"]) if isinstance(record.get("rules"), list) else []
             write_sidekick(env, conversation, dict(record, printed=printed, rules=told + [k for _, kind, k, _ in taken if kind == "rule"]))
         return len(taken) < len(items)
+
+
+# ---- the commits it made --------------------------------------------------------
+
+# A HEAD reflog entry that made a commit, not one that moved HEAD to a commit there already.
+MADE = re.compile(r"(?:commit(?: \([a-z -]+\))?|cherry-pick|revert|am|(?:rebase|pull)\b.* \((?:pick|reword|edit|squash|fixup|continue|merge)\)): "
+                  r"|(?:merge|pull)\b.*: (?:Merge made by|In-index merge)")
+FORWARDED = re.compile(r"(?!commit).*: fast-forward$")  # a pick that only moved HEAD
+MOVED = re.compile(r"checkout: moving from (\S+) to ")
+
+
+def git(folder, *args):
+    """git's stdout in folder, or "" when it failed."""
+    try:
+        out = subprocess.run(["git", "-C", folder, "-c", "log.showSignature=false"] + list(args), capture_output=True, text=True,
+                             encoding="utf-8", errors="replace", check=False, stdin=subprocess.DEVNULL, timeout=CAPTURE.TIMEOUT)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return out.stdout.strip() if out.returncode == 0 else ""
+
+
+def made(folder, since):
+    """(sha, the branch it was made on, "" for none) of each commit made in the checkout at
+    folder since that time (epoch seconds), newest first, as its HEAD reflog has them."""
+    branch = CAPTURE.current_branch(folder)
+    for line in git(folder, "log", "-g", "-n", "500", "--date=unix", "--format=%H%x09%gd%x09%gs", "HEAD").split("\n"):
+        sha, _, rest = line.partition("\t")
+        at, _, what = rest.partition("\t")
+        at = re.search(r"@\{(\d+)\}$", at)
+        if not at or int(at.group(1)) < since:
+            return
+        moved = MOVED.match(what)
+        if moved:
+            branch = "" if re.fullmatch(r"[0-9a-f]{40}", moved.group(1)) else moved.group(1)
+        elif MADE.match(what) and not FORWARDED.match(what):
+            yield sha, branch
+
+
+def kept(folder, sha):
+    """Whether HEAD or a branch of the checkout still holds the commit."""
+    return bool(git(folder, "for-each-ref", "--count=1", "--format=%(refname)", "--contains", sha, "refs/heads")
+                or git(folder, "merge-base", "HEAD", sha) == sha)
+
+
+def held_elsewhere(env, sha, session):
+    """Whether a conversation on another session reported the commit as its own."""
+    folder = os.path.dirname(sidekick_path(env, ""))
+    for name in os.listdir(folder):
+        stem, ext = os.path.splitext(name)
+        record = read_sidekick(env, stem) if ext == ".json" else {}
+        if record.get("commit") == sha and record.get("sessionId") != session:
+            return True
+    return False
+
+
+def newest(env, record, folder):
+    """(sha, branch) of the session's newest commit in the checkout at folder, or ("", "")."""
+    for sha, branch in made(folder, CAPTURE.epoch(record.get("connectedAt")) or time.time()):
+        if held_elsewhere(env, sha, record["sessionId"]):
+            break
+        if sha == record.get("commit") or kept(folder, sha):
+            return sha, branch
+    return "", ""
+
+
+def reported(record, sha, pushed):
+    return record.get("commit") == sha and bool(record.get("pushed") or not pushed)
+
+
+def checkout(record, *folders):
+    """The first of folders that is a checkout of the session's repository, else ""."""
+    for folder in folders:
+        remote = CAPTURE.origin(folder) if folder and not CAPTURE.DESIGN_RUN.search(folder.replace(os.sep, "/") + "/") else ""
+        if remote and CAPTURE.repository_of(remote) == record.get("repository"):
+            return folder
+    return ""
+
+
+def send_commit(conversation, record, sha, branch, pushed):
+    """Starts the worker that reports the commit, and returns it."""
+    job = {"conversation": conversation, "session": record["sessionId"], "sha": sha, "branch": branch, "pushed": pushed}
+    return subprocess.Popen([sys.executable, os.path.abspath(__file__), "report", json.dumps(job)], stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def report(env, job):
+    """The worker: ReportSessionCommit, one report of a conversation at a time, kept in its
+    record once Blueprint took it; one it did not take is reported at the next Stop."""
+    conversation, session, sha, pushed = job["conversation"], job["session"], job["sha"], job["pushed"]
+    until = time.monotonic() + REPORT_S
+    with CAPTURE.lock_file(env, "commit-" + conversation) as lock:
+        CAPTURE.wait_for(lock, until)
+        record = read_sidekick(env, conversation)
+        if record.get("sessionId") != session or record.get("discarded") or reported(record, sha, pushed):
+            return
+        CAPTURE._deadline, CAPTURE._request_s = until, REPORT_S
+        host = record.get("host") or ""
+        try:
+            status, _ = CAPTURE.post_json(host, CAPTURE.token_of(env, host), COMMIT_PATH,
+                                          {"id": session, "sha": sha, "branch": job["branch"], "pushed": pushed})
+            outcome = "reported" if status == 200 else "not reported: %s answered %d" % (host, status)
+        except CAPTURE.Unreachable as e:
+            status, outcome = 0, "not reported: %s did not answer (%s)" % (host, e)
+        if status == 200:
+            with changing(env, conversation):
+                record = read_sidekick(env, conversation)
+                if record.get("sessionId") == session:
+                    write_sidekick(env, conversation, dict(record, commit=sha, pushed=pushed))
+        script("blueprint-checks").log_line(env, CAPTURE, "SessionCommit", conversation, "commit %s of session %s %s" % (sha, session, outcome))
+
+
+def stop(env, conversation, payload, *folders):
+    """The turn ended: the session's newest commit is reported when it was not yet."""
+    record = read_sidekick(env, conversation)
+    if not record or record.get("discarded"):
+        return
+    folder = checkout(record, *folders)
+    sha, branch = newest(env, record, folder) if folder else ("", "")
+    if not sha or reported(record, sha, False):
+        return
+    worker = send_commit(conversation, record, sha, branch, False)
+    if script("blueprint-capture-worker").unwatched(env, payload):
+        try:
+            worker.wait(timeout=REPORT_WAIT_S)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 # ---- the hook ---------------------------------------------------------------------
@@ -539,6 +674,8 @@ def hook(env, payload):
         return
     if any(CAPTURE.DESIGN_RUN.search(d.replace(os.sep, "/") + "/") for d in (project, cwd) if d):
         return
+    if payload.get("hook_event_name") == "Stop":
+        return stop(env, conversation, payload, cwd, project)
     before = current(env, pid).get("conversation")
     CAPTURE.write_json(session_path(env, pid), {
         "conversation": conversation, "transcript": text("transcript_path"), "cwd": cwd, "at": now()})
@@ -562,6 +699,8 @@ def main(argv, env):
             payload = json.loads(sys.stdin.read() or "{}")
             if isinstance(payload, dict):
                 hook(env, payload)
+        elif argv[:1] == ["report"] and len(argv) == 2:
+            report(env, json.loads(argv[1]))
     except Exception:  # a hook never blocks work and has nobody to tell
         pass
     return 0
