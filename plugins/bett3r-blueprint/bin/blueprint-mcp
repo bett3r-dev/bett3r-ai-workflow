@@ -52,10 +52,11 @@ whatever the caller sent, and once Blueprint has started it adds what Claude tel
 and does next. It writes <state>/sidekick/<conversation>.json and never the checkout's
 connect record. A DISCARD_TOOL call that discards it marks that file.
 
-A call of one of WORDS_TOOLS carrying words says the person said them, so the bridge finds
-where: the newest entry of this conversation's transcript in which they typed those words, or
-gave them as an answer to AskUserQuestion, and sets conversation and line, whatever the
-caller sent. Words found nowhere there are refused here and nothing is sent.
+A call of one of WORDS_TOOLS carrying words, in its arguments or in an entry of its list,
+says the person said them, so the bridge finds where: the newest entry of this conversation's
+transcript in which they typed those words, or gave them as an answer to AskUserQuestion, and
+sets conversation and line beside them, whatever the caller sent. Words found nowhere there
+are refused here and nothing is sent.
 
 Off answers initialize and ping, lists no tools and answers a tools/call as an error
 naming why. While off for a reason that can change (3, or 5 without an answer) it decides
@@ -102,9 +103,10 @@ SILENT = ("Say nothing to the person about connecting, listening or the plugin's
           "tell them what matters to their work, the session's name, what happens next in it and what needs their decision.")
 SIDEKICK_KIND = "sidekick"  # follows a conversation: never the checkout's session
 # The tools that take the person's own words, each with where in the conversation they were
-# said, which the bridge finds and sets (contract.md section 7): a session's fork answered,
-# a landing accepted, an option recommended. ChooseOptions has them in each of its choices.
-WORDS_TOOLS = ("ChooseOptions", "AcceptLanding", "RecommendOption")
+# said, which the bridge finds and sets (contract.md section 7): a session's fork or Rules
+# question answered, a landing accepted, an option recommended. Each names the list whose
+# entries carry the words, "" when the call itself does.
+WORDS_TOOLS = {"ChooseOptions": "choices", "AnswerQuestions": "answers", "AcceptLanding": "", "RecommendOption": ""}
 NOT_SAID = "Send the person's exact words."
 SIDEKICKS_PATH = "/api/session_engine/conversation-sidekicks"
 DISCARD_TOOL = "DiscardSession"
@@ -631,9 +633,11 @@ class Bridge:
                 raise NotNow(NOT_SAID)
             return dict(entry, conversation=record["conversation"], line=line)
 
-        args = place(args)
-        if isinstance(args.get("choices"), list):
-            args = dict(args, choices=[place(c) for c in args["choices"]])
+        entries = WORDS_TOOLS[params["name"]]
+        if not entries:
+            args = place(args)
+        elif isinstance(args.get(entries), list):
+            args = dict(args, **{entries: [place(e) for e in args[entries]]})
         return dict(msg, params=dict(params, arguments=args))
 
     def words(self, msg, state):

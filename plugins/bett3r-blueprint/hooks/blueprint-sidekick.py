@@ -100,8 +100,8 @@ LANDED = ("Blueprint compared \"{name}\" (session {session}) with what the code 
 LANDED_TOOLS = ("Tools: {p}AcceptLanding (id, lines, words) when they keep the code; {p}ChooseOptions with their words to change "
                 "one or answer an open one; {p}StrikeForks with deferred: true to leave one for later.")
 OPEN_STILL = "Blueprint: the \"{name}\" session still has {n} open question{s} (session {session}). Mention it once; LandingList shows them."
-# AnswerQuestions takes a person's question from the person alone, not from a laptop.
-PERSONS_RULE = " A rule for the person is recorded only by them, on the session's Rules view in Blueprint: tell them so when you ask it."
+# Added when a block has a rule only the person answers: Claude asks and relays their words.
+PERSONS_RULE = " For a rule for the person, ask them, then send AnswerQuestions their exact words (session, answers of key, option, words)."
 
 
 def script(name):

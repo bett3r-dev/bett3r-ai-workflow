@@ -459,7 +459,10 @@ check("the skill: any option on a fork for Claude, silent with because, else the
 check("the skill: the person's fork is asked, one an answer, at its end, and sent in their exact words, which the plugin places",
       all(w in forks_part for w in ("never answer it yourself", "at most one such question per answer, at its end", "go on without waiting", "`words`, their exact words",
           "copied, never rephrased", "Silence is not agreement")), forks_part)
-check("the skill: a rules question is AnswerQuestions', the person's only theirs to record", all(w in forks_part for w in ("`AnswerQuestions`", "stored as assumed", "Rules view in Blueprint")), forks_part)
+check("the skill: a rules question is AnswerQuestions', the person's asked and sent in their words; nothing says any more that only they can record it",
+      all(w in forks_part for w in ("`AnswerQuestions`", "stored as assumed", "it is recorded as theirs")) and "Rules view" not in part, forks_part)
+check("the skill gives MarkAnswersShown's forks and AcceptLanding's lines as the lists of objects they are",
+      '`[{ "fork": "T1" }]`' in forks_part and '`[{ "line": "F1" }]`' in forks_part and "Send `lines` empty (`[]`) only when they accept the whole list" in forks_part, forks_part)
 check("the instructions say to read the landing list before a landing", "Before you push to the default branch, merge or open a pull request, read its LandingList and tell the person each line; it holds nothing back" in told, told)
 landing_part = part[part.find("### Its landing"):]
 check("the skill: the list is read before a landing, said line by line, nothing when empty, and holds nothing back",
@@ -586,7 +589,7 @@ FIRST_BATCH = framed("Price alerts", S,
     "rule Q2 for the person: A paused trader's alert",
     "  a: accept it",
     "  b: refuse it",
-    more=" A rule for the person is recorded only by them, on the session's Rules view in Blueprint: tell them so when you ask it.")
+    more=" For a rule for the person, ask them, then send AnswerQuestions their exact words (session, answers of key, option, words).")
 check("a round's end prints the batch, byte for byte the contract's: the open forks and rules, each whose it is, and no answered one",
       marked(listed.text()) == FIRST_BATCH, listed.text())
 text = listed.text()
@@ -827,8 +830,22 @@ check("a place the caller sent is replaced, and a choice with no words is as sen
       choice("only on weekdays", conversation="c-words", line="u11"), {"fork": "F2", "option": "b", "seen": 5, "because": "settled above"}]}], json.dumps(got))
 got = choose(43, choice("only on weekdays"), choice("nobody said this", fork="F2"))
 check("one choice whose words were not said refuses the whole call", got == (["Send the person's exact words."], True, []), json.dumps(got))
-got = choose(44, tool="AcceptLanding", lines=["l1"], words="keep the old export")
-check("AcceptLanding's words are placed the same way", got[2] == [{"id": "s-1", "lines": ["l1"], "words": "keep the old export", "conversation": "c-words", "line": "u10"}], json.dumps(got))
+got = choose(44, tool="AcceptLanding", lines=[{"line": "F1"}], words="keep the old export")
+check("AcceptLanding's words are placed the same way", got[2] == [{"id": "s-1", "lines": [{"line": "F1"}], "words": "keep the old export", "conversation": "c-words", "line": "u10"}], json.dumps(got))
+def answers(ident, *entries):
+    since = len(reqs)
+    got = bridge(kim, call(ident, "AnswerQuestions", session="s-1", answers=list(entries))).get(ident)
+    return texts(got), error(got), called("AnswerQuestions", since)
+ASSUMED = {"key": "Q1", "option": "a", "moot": False}
+HERS = {"key": "Q2", "option": "b", "moot": False, "words": "Not on every crossing", "conversation": "c-made-up", "line": "made-up"}
+got = answers(47, ASSUMED, HERS)
+check("a Rules answer's words are placed in its own entry, whatever place the caller sent, and one with no words is as sent",
+      got == (["called AnswerQuestions"], False, [{"session": "s-1", "answers": [ASSUMED, dict(HERS, conversation="c-words", line="u1")]}]), json.dumps(got))
+got = answers(48, dict(HERS, words="per account it is"), HERS)
+check("a Rules answer in words the person did not say is refused here, and nothing is sent", got == (["Send the person's exact words."], True, []), json.dumps(got))
+got = choose(49, tool="RecommendOption", fork="F1", option="b", why="", words="only on weekdays")
+check("RecommendOption's words are placed the same way", got[2] == [{"id": "s-1", "fork": "F1", "option": "b", "why": "", "words": "only on weekdays",
+      "conversation": "c-words", "line": "u11"}], json.dumps(got))
 got = choose(45, tool="FixDecision", words="nobody said this")
 check("another tool's argument of that name is its own", got == (["called FixDecision"], False, [{"id": "s-1", "words": "nobody said this"}]), json.dumps(got))
 os.unlink(state(kim, "sessions", PID + ".json"))
