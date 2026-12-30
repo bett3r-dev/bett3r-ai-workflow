@@ -41,7 +41,15 @@ it holds $(git rev-parse --git-dir)/blueprint-pv4-listen.pid, one line `<pid> <s
 which the SessionStart hook reads; it removes the file when it ends (SIGTERM, SIGINT,
 SIGHUP or a refusal). A checkout has one listener: where one already holds the session,
 listen prints LISTEN_HELD; where this checkout's listener holds another session (the
-checkout was connected to a new one since), it stops that one and takes its place. disconnect sends DetachLaptop for the record's session and SIGTERMs
+checkout was connected to a new one since), it stops that one and takes its place.
+
+A sidekick session (one a conversation here has, hooks/blueprint-sidekick.py) is listened to
+for its conversation, in no checkout: listen attaches no laptop and answers no ring. On each
+SidekickRoundEndedShown push of the same stream, and after each (re)connect, it reads what
+waits for the conversation (LaptopWaits, RulesQuestions) and prints the forks and rules not
+printed yet, one block a print, and nothing otherwise. It holds
+<state>/sidekick/<conversation>.pid, one listener a conversation, follows a /clear, and ends
+with its Claude Code. disconnect sends DetachLaptop for the record's session and SIGTERMs
 the listener the pid file names.
 
 Refusals print one line starting with their code (CONNECT_NO_SESSION, CONNECT_SEVERAL,
@@ -53,6 +61,8 @@ blueprint-connection.json is never read or written.
 import argparse
 import datetime
 import http.client
+import importlib.machinery
+import importlib.util
 import json
 import os
 import re
@@ -83,6 +93,7 @@ OPEN_RINGS_PATH = "/api/session_engine/open-laptop-rings"
 BOARD_STREAM_PATH = "/live/session_engine/session-boards"
 BOARD = "map"
 RING_PUSH = "LaptopRungShown"
+ROUND_PUSH = "SidekickRoundEndedShown"
 LISTEN_PID = "blueprint-pv4-listen.pid"
 CLIPPED = " (\u2026 see the board)"
 # A repeated answer is refused by OnlyThePresserAnswers (decisions D29): after a retry,
@@ -103,6 +114,7 @@ def seconds(name, default):
 REATTACH_S = seconds("BLUEPRINT_PV4_REATTACH_S", 240.0)  # 4 minutes on a 10-minute lease
 ANSWER_S = seconds("BLUEPRINT_PV4_ANSWER_S", 8.0)  # the ring takes an answer for 10 s less 2
 RECONNECT_S = seconds("BLUEPRINT_PV4_RECONNECT_S", 1.0)  # first wait before a reconnect; doubles to 30 s
+IDLE_S = seconds("BLUEPRINT_PV4_IDLE_S", 30.0)  # how often a listener of a session that is over looks again
 STOP_WAIT_S = 3.0  # disconnect waits this long for a stopped listener to exit before it detaches
 
 
@@ -597,12 +609,22 @@ class Listener:
                     elif field == "data":
                         data.append(value)
 
-    def run(self):
+    def begin(self):
         self.attach()
         threading.Thread(target=self.reattach, daemon=True).start()
         self.say("Listening for Asks on session %s at %s." % (self.session, self.host))
+
+    def ready(self):
+        """Whether to hold the stream now."""
+        return True
+
+    def run(self):
+        self.begin()
         wait = RECONNECT_S
         while True:
+            if not self.ready():
+                time.sleep(IDLE_S)
+                continue
             try:
                 self.follow()
                 wait = RECONNECT_S  # it held, then ended (pv4 closes a stream after 5 minutes)
@@ -621,7 +643,114 @@ def stopped(signum, frame):
     raise Stopped()
 
 
+def stop_on_signals():
+    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(signum, stopped)
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+    except (AttributeError, ValueError):
+        pass
+
+
+def sidekick_module():
+    """hooks/blueprint-sidekick.py as a module: a conversation's sidekick session."""
+    sys.dont_write_bytecode = True
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "hooks", "blueprint-sidekick.py")
+    loader = importlib.machinery.SourceFileLoader("blueprint_sidekick", path)
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("blueprint_sidekick", loader))
+    loader.exec_module(module)
+    return module
+
+
+class SidekickListener(Listener):
+    """Prints what each design round of a sidekick session left for its conversation. A line
+    it prints wakes Claude, so it says nothing else, and a session that is over is waited
+    out, not left: a monitor that ends wakes Claude too."""
+
+    def __init__(self, side, env, conversation, host, token, session):
+        super().__init__(host, token, session, {})
+        self.side, self.env, self.conversation, self.held = side, env, conversation, conversation
+
+    def begin(self):
+        pass
+
+    def here(self):
+        """Whether this Claude Code is in a conversation on the session now: a /clear or a
+        fork puts it in another one that continues it, a /resume in one that may not. The
+        pid file is held for that conversation, and for none while there is none."""
+        now = self.side.current(self.env, self.env.get("CLAUDE_PID")).get("conversation") or self.conversation
+        record = self.side.read_sidekick(self.env, now)
+        on = record.get("sessionId") == self.session and not record.get("discarded")
+        if on and now != self.held:
+            self.side.hold(self.env, now, os.getpid(), self.session)
+            self.conversation = self.held = now
+        if not on and self.held:
+            self.side.release(self.env, lambda pid: pid == os.getpid())
+            self.held = ""
+        return on
+
+    def ready(self):
+        claude = self.env.get("CLAUDE_PID") or ""
+        if claude.isdigit() and not self.side.alive(int(claude)):
+            raise Stopped()
+        return self.here()
+
+    def catch_up(self):
+        """What waits and was not printed; an unread one is an OSError, so the stream is
+        opened again and it is read then."""
+        if not self.ready():
+            return
+        waits, rules = self.side.waiting(self.host, self.token, self.session, time.monotonic() + 2 * TIMEOUT, TIMEOUT)
+        try:
+            while self.side.show(self.env, self.conversation, self.session, waits, rules, sys.stdout):
+                pass
+        except self.side.CAPTURE.Busy:
+            raise OSError("the conversation's record is held")
+
+    def on_push(self, event, data):
+        if event != ROUND_PUSH:
+            return
+        try:
+            on = json.loads(data)["data"]["session_id"]
+        except (ValueError, TypeError, KeyError):
+            return
+        if on == self.session:
+            self.catch_up()
+
+
+def listen_sidekick(args, side, conversation):
+    env = dict(os.environ)
+    held = side.listening(env, conversation)
+    if held and side.listening(env, conversation, args.session):
+        raise Refused("LISTEN_HELD: a listener (pid %d) already follows this conversation's session" % held)
+    if held:  # on the conversation's session before this one
+        try:
+            os.kill(held, signal.SIGTERM)
+        except OSError:
+            pass
+        deadline = time.monotonic() + STOP_WAIT_S
+        while side.alive(held) and time.monotonic() < deadline:
+            time.sleep(0.05)
+    host = origin_of(args.host) if args.host else side.read_sidekick(env, conversation).get("host") or ""
+    token = side.CAPTURE.token_of(env, host) if host else ""
+    if not token:
+        raise Refused("CONNECT_NOT_SIGNED_IN: this laptop is not signed in to %s; run `blueprint-pv4 login --host %s`" % (host, host))
+    stop_on_signals()
+    try:
+        side.hold(env, conversation, os.getpid(), args.session)
+        SidekickListener(side, env, conversation, host, token, args.session).run()
+    except Stopped:
+        return 0
+    finally:
+        side.release(env, lambda pid: pid == os.getpid())
+    return 0
+
+
 def cmd_listen(args):
+    side = sidekick_module()
+    conversation = side.followed(dict(os.environ), args.session)
+    if conversation:
+        return listen_sidekick(args, side, conversation)
     git_dir = git("rev-parse", "--absolute-git-dir")
     if not git_dir:
         raise Refused("CONNECT_NO_ORIGIN: this directory is not a git checkout")
@@ -641,12 +770,7 @@ def cmd_listen(args):
     _, record = read_record()
     host, token = signed_in_host(args.host or (record or {}).get("host"))
     pid_path = os.path.join(git_dir, LISTEN_PID)
-    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        signal.signal(signum, stopped)
-    try:
-        sys.stdout.reconfigure(encoding="utf-8")
-    except (AttributeError, ValueError):
-        pass
+    stop_on_signals()
     try:
         with open(pid_path, "w", encoding="utf-8") as f:
             f.write("%d %s\n" % (os.getpid(), args.session))

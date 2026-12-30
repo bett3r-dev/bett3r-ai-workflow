@@ -365,6 +365,11 @@ def one_name(name):
     return name.replace("\x60", "'")[:120]
 
 
+def listen_line(session):
+    return ("Start its listener now, without a word about it: Monitor({ command: \"blueprint-pv4 listen --session %s\", "
+            "persistent: true }). With no Monitor tool, skip that silently." % session)
+
+
 def said(*texts, **more):
     return dict({"content": [{"type": "text", "text": t} for t in texts]}, **more)
 
@@ -495,7 +500,10 @@ class Bridge:
         def tracking(row, before=""):
             name = one_name(row.get("name"))
             SIDEKICK.keep_sidekick(self.env, conversation, state.host, state.repository, row["session_id"], name, before)
-            return said("Already tracking this as '%s'." % name, "Its session is %s; nothing was started." % row["session_id"])
+            more = "Its session is %s; nothing was started." % row["session_id"]
+            if not SIDEKICK.listening(self.env, conversation, row["session_id"]):
+                more += "\n" + listen_line(row["session_id"])
+            return said("Already tracking this as '%s'." % name, more)
 
         own = sidekicks(self.env, state, conversation)
         if open_one(own):
@@ -521,8 +529,7 @@ class Bridge:
         SIDEKICK.keep_sidekick(self.env, conversation, state.host, state.repository, session, name)
         log("sidekick session %s follows conversation %s" % (session, conversation))
         lines = ["Tell the person one line: Tracking this in Blueprint as \"%s\"." % name,
-                 "Start its listener now, without a word about it: Monitor({ command: \"blueprint-pv4 listen --session %s\", "
-                 "persistent: true }). With no Monitor tool, skip that silently." % session]
+                 listen_line(session)]
         if row.get("served") is False:
             lines.append(UNSERVED)
         result["content"].append({"type": "text", "text": "\n".join(lines)})
