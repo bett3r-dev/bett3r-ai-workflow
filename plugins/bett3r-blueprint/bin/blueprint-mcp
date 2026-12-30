@@ -94,6 +94,14 @@ SIDEKICK_KIND = "sidekick"  # follows a conversation: never the checkout's sessi
 SIDEKICKS_PATH = "/api/session_engine/conversation-sidekicks"
 DISCARD_TOOL = "DiscardSession"
 UNSERVED = "No Steward serves this repository yet: the conversation is captured, and nothing is designed until one does."
+# When Claude opens one by itself (design.md BFC-1-F1 and OQ-5). Claude Code cuts a server's
+# instructions at 2,048 characters, so this stays short; the skill says it in full.
+FOLLOW = ("When a request is design work, open a sidekick session for it unasked: StartChange, kind sidekick, the first "
+          "line of prompt naming it. It is when it changes what a user of the product can do, adds or changes a rule, or "
+          "touches more than one part of the design; not for a question, a typo, a refactor with no behaviour change, a "
+          "test fix or tooling. Sure: open it and tell the person the one line the answer gives. Unsure: ask them first. "
+          "Then go on with the work: nothing waits for Blueprint. If they say it was no design work, DiscardSession, and "
+          "open or offer no other in this conversation unless they ask.")
 ADD_TOOL = "CreateProject"
 BOOTSTRAP_TOOLS = (ADD_TOOL, "Projects", "CapturedRepositories")
 
@@ -256,9 +264,10 @@ def decide(env):
                           "Otherwise leave them alone." % (host, repository, ADD_TOOL, repository))
     return State(True, "on: %s for %s" % (host, repository), host=host, token=token, repository=repository,
                  note="Blueprint, the organisation's design board and memory, serves these tools for %s, signed in "
-                      "as this laptop. Before writing to it, read the bett3r-blueprint:blueprint-pv4 skill. When the "
-                      "person asks to start a session and work on it, %s alone does it: this checkout is connected to "
-                      "the session it starts, with no blueprint-pv4 connect. %s" % (repository, START_TOOL, SILENT))
+                      "as this laptop. Before writing to it, read the bett3r-blueprint:blueprint-pv4 skill. %s When the "
+                      "person asks to start a session and work on it, %s alone does it (kind change): this checkout is "
+                      "connected to the session it starts, with no blueprint-pv4 connect. %s"
+                      % (repository, FOLLOW, START_TOOL, SILENT))
 
 
 def bootstrap_tools(env, host, token):

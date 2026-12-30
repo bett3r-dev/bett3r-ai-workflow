@@ -369,6 +369,27 @@ check("a change session is as before: no conversation in the call, and the check
       len(called("StartChange", at)) == 1 and "conversation" not in called("StartChange", at)[0] and (load(RECORD) or {}).get("sessionId") == called("StartChange", at)[0].get("id"),
       json.dumps(called("StartChange", at)))
 
+# ---- when Claude opens one: the instructions and the skill --------------------------------
+
+told = bridge(hal).get(0, {}).get("result", {}).get("instructions", "")
+skill = open(os.path.join(plugin, "skills", "blueprint-pv4", "SKILL.md"), encoding="utf-8").read()
+part = skill[skill.find("## A sidekick session"):skill.find("## The pull request check")]
+NOT = ("a question", "a typo", "a refactor with no behaviour change", "a test fix", "tooling")
+IS = ("changes what a user of the product can do", "adds or changes a rule", "touches more than one part of the design")
+for what, text in (("the server's instructions", told), ("the skill", part)):
+    check("%s name what is design work, what is not, and the kind to start" % what,
+          "sidekick" in text and "StartChange" in text and all(w in text for w in IS + NOT), text[:1500])
+check("the instructions: unasked when sure, with the one line; ask when unsure; nothing waits; discarded once, not offered again",
+      all(w in told for w in ("open a sidekick session for it unasked", "Sure: open it and tell the person the one line", "Unsure: ask them first",
+                              "nothing waits for Blueprint", "DiscardSession", "open or offer no other in this conversation unless they ask")), told)
+check("the skill: the same, and the capture goes on after a discard",
+      all(w in part for w in ("**Sure it is**", "**Unsure**: ask them in one line", "Nothing waits for Blueprint", "`DiscardSession` with its id",
+                              "The conversation is still captured", "do not ask about one again, unless they ask")), part[:3000])
+check("neither says any more that every start waits for the person's ask; a session Blueprint leads still does",
+      "so call it only on the person's ask" not in skill and "with these two kinds only on the person's ask" in skill
+      and "When the person asks to start a session and work on it, StartChange alone does it (kind change)" in told, told)
+check("the instructions fit Claude Code's 2,048 characters, with room for a long repository name", len(told) - len(REPO) + 120 <= 2048, "%d characters" % len(told))
+
 # ---- end of cases ------------------------------------------------------------------------
 
 for name, ok, detail in results:
