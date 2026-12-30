@@ -40,6 +40,16 @@ one text to the answer telling Claude to start the listener without a word to th
 Nobody runs blueprint-pv4 connect or is told to. A refused start, a backlog, record or
 absorb start, and a directory that is no checkout are forwarded as they are.
 
+A START_TOOL call of kind sidekick opens a session that follows this conversation, not this
+checkout, and the bridge keys it (contract.md of blueprint-pv4's
+docs/prs/2026-12-30-blueprint-follows-claude-code, sections 1 and 7): it takes the
+conversation from the file hooks/blueprint-sidekick.py writes for this Claude Code, asks
+ConversationSidekicks for it and then for each conversation it follows, and answers with the
+open session when there is one. Else it sets conversation, id and repository itself,
+whatever the caller sent, and once Blueprint has started it adds what Claude tells the person
+and does next. It writes <state>/sidekick/<conversation>.json and never the checkout's
+connect record. A DISCARD_TOOL call that discards it marks that file.
+
 Off answers initialize and ping, lists no tools and answers a tools/call as an error
 naming why. While off for a reason that can change (3, or 5 without an answer) it decides
 again every BLUEPRINT_MCP_RECHECK_S seconds (30), and when that turns on it sends
@@ -80,22 +90,28 @@ WORK_KINDS = ("", "change")  # a backlog, record or absorb session is not what t
 RECORD = "blueprint-pv4-connection.json"  # bin/blueprint-pv4 RECORD
 SILENT = ("Say nothing to the person about connecting, listening or the plugin's commands unless one of them fails: "
           "tell them what matters to their work, the session's name, what happens next in it and what needs their decision.")
+SIDEKICK_KIND = "sidekick"  # follows a conversation: never the checkout's session
+SIDEKICKS_PATH = "/api/session_engine/conversation-sidekicks"
+DISCARD_TOOL = "DiscardSession"
+UNSERVED = "No Steward serves this repository yet: the conversation is captured, and nothing is designed until one does."
 ADD_TOOL = "CreateProject"
 BOOTSTRAP_TOOLS = (ADD_TOOL, "Projects", "CapturedRepositories")
 
 
-def _capture():
-    """hooks/blueprint-capture.py as a module: its target, token_of, origin and
-    repository_of are the bridge's, so the tools come from where the capture sends."""
+def _sidekick():
+    """hooks/blueprint-sidekick.py as a module: the conversation's files and the session's id."""
     sys.dont_write_bytecode = True
-    path = os.path.join(HERE, "..", "hooks", "blueprint-capture.py")
-    loader = importlib.machinery.SourceFileLoader("blueprint_capture", path)
-    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("blueprint_capture", loader))
+    path = os.path.join(HERE, "..", "hooks", "blueprint-sidekick.py")
+    loader = importlib.machinery.SourceFileLoader("blueprint_sidekick", path)
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("blueprint_sidekick", loader))
     loader.exec_module(module)
     return module
 
 
-CAPTURE = _capture()
+SIDEKICK = _sidekick()
+# hooks/blueprint-capture.py: its target, token_of, origin and repository_of are the
+# bridge's, so the tools come from where the capture sends.
+CAPTURE = SIDEKICK.CAPTURE
 
 
 def seconds(env, name, default):
@@ -297,6 +313,53 @@ def connected(env, state, session):
             "that silently. %s" % (session, session, SILENT))
 
 
+# ---- a sidekick session --------------------------------------------------------------
+
+class NotNow(Exception):
+    """A sidekick start that cannot go on; its message says why, for Claude."""
+
+
+def this_conversation(env):
+    """{conversation, transcript, ...} of the Claude Code this server belongs to: its
+    parent, else CLAUDE_PID where something stands between them. The parent comes first:
+    Claude Code gives a server no CLAUDE_PID of its own, so one here may be inherited from
+    the session whose shell started this Claude Code."""
+    record = SIDEKICK.current(env, os.getppid()) or SIDEKICK.current(env, env.get("CLAUDE_PID"))
+    if not record:
+        raise NotNow("No sidekick session was started: the plugin has not recorded which conversation this is. "
+                     "Its hooks do at session start and at each prompt; try again after the person's next prompt.")
+    return record
+
+
+def sidekicks(env, state, conversation):
+    """ConversationSidekicks' rows of the conversation in this repository."""
+    query = urllib.parse.urlencode({"repository": state.repository, "conversation": conversation})
+    try:
+        status, raw = get(state.host + SIDEKICKS_PATH + "?" + query, state.token, seconds(env, "BLUEPRINT_MCP_CHECK_S", CHECK_S))
+        rows = json.loads(raw or b"null") if status == 200 else None
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        raise NotNow("No sidekick session was started: Blueprint at %s did not answer (%s). Go on with the work and "
+                     "try once more later." % (state.host, getattr(e, "reason", e)))
+    if not isinstance(rows, list):
+        raise NotNow("No sidekick session was started: Blueprint at %s answered %d to whether this conversation has one. "
+                     "Go on with the work." % (state.host, status))
+    return [r for r in rows if isinstance(r, dict) and isinstance(r.get("session_id"), str)]
+
+
+def open_one(rows):
+    return next((r for r in rows if r.get("state") == "open"), None)
+
+
+def one_name(name):
+    """A session's name inside a line Claude reads: one line, no backtick, cut."""
+    name = " ".join("".join(" " if ord(c) < 32 or 127 <= ord(c) < 160 or c in "\u2028\u2029" else c for c in str(name or "")).split())
+    return name.replace("\x60", "'")[:120]
+
+
+def said(*texts, **more):
+    return dict({"content": [{"type": "text", "text": t} for t in texts]}, **more)
+
+
 # ---- the bridge -------------------------------------------------------------------
 
 class Bridge:
@@ -305,6 +368,7 @@ class Bridge:
         self.lock = threading.Lock()
         self.state = None
         self.checking = False
+        self.starting = threading.Lock()  # one sidekick start at a time: two calls are one session
 
     def write(self, obj):
         line = json.dumps(obj, separators=(",", ":"))
@@ -382,6 +446,8 @@ class Bridge:
         """A tools/call of START_TOOL: a working session it starts is this checkout's."""
         params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
         args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+        if args.get("kind") == SIDEKICK_KIND:
+            return self.sidekick(msg, state, params, args)
         if (args.get("kind") or "") not in WORK_KINDS:
             return self.write(self.forward(msg, state))
         session = args["id"] if isinstance(args.get("id"), str) and args["id"] else str(uuid.uuid4())
@@ -395,6 +461,73 @@ class Bridge:
                 note = ""
             if note:
                 result["content"].append({"type": "text", "text": note})
+        self.write(answer)
+
+    def sidekick(self, msg, state, params, args):
+        """A START_TOOL call of kind sidekick: the conversation's open session, or a new one."""
+        try:
+            with self.starting:
+                result = self.follow(msg, state, params, args)
+        except NotNow as e:
+            log(str(e))
+            result = said(str(e), isError=True)
+        except Exception as e:  # an unanswered call would hang the session's turn
+            log("could not start a sidekick session (%s: %s)" % (type(e).__name__, e))
+            result = said("The plugin could not finish starting the sidekick session (%s). Go on with the work."
+                          % type(e).__name__, isError=True)
+        self.write(dict(result, id=msg.get("id")) if "jsonrpc" in result
+                   else {"jsonrpc": "2.0", "id": msg.get("id"), "result": result})
+
+    def follow(self, msg, state, params, args):
+        """The result of that call, or the tenant's own answer when it did not start one."""
+        record = this_conversation(self.env)
+        conversation = record["conversation"]
+
+        def tracking(row, before=""):
+            name = one_name(row.get("name"))
+            SIDEKICK.keep_sidekick(self.env, conversation, state.host, state.repository, row["session_id"], name, before)
+            return said("Already tracking this as '%s'." % name, "Its session is %s; nothing was started." % row["session_id"])
+
+        own = sidekicks(self.env, state, conversation)
+        if open_one(own):
+            return tracking(open_one(own))
+        for before in SIDEKICK.ancestors(self.env, record):
+            row = open_one(sidekicks(self.env, state, before))
+            if row:
+                return tracking(row, before)
+        session = SIDEKICK.session_id(state.repository, conversation, len(own) + 1)
+        args = dict(args, conversation=conversation, id=session, repository=state.repository)
+        answer = self.forward(dict(msg, params=dict(params, arguments=args)), state)
+        result = answer.get("result")
+        started = isinstance(result, dict) and not result.get("isError") and isinstance(result.get("content"), list)
+        try:
+            row = open_one(sidekicks(self.env, state, conversation)) or {}
+        except NotNow as e:  # started or not is the answer's to say
+            log(str(e))
+            row = {}
+        if not started:  # another start of this conversation came first, or Blueprint refused
+            return tracking(row) if row else answer
+        prompt = args.get("prompt") if isinstance(args.get("prompt"), str) else ""
+        name = one_name(row.get("name") or next((l for l in prompt.splitlines() if l.strip()), ""))
+        SIDEKICK.keep_sidekick(self.env, conversation, state.host, state.repository, session, name)
+        log("sidekick session %s follows conversation %s" % (session, conversation))
+        lines = ["Tell the person one line: Tracking this in Blueprint as \"%s\"." % name,
+                 "Start its listener now, without a word about it: Monitor({ command: \"blueprint-pv4 listen --session %s\", "
+                 "persistent: true }). With no Monitor tool, skip that silently." % session]
+        if row.get("served") is False:
+            lines.append(UNSERVED)
+        result["content"].append({"type": "text", "text": "\n".join(lines)})
+        return answer
+
+    def discard(self, msg, state):
+        """A DISCARD_TOOL call: once Blueprint has discarded it, the conversation's record says so."""
+        answer = self.forward(msg, state)
+        result, args = answer.get("result"), msg["params"].get("arguments")
+        if isinstance(result, dict) and not result.get("isError") and isinstance(args, dict):
+            try:
+                SIDEKICK.discard_sidekick(self.env, this_conversation(self.env)["conversation"], args.get("id"))
+            except Exception as e:  # it is discarded: a bug here must not hide that
+                log("could not mark the sidekick session discarded (%s)" % e)
         self.write(answer)
 
     def bootstrap(self, msg, state):
@@ -428,6 +561,8 @@ class Bridge:
             return self.bootstrap(msg, state)
         if state.on and method == "tools/call" and isinstance(msg.get("params"), dict) and msg["params"].get("name") == START_TOOL:
             return self.start(msg, state)
+        if state.on and method == "tools/call" and isinstance(msg.get("params"), dict) and msg["params"].get("name") == DISCARD_TOOL:
+            return self.discard(msg, state)
         if state.on and method in ("tools/list", "tools/call"):
             return self.write(self.forward(msg, state))
         if method == "tools/list":

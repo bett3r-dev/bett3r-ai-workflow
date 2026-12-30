@@ -5,9 +5,19 @@ and prints one PASS or FAIL line per case.
 
 The contract is blueprint-pv4's docs/prs/2026-12-30-blueprint-follows-claude-code/contract.md.
 The hook runs as hooks.json declares it, the plugin root substituted, under HOOK_SH, this
-process standing in for Claude Code (its pid is CLAUDE_PID). Every conversation is made up.
+process standing in for Claude Code (its pid is CLAUDE_PID). The MCP bridge runs as
+.mcp.json declares it, this process its parent, against a stub host on an ephemeral port
+that keeps sidekick sessions by the contract's rules. Every conversation is made up.
 """
-import json, os, stat, subprocess, sys
+import hashlib, json, os, stat, subprocess, sys, threading, uuid
+from urllib.parse import urlsplit, parse_qs
+from http.server import BaseHTTPRequestHandler, HTTPServer
+try:
+    from http.server import ThreadingHTTPServer
+except ImportError:
+    from socketserver import ThreadingMixIn
+    class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
+        daemon_threads = True
 
 plugin, work, hook_sh = sys.argv[1], sys.argv[2], sys.argv[3]
 os.makedirs(work, exist_ok=True)
@@ -131,6 +141,233 @@ for what, body in (("a payload that is not JSON", "{"), ("a payload with no sess
     r = subprocess.run([hook_sh, HOOK], input=body, capture_output=True, text=True, env=environ(eve, shop, {"CLAUDE_PID": PID}), timeout=30)
     check("%s: exit 0, nothing printed, nothing written" % what,
           (r.returncode, r.stdout, r.stderr) == (0, "", "") and not os.path.exists(state(eve, "sessions")), r.stderr)
+
+# ---- the bridge: StartChange of kind sidekick --------------------------------------------
+
+TOKEN = "pv4s_sidekicktoken0123"
+store = {}  # conversation: its ConversationSidekicks rows, oldest first
+reqs, lock = [], threading.Lock()
+how = {}    # served: what the read says; sidekicks: a status other than 200; race: another start wins
+
+def expected_id(conversation, n):
+    """Section 1's id, written out here on its own: pv4's dispatch.KeyID."""
+    text = "".join("%d:%s;" % (len(v), v) for v in ["ConversationSession", REPO, conversation] + ([str(n)] if n > 1 else []))
+    return str(uuid.UUID(bytes=hashlib.sha1(bytes.fromhex("8f3c5e0a6b2d4f719a14c27e05d8934b") + text.encode()).digest()[:16], version=5))
+
+def row_of(conversation, name, state="open", n=1, session=None):
+    return {"session_id": session or expected_id(conversation, n), "name": name, "state": state, "n": n, "stage": "map",
+            "served": how.get("served", True), "held_until": None, "open_forks": 0}
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+    def reply(self, status, obj):
+        body = json.dumps(obj).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_GET(self):
+        u = urlsplit(self.path)
+        q = {k: v[0] for k, v in parse_qs(u.query).items()}
+        with lock:
+            reqs.append({"path": u.path, "query": q})
+            if self.headers.get("Authorization") != "Bearer " + TOKEN:
+                return self.reply(401, {})
+            if u.path == "/api/conversations/captured-repositories":
+                return self.reply(200, [{"repository": q.get("repository")}] if q.get("repository") == REPO else [])
+            if u.path == "/api/session_engine/conversation-sidekicks":
+                if how.get("sidekicks"):
+                    return self.reply(how["sidekicks"], {"message": "made-up failure"})
+                return self.reply(200, store.get(q.get("conversation"), []) if q.get("repository") == REPO else [])
+        self.reply(404, {})
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))) or b"{}")
+        params = body.get("params") or {}
+        args = params.get("arguments") or {}
+        with lock:
+            reqs.append({"path": self.path, "tool": params.get("name"), "args": args})
+            text, refused = "called %s" % params.get("name"), False
+            if params.get("name") == "StartChange" and args.get("kind") == "sidekick":
+                rows = store.setdefault(args.get("conversation"), [])
+                if how.pop("race", None):
+                    rows.append(row_of(args["conversation"], "The other start"))
+                if any(r["state"] == "open" for r in rows):
+                    text, refused = "AConversationHasOneOpenSidekick", True
+                elif args.get("id") != expected_id(args.get("conversation"), len(rows) + 1):
+                    text, refused = "ASidekickNamesItsConversation", True
+                elif args.get("prompt") == "refuse":
+                    text, refused = "a made-up refusal", True
+                else:
+                    rows.append(row_of(args["conversation"], args["prompt"].split("\n")[0], n=len(rows) + 1))
+            if params.get("name") == "DiscardSession":
+                for rows in store.values():
+                    for r in rows:
+                        if r["session_id"] == args.get("id"):
+                            r["state"] = "discarded"
+        self.reply(200, {"jsonrpc": "2.0", "id": body.get("id"), "result": {"content": [{"type": "text", "text": text}], "isError": refused}})
+
+server = ThreadingHTTPServer(("127.0.0.1", 0), H)
+server.daemon_threads = True
+threading.Thread(target=server.serve_forever, daemon=True).start()
+HOST = "http://127.0.0.1:%d" % server.server_address[1]
+BRIDGE = os.path.join(plugin, "bin", "blueprint-mcp")
+INIT = {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}
+
+def signed_in(name):
+    h = home(name)
+    put(os.path.join(h, ".config", "blueprint-pv4", "credentials.json"), {"hosts": {HOST: {"token": TOKEN}}})
+    return h
+
+def bridge(h, *msgs, extra=None, command=None):
+    """The answers by id: the bridge sent initialize, then msgs together."""
+    p = subprocess.Popen(command or [sys.executable, BRIDGE], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, text=True, cwd=shop, env=environ(h, shop, extra))
+    out, _ = p.communicate("".join(json.dumps(m) + "\n" for m in (INIT,) + msgs), timeout=60)
+    return {m.get("id"): m for m in map(json.loads, out.splitlines())}
+
+def call(ident, tool, **args):
+    return {"jsonrpc": "2.0", "id": ident, "method": "tools/call", "params": {"name": tool, "arguments": args}}
+
+def start(ident, prompt, **args):
+    return call(ident, "StartChange", **dict({"kind": "sidekick", "prompt": prompt, "send_anyway": False}, **args))
+
+def texts(answer):
+    return [c.get("text") for c in (answer or {}).get("result", {}).get("content", [])]
+
+def error(answer):
+    return (answer or {}).get("result", {}).get("isError") is True
+
+def called(tool, since=0):
+    with lock:
+        return [r["args"] for r in reqs[since:] if r.get("tool") == tool]
+
+def in_conversation(h, conversation, *follows):
+    """This process, the bridge's Claude Code, is in conversation, whose transcript follows those."""
+    path = os.path.join(work, "projects", conversation + ".jsonl")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        for before in follows:
+            f.write(json.dumps({"type": "derived-from", "sessions": [{"id": before, "via": "clear"}]}) + "\n")
+        f.write(json.dumps({"type": "user", "uuid": "u-" + conversation, "sessionId": conversation, "timestamp": "2026-12-30T10:00:00Z"}) + "\n")
+    hook(h, "UserPromptSubmit", conversation, transcript_path=path)
+
+CONV = "11111111-2222-3333-4444-555555555555"
+FIRST, SECOND = "259fc492-48ea-5f4d-a4ac-0879f1c70ee0", "177ccc18-d113-5fee-bfbc-f40faae17272"
+fay = signed_in("bridge")
+in_conversation(fay, CONV)
+got = bridge(fay, start(1, "Price alerts\nTell me when a price crosses a line", id="mine", conversation="theirs", repository="github.com/evil/x"))
+sent = called("StartChange")
+check("a sidekick start is keyed by the bridge, whatever the caller sent: the contract's first id, this conversation, this repository; the rest is the caller's",
+      sent == [{"kind": "sidekick", "prompt": "Price alerts\nTell me when a price crosses a line", "send_anyway": False,
+                "id": FIRST, "conversation": CONV, "repository": REPO}], json.dumps(sent))
+said = texts(got.get(1))
+check("the answer is Blueprint's own, then the one line for the person and the listener on that session, with nothing about a Steward where one serves the repository",
+      len(said) == 2 and said[0] == "called StartChange" and said[1].split("\n")[0] == 'Tell the person one line: Tracking this in Blueprint as "Price alerts".'
+      and 'Monitor({ command: "blueprint-pv4 listen --session %s", persistent: true })' % FIRST in said[1]
+      and len(said[1].split("\n")) == 2 and not error(got.get(1)), json.dumps(got.get(1)))
+side = state(fay, "sidekick", CONV + ".json")
+kept = load(side) or {}
+check("the conversation's record is written, owner-only, in the contract's shape",
+      mode(side) == 0o600 and kept.pop("connectedAt", None) and kept == {"host": HOST, "repository": REPO, "sessionId": FIRST,
+      "name": "Price alerts", "printed": {}, "rules": [], "touching": [], "commit": "", "discarded": False}, json.dumps(kept))
+RECORD = os.path.join(shop, ".git", "blueprint-pv4-connection.json")
+check("and the checkout's connect record is not", not os.path.exists(RECORD))
+
+put(side, dict(kept, connectedAt="then", printed={"F1": 3}))
+at = len(reqs)
+got = bridge(fay, start(2, "Price alerts, again"))
+check("a second start from the same conversation starts nothing and names the open session",
+      called("StartChange", at) == [] and texts(got.get(2))[0] == "Already tracking this as 'Price alerts'." and FIRST in texts(got.get(2))[1]
+      and not error(got.get(2)), json.dumps(got.get(2)))
+check("and keeps what was already printed for it", (load(side) or {}).get("printed") == {"F1": 3} and load(side).get("connectedAt") == "then", json.dumps(load(side)))
+
+in_conversation(fay, "c-cleared", CONV)
+in_conversation(fay, "c-cleared-twice", "c-cleared")
+at = len(reqs)
+got = bridge(fay, start(3, "Alerts by mail too"))
+check("after a /clear, and another, the conversation continues the open session of the one it follows",
+      called("StartChange", at) == [] and texts(got.get(3))[0] == "Already tracking this as 'Price alerts'.", json.dumps(got.get(3)))
+carried = load(state(fay, "sidekick", "c-cleared-twice.json")) or {}
+check("and its own record is on that session", carried.get("sessionId") == FIRST and carried.get("name") == "Price alerts", json.dumps(carried))
+
+in_conversation(fay, CONV)
+got = bridge(fay, call(4, "DiscardSession", id=FIRST))
+check("DiscardSession is forwarded, and the conversation's record says discarded",
+      texts(got.get(4)) == ["called DiscardSession"] and (load(side) or {}).get("discarded") is True, json.dumps(load(side)))
+at = len(reqs)
+got = bridge(fay, start(5, "Export to CSV"))
+check("once the first is discarded or landed, the next start is the conversation's second id, and the record moves to it, nothing printed yet",
+      [a.get("id") for a in called("StartChange", at)] == [SECOND] and (load(side) or {}).get("sessionId") == SECOND
+      and load(side)["printed"] == {} and load(side)["discarded"] is False, json.dumps([called("StartChange", at), load(side)]))
+with lock:
+    store[CONV][1]["state"] = "landed"
+in_conversation(fay, "c-later", CONV)
+at = len(reqs)
+bridge(fay, start(6, "Another thing"))
+check("a conversation that follows one whose sessions have landed starts its own first",
+      [(a.get("id"), a.get("conversation")) for a in called("StartChange", at)] == [(expected_id("c-later", 1), "c-later")], json.dumps(called("StartChange", at)))
+
+in_conversation(fay, "c-twice")
+at = len(reqs)
+got = bridge(fay, start(7, "Two calls"), start(8, "Two calls"))
+firsts = sorted(texts(got.get(i))[0] for i in (7, 8))
+check("two calls at once are one start: the other is told the session is tracked",
+      len(called("StartChange", at)) == 1 and firsts == ["Already tracking this as 'Two calls'.", "called StartChange"], json.dumps(got))
+
+in_conversation(fay, "c-race")
+how["race"] = True
+got = bridge(fay, start(9, "Mine"))
+check("a start another server of this Claude Code won is answered with the open session, not with the refusal",
+      texts(got.get(9))[0] == "Already tracking this as 'The other start'." and not error(got.get(9)), json.dumps(got.get(9)))
+
+in_conversation(fay, "c-unserved")
+how["served"] = False
+got = bridge(fay, start(10, 'Bad `name` \x1b[31m\nmore'))
+how.clear()
+lines = texts(got.get(10))[1].split("\n")
+check("where no Steward serves the repository the answer says so in the contract's words",
+      lines[2:] == ["No Steward serves this repository yet: the conversation is captured, and nothing is designed until one does."], json.dumps(lines))
+check("the session's name stays one plain line", lines[0] == "Tell the person one line: Tracking this in Blueprint as \"Bad 'name' [31m\".", json.dumps(lines[0]))
+
+in_conversation(fay, "c-refused")
+got = bridge(fay, start(11, "refuse"))
+check("a start Blueprint refuses is its refusal alone, and no record is written",
+      texts(got.get(11)) == ["a made-up refusal"] and error(got.get(11)) and not os.path.exists(state(fay, "sidekick", "c-refused.json")), json.dumps(got.get(11)))
+at = len(reqs)
+how["sidekicks"] = 500
+got = bridge(fay, start(12, "Blind"))
+how.clear()
+check("when Blueprint cannot say whether the conversation has a session, nothing is started and Claude is told to go on",
+      called("StartChange", at) == [] and error(got.get(12)) and "answered 500" in texts(got.get(12))[0] and "Go on with the work" in texts(got.get(12))[0], json.dumps(got.get(12)))
+
+gil = signed_in("unknown")
+at = len(reqs)
+got = bridge(gil, start(13, "Who am I"))
+check("with no conversation recorded the start is refused here, saying why, and nothing is asked",
+      error(got.get(13)) and "has not recorded which conversation this is" in texts(got.get(13))[0]
+      and [r for r in reqs[at:] if "conversation-sidekicks" in r["path"] or r.get("tool")] == [], json.dumps(got.get(13)))
+
+outer = subprocess.Popen(["sleep", "60"])
+hal = signed_in("nested")
+in_conversation(hal, "c-inner")
+put(state(hal, "sessions", "%d.json" % outer.pid), {"conversation": "c-outer", "transcript": "", "cwd": shop, "at": ""})
+at = len(reqs)
+bridge(hal, start(14, "Inner"), extra={"CLAUDE_PID": str(outer.pid)})
+outer.kill(); outer.wait()
+check("in a Claude Code started from another one's shell, the session follows the inner conversation, not the CLAUDE_PID it inherited",
+      [a.get("conversation") for a in called("StartChange", at)] == ["c-inner"], json.dumps(called("StartChange", at)))
+in_conversation(hal, "c-wrapped")
+at = len(reqs)
+bridge(hal, start(15, "Wrapped"), extra={"CLAUDE_PID": PID}, command=["sh", "-c", '"$0" "$1"; exit $?', sys.executable, BRIDGE])
+check("with a process between them CLAUDE_PID names it", [a.get("conversation") for a in called("StartChange", at)] == ["c-wrapped"], json.dumps(called("StartChange", at)))
+
+at = len(reqs)
+bridge(hal, start(16, "A led session", kind="change"))
+check("a change session is as before: no conversation in the call, and the checkout's connect record written",
+      len(called("StartChange", at)) == 1 and "conversation" not in called("StartChange", at)[0] and (load(RECORD) or {}).get("sessionId") == called("StartChange", at)[0].get("id"),
+      json.dumps(called("StartChange", at)))
 
 # ---- end of cases ------------------------------------------------------------------------
 
