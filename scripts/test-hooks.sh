@@ -4679,9 +4679,9 @@ after = by_id(r.read(2))
 r.close()
 printed.extend(r.out + [r.err])
 init = first.get(0, {}).get("result", {}).get("instructions", "")
-check("signed in, a repository Blueprint does not have yet: only the tools that add it are listed, and the instructions name CreateProject, the repository and that it waits for the person's ask",
+check("signed in, a repository Blueprint does not have yet: only the tools that say what it is are listed, and the instructions name CreateProject, the repository and that it waits for design work",
       names(first.get(1, {})) == ["Projects", "CreateProject"] and "CreateProject" in init
-      and "github.com/ana/fresh" in init and "Only when the person asks" in init, json.dumps(first)[:600])
+      and "github.com/ana/fresh" in init and "The first time a request is design work, and never before, ask the person once" in init, json.dumps(first)[:600])
 check("before it is added, a call of any other tool is an error naming CreateProject and never reaches Blueprint",
       kept.get(2, {}).get("result", {}).get("isError") is True and "CreateProject" in kept[2]["result"]["content"][0]["text"]
       and called_before == [], json.dumps([kept, called_before])[:500])

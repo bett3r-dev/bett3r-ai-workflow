@@ -1302,6 +1302,69 @@ check("a sidekick's listener prints nothing while the folder is off, and what wa
       quiet == "" and until(lambda: "While it is off" in listed.text()), quiet + listed.text())
 listed.stop()
 
+# ---- a folder Blueprint does not know -----------------------------------------------------------------
+
+ASK = "Blueprint does not know this folder. Create a project, attach it to an existing one, or do not use Blueprint here?"
+ASK_ATTACH = "Blueprint does not know this folder. Attach it to an existing project, or do not use Blueprint here?"
+rob = signed_in("unknown-folder")
+in_conversation(rob, "c-unknown")
+strange = repo("strange", "git@github.com:Rob/Thing.git")
+OFFER[:] = ["StartChange", "Projects", "CreateProject", "CapturedRepositories"]
+b = Live(rob, strange)
+check("an admin in a repository Blueprint does not know is served CreateProject and Projects alone, and Claude the question with all three choices",
+      sorted(b.tools()) == ["CreateProject", "Projects"] and '"%s"' % ASK in b.told
+      and "CreateProject with repository github.com/rob/thing, then run blueprint-pv4 attach github.com/rob/thing" in b.told
+      and "run blueprint-pv4 attach <its repository>" in b.told and "run blueprint-pv4 off" in b.told and "tell the person to commit it" in b.told, b.told)
+check("the question waits for design work, is asked once, and holds nothing up; it fits Claude Code's 2,048 characters, a long repository name twice included",
+      all(w in b.told for w in IS + NOT + ("and never before, ask the person once", "Go on with the work meanwhile", "do not ask again")) and len(b.told) + 300 <= 2048, "%d characters" % len(b.told))
+at = len(reqs)
+got = b.ask(start(60, "Too early"))
+check("any other call is refused here with the choices, and reaches nobody", error(got) and all(w in texts(got)[0] for w in ("CreateProject", "attach", "off")) and called("StartChange", at) == [], json.dumps(got))
+b.ask(call(61, "Projects"))
+quiet = b.changes()
+pv4(strange, "attach", REPO)
+follows = until(lambda: b.changes() == 1, 10) and "StartChange" in b.tools()
+got = b.ask(start(62, "Price alerts"))
+check("attached, the running session gets every tool, and the session it opens is the project's",
+      quiet == 0 and follows and called("StartChange", at)[0]["repository"] == REPO and not error(got), json.dumps(got))
+b.close()
+
+OFFER[:] = ["StartChange", "Projects"]
+strange2 = repo("strange-member", "git@github.com:Rob/Other.git")
+b = Live(rob, strange2)
+check("a member who may create no project is served Projects alone, and asked without the first choice",
+      b.tools() == ["Projects"] and '"%s"' % ASK_ATTACH in b.told and "CreateProject" not in b.told and "Create" not in b.told, b.told)
+got = b.ask(call(63, "CreateProject", repository="github.com/rob/other"))
+check("nor told of it by a refusal", error(got) and "a new project" not in texts(got)[0], json.dumps(got))
+pv4(strange2, "off")
+check("not used here: the tools go", until(lambda: b.changes() == 1, 10) and b.tools() == [], json.dumps(b.got[-2:]))
+b.close()
+
+OFFER[:] = ["StartChange", "Projects", "CreateProject"]
+lonely = os.path.join(work, "lonely")
+subprocess.run(["git", "init", "-q", lonely], check=True)
+on_disk = repo("on-disk", os.path.join(work, "far.git"))
+for what, folder in (("no remote", lonely), ("a remote that is a folder on this disk", on_disk)):
+    at = len(reqs)
+    b = Live(rob, folder)
+    check("with %s the first choice is left out for an admin too" % what, b.tools() == ["Projects"] and '"%s"' % ASK_ATTACH in b.told and "CreateProject" not in b.told, b.told)
+    if folder == lonely:
+        pv4(folder, "attach", REPO)
+        check("and attached, it is served as the project", until(lambda: b.changes() == 1, 10) and b.tools() == OFFER, json.dumps(b.got[-2:]))
+    b.close()
+at = len(reqs)
+quiet = []
+for h, folder in ((home("nobody"), lonely), (rob, bare)):
+    subprocess.run(["rm", "-f", os.path.join(folder, CONFIG)])
+    b = Live(h, folder)
+    quiet += [b.tools(), b.told]
+    b.close()
+check("signed in nowhere with no remote, and in a folder that is no checkout: no tools, no question, nothing asked", quiet == [[], ""] * 2 and len(reqs) == at, json.dumps(quiet))
+skill_folder = skill[skill.find("**A folder Blueprint does not know**"):skill.find("**A request that is design work**")]
+check("the skill has the question, both forms, when to ask it and what each answer runs",
+      all(w in skill_folder for w in (ASK, ASK_ATTACH, "never at the first prompt", "\x60CreateProject\x60", "\x60blueprint-pv4 attach <repository>\x60", "\x60blueprint-pv4 off\x60",
+          "commit", "Ask once")), skill_folder)
+
 # ---- end of cases ------------------------------------------------------------------------
 
 for name, ok, detail in results:
