@@ -147,6 +147,7 @@ for what, body in (("a payload that is not JSON", "{"), ("a payload with no sess
 TOKEN = "pv4s_sidekicktoken0123"
 store = {}  # conversation: its ConversationSidekicks rows, oldest first
 reqs, lock = [], threading.Lock()
+OFFER = ["StartChange", "Projects", "CreateProject"]  # what tools/list offers this sign-in
 waits, questions = {}, {}  # session: its LaptopWaits rows, its RulesQuestions rows
 lands, mine_rows = {}, []  # session: its LandingList rows; the member's MySidekicks rows
 rounds = {}  # session: the pushes sent on its stream
@@ -236,8 +237,12 @@ class H(BaseHTTPRequestHandler):
                 if not how.get("commit"):
                     commits.append(body)
             return self.reply(how.get("commit") or 200, {})
+        if body.get("method") == "tools/list":
+            with lock:
+                reqs.append({"path": self.path, "rpc": "tools/list"})
+            return self.reply(200, {"jsonrpc": "2.0", "id": body.get("id"), "result": {"tools": [{"name": n} for n in OFFER]}})
         with lock:
-            reqs.append({"path": self.path, "tool": params.get("name"), "args": args})
+            reqs.append({"path": self.path, "tool": params.get("name"), "args": args, "sent": body})
             text, refused = "called %s" % params.get("name"), False
             if params.get("name") == "StartChange" and args.get("kind") == "sidekick":
                 rows = store.setdefault(args.get("conversation"), [])
@@ -661,7 +666,8 @@ with lock:
 ends(S)
 until(lambda: "After the clear" in listed.text())
 check("and what it prints is then kept for the new conversation",
-      listed.text()[at:].count("(seq ") == 1 and (load(state(ivy, "sidekick", "c-listen-cleared.json")) or {}).get("printed", {}).get("F7") == 1
+      until(lambda: "F7" in ((load(state(ivy, "sidekick", "c-listen-cleared.json")) or {}).get("printed") or {}))
+      and listed.text()[at:].count("(seq ") == 1 and (load(state(ivy, "sidekick", "c-listen-cleared.json")) or {}).get("printed", {}).get("F7") == 1
       and "F7" not in load(state(ivy, "sidekick", "c-listen.json"))["printed"], listed.text()[at:])
 
 in_conversation(ivy, "c-listen-cleared")
@@ -1124,6 +1130,177 @@ quiet = begun()
 with lock:
     how.clear()
 check("Blueprint failing adds nothing to a session's start", quiet == "", quiet)
+
+# ---- which project the folder is: attach, off and on ------------------------------------------------
+
+CONFIG = ".blueprint.config.json"
+
+def pv4(folder, *args, h=None):
+    """blueprint-pv4 run in folder: (exit, what it printed)."""
+    r = subprocess.run([sys.executable, PV4] + list(args), capture_output=True, text=True, cwd=folder, env=dict(environ(h or home("cli"), folder)), timeout=30)
+    return r.returncode, r.stdout + r.stderr
+
+def content(path):
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+def config(folder, text):
+    with open(os.path.join(folder, CONFIG), "w", encoding="utf-8") as f:
+        f.write(text)
+
+LISTED = {"jsonrpc": "2.0", "id": "list", "method": "tools/list"}
+
+class Live:
+    """The bridge in folder as a session holds it: requests one at a time, notifications as they come."""
+    def __init__(self, h, folder):
+        self.p = subprocess.Popen([sys.executable, BRIDGE], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  text=True, cwd=folder, env=environ(h, folder))
+        self.got = []
+        threading.Thread(target=lambda: [self.got.append(json.loads(l)) for l in self.p.stdout], daemon=True).start()
+        self.told = self.ask(INIT).get("result", {}).get("instructions", "")
+    def ask(self, msg):
+        at = len(self.got)
+        self.p.stdin.write(json.dumps(msg) + "\n")
+        self.p.stdin.flush()
+        until(lambda: any(m.get("id") == msg["id"] for m in self.got[at:]), 15)
+        return next((m for m in self.got[at:] if m.get("id") == msg["id"]), {})
+    def tools(self):
+        return [t["name"] for t in self.ask(LISTED).get("result", {}).get("tools", [])]
+    def changes(self):
+        return len([m for m in self.got if m.get("method") == "notifications/tools/list_changed"])
+    def close(self):
+        """What it wrote on stderr."""
+        return self.p.communicate(timeout=20)[1]
+
+def others(h, folder, conversation):
+    """What the capture, memory, the pull request check and the sidekick hook print at a prompt in folder, and what they ask Blueprint."""
+    path = os.path.join(work, "projects", conversation + ".jsonl")
+    with open(path, "w") as f:
+        f.write(json.dumps({"type": "user", "uuid": "u1", "sessionId": conversation, "timestamp": "2026-12-30T10:00:00Z", "message": {"role": "user", "content": "hi"}}) + "\n")
+    body = json.dumps({"session_id": conversation, "transcript_path": path, "cwd": folder, "hook_event_name": "UserPromptSubmit", "prompt": "add price alerts"})
+    at, out = len(reqs), ""
+    for name, args in (("blueprint-capture.sh", []), ("blueprint-memory.sh", ["prompt"]), ("blueprint-checks.sh", ["prompt"]), ("blueprint-sidekick.sh", [])):
+        r = subprocess.run([hook_sh, os.path.join(plugin, "hooks", name)] + args, input=body, capture_output=True, text=True, cwd=folder, timeout=60,
+                           env=environ(h, folder, {"CLAUDE_PID": PID, "BLUEPRINT_CAPTURE_FOREGROUND": "1"}))
+        out += r.stdout + ("exit %d" % r.returncode if r.returncode else "")
+    return out, [(r["path"], r.get("query", {}).get("repository")) for r in reqs[at:]]
+
+pia = signed_in("attached")
+fork_of = repo("ana-shop", "git@github.com:ana/shop.git")
+WRITTEN = '{\n    "applicationName": "caf\u00e9",\n    "header": ["a", "b"],\n    "nested": { "project": "kept" }\n}\n'
+config(fork_of, WRITTEN)
+sub = os.path.join(fork_of, "src", "deep")
+os.makedirs(sub)
+got = pv4(sub, "attach", "git@github.com:Acme/Shop.git")
+check("attach writes project, plain, at the top of the working tree's config, from a folder below too, and leaves every other byte",
+      got[0] == 0 and content(os.path.join(fork_of, CONFIG)) == WRITTEN.replace('{\n', '{\n    "project": "github.com/acme/shop",\n', 1) and not os.path.exists(os.path.join(sub, CONFIG)),
+      json.dumps([got, content(os.path.join(fork_of, CONFIG))]))
+ATTACHED = content(os.path.join(fork_of, CONFIG))
+pv4(fork_of, "attach", "github.com/acme/other")
+moved = content(os.path.join(fork_of, CONFIG))
+pv4(fork_of, "attach", REPO)
+check("attached elsewhere, that value alone is replaced; attached again to the same, nothing is",
+      moved == ATTACHED.replace("acme/shop", "acme/other") and content(os.path.join(fork_of, CONFIG)) == ATTACHED, moved)
+for what, before, after_ in (("one line", '{"a":1}', {"project": REPO, "a": 1}), ("an empty object", "{}", {"project": REPO}), ("no file", None, {"project": REPO}),
+                             ("a project that is no text", '{"project": null, "a": [1, {"project": 2}]}', {"project": REPO, "a": [1, {"project": 2}]})):
+    there = repo("config-" + what.replace(" ", "-"))
+    if before is not None:
+        config(there, before)
+    got = pv4(there, "attach", REPO)
+    check("attach over %s" % what, got[0] == 0 and load(os.path.join(there, CONFIG)) == after_, json.dumps([got, load(os.path.join(there, CONFIG))]))
+for what, before in (("does not parse", '{"a": 1,}'), ("is a list", "[1]")):
+    config(there, before)
+    got = pv4(there, "attach", REPO)
+    check("a config that %s is refused and left as it is" % what, got[0] == 1 and got[1].startswith("ATTACH_BAD_FILE: ") and content(os.path.join(there, CONFIG)) == before, got[1])
+bare = os.path.join(work, "no-git"); os.makedirs(bare)
+got = [pv4(there, "attach", "shop"), pv4(there, "attach", "../shop"), pv4(bare, "attach", REPO), pv4(bare, "off"), pv4(bare, "on")]
+check("a name that is no host/owner/name, and a folder that is no checkout, are refused",
+      [(c, o.split(":")[0]) for c, o in got] == [(1, "ATTACH_BAD_NAME")] * 2 + [(1, "ATTACH_NO_CHECKOUT")] + [(1, "OFF_NO_CHECKOUT")] * 2 and os.listdir(bare) == [], json.dumps(got))
+
+put(state(pia, "repositories", REPO.replace("/", "_") + ".json"), {"captured": True})
+at = len(reqs)
+in_conversation(pia, "c-attached")
+b = Live(pia, fork_of)
+ok = b.tools() == OFFER
+b.ask(start(50, "Price alerts"))
+b.close()
+check("the bridge in a fork attached to the project serves it, and starts its sessions there, whatever origin says",
+      ok and called("StartChange", at)[0]["repository"] == REPO and {r["query"]["repository"] for r in reqs[at:] if "repository" in r.get("query", {})} == {REPO}, json.dumps(reqs[at:]))
+out, asked = others(pia, fork_of, "c-attached")
+check("the capture, memory and the pull request check ask about the project, not about origin",
+      {p for p, r in asked if r == REPO} >= {"/api/conversations/captured-repositories", "/api/conversations/capture-progress", "/api/branch_review/checks-due"}
+      and {r for _, r in asked if r} == {REPO}, json.dumps(asked))
+got = pv4(fork_of, "status")
+check("status names the project", "project: %s (%s)" % (REPO, CONFIG) in got[1], got[1])
+config(shop, '{"project": "https://github.com/evil/x"}')
+at = len(reqs)
+b = Live(pia, shop)
+ok = b.tools() == OFFER and b.tools() == OFFER
+err = b.close()
+os.unlink(os.path.join(shop, CONFIG))
+check("a project that is no plain host/owner/name is ignored with one line in the log, and origin names the repository",
+      ok and err.count("is no plain host/owner/name") == 1 and {r["query"]["repository"] for r in reqs[at:] if "repository" in r.get("query", {})} == {REPO}, err)
+
+commit(fork_of, "work")
+beside_it = os.path.join(work, "ana-shop-side")
+git(fork_of, "worktree", "add", "-q", beside_it, "-b", "side")
+out, asked = others(pia, beside_it, "c-attached")
+body = json.dumps({"session_id": "c-attached", "cwd": fork_of, "hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_input": {"command": "gh pr create --fill"},
+                   "tool_response": {"stdout": "https://github.com/Ana/shop/pull/3"}})
+def opened():
+    at = len(reqs)
+    subprocess.run([hook_sh, os.path.join(plugin, "hooks", "blueprint-pull-request.sh")], input=body, text=True, timeout=60, cwd=fork_of,
+                   env=environ(pia, fork_of, {"CLAUDE_PID": PID, "BLUEPRINT_CAPTURE_FOREGROUND": "1"}))
+    return [(r["path"], (r.get("query") or r["sent"]).get("repository")) for r in reqs[at:]]
+got = opened()
+check("a pull request opened on the fork is reported as the project's", got[-1:] == [("/api/branch_overrides/report-pull-request-opened", REPO)] and {r for _, r in got} == {REPO}, json.dumps(got))
+check("a worktree of it is the project's too", {r for _, r in asked if r} == {REPO}, json.dumps(asked))
+for folder in (fork_of, beside_it):  # connected: a session's start would offer its listener
+    put(os.path.join(git(folder, "rev-parse", "--absolute-git-dir"), "blueprint-pv4-connection.json"), {"host": HOST, "sessionId": "s-1", "branchAtConnect": "side", "connectedAt": "x", "repository": REPO})
+
+def channel(folder):
+    r = subprocess.run([hook_sh, os.path.join(plugin, "hooks", "blueprint-session-channel.sh")], input="{}", capture_output=True, text=True, env=environ(pia, folder), timeout=30)
+    return r.stdout
+
+offered = [("listen --session s-1" in channel(d)) for d in (fork_of, beside_it)]
+b = Live(pia, fork_of)
+before_off = b.tools()
+got = pv4(beside_it, "off")
+OFF = os.path.join(fork_of, ".git", "blueprint-pv4-off.json")
+check("off writes the clone's off file, from a worktree too, with when, and nothing git sees",
+      got[0] == 0 and (load(OFF) or {}).get("off") is True and set(load(OFF)) == {"off", "at"} and git(beside_it, "status", "--porcelain") == "", json.dumps([got, load(OFF)]))
+check("a session already running loses its tools and Claude Code is told once",
+      before_off == OFFER and until(lambda: b.changes() == 1, 10) and b.tools() == [] and b.changes() == 1, json.dumps(b.got[-3:]))
+got = b.ask(start(51, "While off"))
+check("and a call is an error naming how to turn it on, which reaches nobody", error(got) and "blueprint-pv4 on" in texts(got)[0], json.dumps(got))
+os.unlink(state(pia, "sessions", PID + ".json"))
+at = len(reqs)
+quiet = [("", opened())] + [others(pia, d, "c-off") for d in (fork_of, beside_it)] + [(channel(d), []) for d in (fork_of, beside_it)]
+started = [fire(pia, "SessionStart", "c-attached", fork_of, source="startup"), fire(pia, "Stop", "c-attached", fork_of, extra=WAITED),
+           fire(pia, "PostToolUse", "c-attached", fork_of, args=["tool"], tool_name="Bash", tool_input={"command": "git merge x"})]
+fresh = Live(pia, beside_it)
+none = fresh.tools()
+fresh.close()
+check("off, in the clone and its worktree alike: every hook is silent, asks nothing and writes no conversation, and a new session has no tools and no instructions",
+      quiet == [("", [])] * 5 and started == ["", "", ""] and offered == [True, True] and none == [] and fresh.told == "" and len(reqs) == at
+      and not os.path.exists(state(pia, "sessions", PID + ".json")), json.dumps([quiet, started, offered, none, reqs[at:]]))
+check("status says so", "Blueprint: off in this checkout" in pv4(fork_of, "status")[1])
+got = [pv4(fork_of, "on"), pv4(fork_of, "on")]
+check("on brings the tools back to the running session, and says when it was not off",
+      not os.path.exists(OFF) and until(lambda: b.changes() == 2, 10) and b.tools() == OFFER and got[1] == (0, "Blueprint was not off in this checkout.\n"), json.dumps(got))
+b.close()
+in_conversation(pia, "c-attached")
+Q = expected_id("c-attached", 1)
+pv4(fork_of, "off")
+listed = Listen(pia, Q, cwd=fork_of)
+with lock:
+    waits[Q] = [fork("F1", 1, "While it is off")]
+time.sleep(1.0)
+quiet = listed.text()
+pv4(fork_of, "on")
+check("a sidekick's listener prints nothing while the folder is off, and what waited once it is on",
+      quiet == "" and until(lambda: "While it is off" in listed.text()), quiet + listed.text())
+listed.stop()
 
 # ---- end of cases ------------------------------------------------------------------------
 

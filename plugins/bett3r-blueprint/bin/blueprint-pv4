@@ -11,6 +11,8 @@
                                        attach this laptop to the session and answer its rings
   blueprint-pv4 status                 the record's host and session, the sign-in, the attachment
   blueprint-pv4 disconnect             detach, stop this checkout's listener, remove the record
+  blueprint-pv4 attach <repository>    this folder is that Blueprint project's, for the whole team
+  blueprint-pv4 off | on               do not use Blueprint in this checkout, for you alone; use it again
 
 login is RFC 8628 against pv4's device sign-in (POST /device/code, then polls POST
 /device/token, pv4 web/device.go); the pv4s_ token is kept owner-only (0600) in
@@ -52,9 +54,17 @@ printed yet, one block a print, and nothing otherwise. It holds
 with its Claude Code. disconnect sends DetachLaptop for the record's session and SIGTERMs
 the listener the pid file names.
 
+Which project a folder is of (project_of), for the bridge, the capture, memory, the pull
+request check and connect alike: the `project` of the working tree's .blueprint.config.json,
+a plain host/owner/name, else its origin remote. attach writes that key and leaves the rest
+of the file as it was. off writes $(git rev-parse --git-common-dir)/blueprint-pv4-off.json,
+which every worktree of the clone shares and nobody commits: while it is there the bridge
+serves no tools and the hooks do nothing (turned_off). on removes it.
+
 Refusals print one line starting with their code (CONNECT_NO_SESSION, CONNECT_SEVERAL,
 CONNECT_NOT_SIGNED_IN, CONNECT_NO_ORIGIN, CONNECT_HOST_REQUIRED, LISTEN_HELD,
-LISTEN_FAILED) and exit 1; a usage error exits 2. The TS /blueprint command's
+LISTEN_FAILED, ATTACH_NO_CHECKOUT, ATTACH_BAD_NAME, ATTACH_BAD_FILE, OFF_NO_CHECKOUT) and
+exit 1; a usage error exits 2. The TS /blueprint command's
 blueprint-connection.json is never read or written.
 """
 
@@ -225,6 +235,101 @@ def repository_of(remote):
     return r.rstrip("/")
 
 
+# ---- which project a folder is of --------------------------------------------
+
+CONFIG = ".blueprint.config.json"
+OFF = "blueprint-pv4-off.json"
+# A plain host/owner/name, as steward-pv4's lib/project.mjs takes one.
+PROJECT = re.compile(r"[a-z0-9][a-z0-9._-]*(?:/[a-z0-9_][a-z0-9._-]*){2}")
+_ignored = set()
+
+
+def git_at(folder, *args):
+    try:
+        out = subprocess.run(["git", "-C", folder or "."] + list(args), capture_output=True, text=True, check=False, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return out.stdout.strip() if out.returncode == 0 else ""
+
+
+def origin(folder):
+    """The clone's origin remote URL, or ""."""
+    return git_at(folder, "remote", "get-url", "origin")
+
+
+def tree(folder):
+    """(the clone's common git dir, the root of the working tree) folder is in, or ("", "")."""
+    common, _, top = git_at(folder, "rev-parse", "--git-common-dir", "--show-toplevel").partition("\n")
+    return (os.path.join(folder or ".", common), top) if common and top else ("", "")
+
+
+def plain_project(name):
+    return isinstance(name, str) and bool(PROJECT.fullmatch(name)) and repository_of(name) == name
+
+
+def ignored(line):
+    """Says once a process that a project was not taken."""
+    if line not in _ignored:
+        _ignored.add(line)
+        sys.stderr.write("blueprint-pv4: %s\n" % line)
+
+
+def declared(top):
+    """The project the working tree at top names in its .blueprint.config.json, or ""; one
+    that is no plain host/owner/name is ignored, with one line on stderr."""
+    path = os.path.join(top, CONFIG)
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except OSError:
+        return ""
+    except ValueError as e:
+        ignored("%s does not parse, so origin names the repository (%s)" % (path, e))
+        return ""
+    name = data.get("project") if isinstance(data, dict) else None
+    if name is None or plain_project(name):
+        return name or ""
+    ignored("project %s of %s is no plain host/owner/name, so origin names the repository" % (json.dumps(name), path))
+    return ""
+
+
+def project_of(folder):
+    """The repository Blueprint knows folder by: the project its working tree is attached
+    to, else its origin's; "" where neither names one."""
+    top = tree(folder)[1]
+    return (declared(top) if top else "") or repository_of(origin(folder))
+
+
+def turned_off(folder):
+    """Whether the person chose not to use Blueprint in folder's clone."""
+    common = tree(folder)[0]
+    return bool(common) and os.path.exists(os.path.join(common, OFF))
+
+
+def with_project(text, name):
+    """The config file's text with project set to name and the rest as it was written;
+    ValueError when it holds no JSON object."""
+    data = json.loads(text)
+    if not isinstance(data, dict):
+        raise ValueError("it holds no JSON object")
+    if data.get("project") == name:
+        return text
+    want, value = dict(data, project=name), json.dumps(name)
+    if "project" in data:
+        tries = [text[:m.start(1)] + value + text[m.end(1):]
+                 for m in re.finditer(r'"project"\s*:\s*("(?:[^"\\]|\\.)*"|[^\s",{}\[\]]+)', text)]
+    else:
+        first = re.search(r"\{(\s*)", text)
+        tries = [text[:first.end()] + '"project": ' + value + "," + (first.group(1) or " ") + text[first.end():]]
+    for new in tries:
+        try:
+            if json.loads(new) == want:
+                return new
+        except ValueError:
+            pass
+    return json.dumps(want, indent=2, ensure_ascii=False) + "\n"
+
+
 # ---- talking to the host ----------------------------------------------------
 
 def request(method, url, token=None, form=None, body=None, timeout=TIMEOUT):
@@ -320,16 +425,16 @@ def cmd_whoami(args):
 
 
 def checkout():
-    """(git dir, repository, branch) of the current directory; refused without an origin."""
+    """(git dir, repository, branch) of the current directory; refused where nothing names
+    the repository."""
     git_dir = git("rev-parse", "--absolute-git-dir")
-    remote = git("config", "--get", "remote.origin.url") if git_dir else ""
-    repository = repository_of(remote) if remote else ""
+    repository = project_of(".") if git_dir else ""
     if not repository:
         raise Refused("CONNECT_NO_ORIGIN: this directory is not a git checkout with an origin remote")
     if repository[0] in "/~." or "/" not in repository:
         # Blueprint's RepositoryProblem: a folder, or no host/owner/name, names
         # no repository it can reach, so no hub card can be on it.
-        raise Refused("CONNECT_NO_ORIGIN: origin %s is not a git URL Blueprint can reach" % remote)
+        raise Refused("CONNECT_NO_ORIGIN: origin %s is not a git URL Blueprint can reach" % origin("."))
     return git_dir, repository, git("symbolic-ref", "--short", "-q", "HEAD")
 
 
@@ -393,6 +498,11 @@ def cmd_status(args):
         print("host: %s" % record.get("host"))
         print("session: %s (branch at connect %s, %s, connected %s)" % (
             record.get("sessionId"), record.get("branchAtConnect"), record.get("repository"), record.get("connectedAt")))
+    top = tree(".")[1]
+    if top and declared(top):
+        print("project: %s (%s)" % (declared(top), CONFIG))
+    if turned_off("."):
+        print("Blueprint: off in this checkout and its worktrees (`blueprint-pv4 on` turns it on)")
     hosts = load_credentials()["hosts"]
     host = record.get("host") if record else None
     if host:
@@ -441,6 +551,61 @@ def cmd_disconnect(args):
         print("This checkout was not connected.")
         return 0
     print("Disconnected this checkout from session %s." % session)
+    return 0
+
+
+def cmd_attach(args):
+    top = tree(".")[1]
+    if not top:
+        raise Refused("ATTACH_NO_CHECKOUT: this directory is not a git checkout")
+    name = repository_of(args.repository)
+    if not plain_project(name):
+        raise Refused("ATTACH_BAD_NAME: %r names no repository as host/owner/name, such as github.com/acme/shop" % args.repository)
+    path = os.path.join(top, CONFIG)
+    try:
+        with open(path, encoding="utf-8", newline="") as f:
+            text = f.read()
+    except FileNotFoundError:
+        text = "{}"
+    except (OSError, ValueError) as e:
+        raise Refused("ATTACH_BAD_FILE: %s could not be read (%s); it was left as it is" % (path, e))
+    try:
+        new = with_project(text, name)
+    except ValueError as e:
+        raise Refused("ATTACH_BAD_FILE: %s is not a JSON object (%s); it was left as it is" % (path, e))
+    if new != text:
+        try:
+            with open(path, "w", encoding="utf-8", newline="") as f:
+                f.write(new)
+        except OSError as e:
+            raise Refused("ATTACH_BAD_FILE: %s could not be written (%s)" % (path, e))
+    print("This folder is %s in Blueprint: %s names it. Commit that file, so your team has it too." % (name, CONFIG))
+    if turned_off("."):
+        print("Blueprint is off in this checkout; `blueprint-pv4 on` turns it on.")
+    return 0
+
+
+def cmd_off(args):
+    common = tree(".")[0]
+    if not common:
+        raise Refused("OFF_NO_CHECKOUT: this directory is not a git checkout")
+    with open(os.path.join(common, OFF), "w", encoding="utf-8") as f:
+        json.dump({"off": True, "at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")}, f)
+        f.write("\n")
+    print("Blueprint is off in this checkout and its worktrees, for you alone; `blueprint-pv4 on` turns it on.")
+    return 0
+
+
+def cmd_on(args):
+    common = tree(".")[0]
+    if not common:
+        raise Refused("OFF_NO_CHECKOUT: this directory is not a git checkout")
+    try:
+        os.unlink(os.path.join(common, OFF))
+    except FileNotFoundError:
+        print("Blueprint was not off in this checkout.")
+        return 0
+    print("Blueprint is on in this checkout and its worktrees.")
     return 0
 
 
@@ -680,7 +845,8 @@ class SidekickListener(Listener):
         pid file is held for that conversation, and for none while there is none."""
         now = self.side.current(self.env, self.env.get("CLAUDE_PID")).get("conversation") or self.conversation
         record = self.side.read_sidekick(self.env, now)
-        on = record.get("sessionId") == self.session and not record.get("discarded")
+        on = (record.get("sessionId") == self.session and not record.get("discarded")
+              and not turned_off(self.env.get("CLAUDE_PROJECT_DIR") or "."))
         if on and now != self.held:
             self.side.hold(self.env, now, os.getpid(), self.session)
             self.conversation = self.held = now
@@ -816,6 +982,13 @@ def parser():
     s.set_defaults(run=cmd_status)
     s = sub.add_parser("disconnect", help="detach, stop the listener, remove the record")
     s.set_defaults(run=cmd_disconnect)
+    s = sub.add_parser("attach", help="this folder is a Blueprint project's (writes .blueprint.config.json)")
+    s.add_argument("repository", help="the project's repository, host/owner/name")
+    s.set_defaults(run=cmd_attach)
+    s = sub.add_parser("off", help="do not use Blueprint in this checkout, for you alone")
+    s.set_defaults(run=cmd_off)
+    s = sub.add_parser("on", help="use Blueprint in this checkout again")
+    s.set_defaults(run=cmd_on)
     return p
 
 

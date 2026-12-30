@@ -14,8 +14,8 @@ nothing is written.
 How a session is tied (design "How a session is tied to a repository and a branch"):
 
 - Repository (D5): the cwd of its first line, when that folder still exists inside a git
-  work tree, named from its origin by blueprint-pv4's repository_of, as the live capture
-  does; else the session is "folder gone" or "no repository".
+  work tree, named by blueprint-pv4's project_of, as the live capture does; else the
+  session is "folder gone", "no repository" or "turned off".
 - Branch, per line (D6, D7): the line's own gitBranch when it names one; "HEAD" (a
   detached HEAD) and a missing one name none. A session whose lines, its subagents' too,
   name none at all takes the last branch its /clear predecessor named (derived-from, via
@@ -28,7 +28,8 @@ Its state (D11), the first that holds:
   design run              its folder is one of Blueprint's own worktrees (DESIGN_RUN)
   erased                  its saved place says so, or Blueprint does (CaptureProgress)
   folder gone             its first line's folder is no longer there (a ledger too, D5)
-  no repository           that folder is no git work tree, or has no origin
+  no repository           that folder is no git work tree, or has no origin nor project
+  turned off              the person turned Blueprint off there (blueprint-pv4 off)
   captured live           the hook has a saved place of it (<state>/places/; it beats a
                           ledger: --send keeps its places in the ledger)
   held by Blueprint       Blueprint holds lines of it (CaptureProgress), no ledger says
@@ -89,6 +90,7 @@ BACKFILL_LIFETIME_S = 3600.0
 SENDABLE = ("to send", "backfilling")
 NOT_SENT = (("folder gone", "%d session%s in folders that are gone", "%d in folders that are gone"),
             ("no repository", "%d session%s in folders with no repository", "%d in folders with no repository"),
+            ("turned off", "%d session%s in folders where Blueprint is off", "%d in folders where Blueprint is off"),
             ("not the organisation's", "%d session%s not the organisation's", "%d not the organisation's"),
             ("still open", "%d session%s still open", "%d still open"),
             ("design run", "%d design run%s", "%d design run%s"),
@@ -225,8 +227,8 @@ _work_trees = {}
 
 
 def repository_at(folder):
-    """(repository, why not): the folder's origin as Blueprint names it (repository_of), or
-    "" and "folder gone" or "no repository" (D5)."""
+    """(repository, why not): the project the folder is of (project_of), or "" and "folder
+    gone", "no repository" (D5) or "turned off"."""
     if folder in _work_trees:
         return _work_trees[folder]
     if not folder or not os.path.isdir(folder):
@@ -238,9 +240,10 @@ def repository_at(folder):
             inside = out.returncode == 0 and out.stdout.strip() == "true"
         except (OSError, subprocess.SubprocessError):
             inside = False
-        remote = C.origin(folder) if inside else ""
-        repository = C.repository_of(remote) if remote else ""
+        repository = C.project_of(folder) if inside else ""
         got = (repository, "" if repository else "no repository")
+        if repository and C.turned_off(folder):
+            got = ("", "turned off")
     _work_trees[folder] = got
     return got
 

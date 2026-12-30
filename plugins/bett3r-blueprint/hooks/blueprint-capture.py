@@ -10,12 +10,13 @@ the worker at all (blueprint-capture-worker.py).
 
 One capture, in this order, every failure one line and nothing captured:
 
-1. Not in Blueprint's own worktrees (a path holding .blueprint-worktrees/). Then one send of
+1. Not in Blueprint's own worktrees (a path holding .blueprint-worktrees/), nor in a clone
+   where blueprint-pv4 off was run (turned_off). Then one send of
    a conversation at a time (fork CAH-1-F6): <state>/locks/<conversation>.lock, which the
    system releases if the holder dies, waited for within the send's lifetime; every
    request has a total deadline and none runs past the lifetime (LIFETIME_S, REQUEST_S).
-2. The repository is named from the clone's origin remote by blueprint-pv4's repository_of
-   (the rule Blueprint's reponame.Plain and Steward's normalizeRemoteUrl share: no scheme,
+2. The repository is blueprint-pv4's project_of: the project .blueprint.config.json names,
+   else the clone's origin remote by repository_of (the rule Blueprint's reponame.Plain and Steward's normalizeRemoteUrl share: no scheme,
    user, port or .git; scripts/fixtures/plain-repository holds blueprint-pv4's table, byte
    for byte).
 3. Host: BLUEPRINT_HOST_URL, else the /blueprint connect record in the git dir, else the
@@ -165,7 +166,8 @@ class Unprepared(Exception):
 
 
 def _blueprint_pv4():
-    """bin/blueprint-pv4 as a module: its repository_of and signed_in_host are the capture's."""
+    """bin/blueprint-pv4 as a module: its project_of, turned_off and signed_in_host are the
+    capture's."""
     sys.dont_write_bytecode = True
     path = os.path.join(HERE, "..", "bin", "blueprint-pv4")
     loader = importlib.machinery.SourceFileLoader("blueprint_pv4", path)
@@ -175,7 +177,8 @@ def _blueprint_pv4():
 
 
 PV4 = _blueprint_pv4()
-repository_of = PV4.repository_of
+repository_of, project_of, turned_off = PV4.repository_of, PV4.project_of, PV4.turned_off
+TURNED_OFF = "Blueprint is off in this checkout (`blueprint-pv4 on` turns it on)"
 
 
 # ---- where things are -------------------------------------------------------
@@ -355,10 +358,9 @@ def notices(env, project, cwd="", session_id=""):
     <state>/notices/<repository>.json; the caller calls it once the lines are printed
     (blueprint-capture-worker.py's session_start), so a line never printed is said later."""
     nothing = ([], lambda: None)
-    if any(d and DESIGN_RUN.search(d) for d in (project, cwd)):
+    if any(d and DESIGN_RUN.search(d) for d in (project, cwd)) or turned_off(project):
         return nothing
-    remote = origin(project)
-    repository = repository_of(remote) if remote else ""
+    repository = project_of(project)
     record = read_json(repository_path(env, repository)) if repository else {}
     if not record:
         return nothing
@@ -394,8 +396,9 @@ def notices(env, project, cwd="", session_id=""):
 def status_line(env, project, conversation):
     """blueprint-send's status: the repository's record, and each thread of the
     conversation Blueprint stands at a line the transcript does not hold."""
-    remote = origin(project)
-    repository = repository_of(remote) if remote else ""
+    if turned_off(project):
+        return TURNED_OFF
+    repository = project_of(project)
     if not repository:
         return "this clone has no origin remote; nothing of it is captured"
     record = read_json(repository_path(env, repository))
@@ -455,16 +458,6 @@ def git_dir(env, project):
             if not os.path.isabs(gd):
                 gd = os.path.join(project, gd)
     return gd
-
-
-def origin(project):
-    """The clone's origin remote URL, or ""."""
-    try:
-        out = subprocess.run(["git", "-C", project, "remote", "get-url", "origin"], capture_output=True,
-                             text=True, check=False, timeout=TIMEOUT)
-    except (OSError, subprocess.SubprocessError):
-        return ""
-    return out.stdout.strip() if out.returncode == 0 else ""
 
 
 def target(env, project):
@@ -1191,6 +1184,8 @@ def capture(env, project, cwd, transcript, session_id):
     global _deadline, _request_s
     if any(d and DESIGN_RUN.search(d) for d in (project, cwd)):
         return SKIPPED, "a Blueprint design run (.blueprint-worktrees/) is not captured"
+    if turned_off(project):
+        return SKIPPED, TURNED_OFF + "; nothing was sent"
     if not transcript:
         transcript = find_transcript(env, project, session_id)
     if not transcript or not os.path.isfile(transcript):
@@ -1267,8 +1262,7 @@ def send_conversation(env, project, transcript, conversation, report, backfill=N
     """capture() under the conversation's lock: (SENT, FAILED or SKIPPED, one line). With
     backfill (Target's), a past session sent by blueprint-backfill.py: its places are the
     backfill's, and no Blueprint session the checkout is connected to today is named."""
-    remote = origin(project)
-    repository = repository_of(remote) if remote else ""
+    repository = project_of(project)
     report["repository"] = repository
     if not repository:
         return SKIPPED, "this clone has no origin remote; nothing was sent"

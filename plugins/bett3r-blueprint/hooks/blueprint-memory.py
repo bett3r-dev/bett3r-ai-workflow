@@ -300,7 +300,8 @@ def block(repository, rows, prefix):
 def prompt(env, raw):
     """UserPromptSubmit: prints Blueprint's memory for the prompt, or nothing.
     The gates of D16, in order, each silent: the switch, a subagent's or teammate's
-    prompt (agent_id), a Blueprint design worktree, a checkout with no origin, no host or
+    prompt (agent_id), a Blueprint design worktree, a clone where Blueprint is turned off
+    (blueprint-pv4 off), a checkout whose repository nothing names, no host or
     no token, a repository that is not the organisation's (the capture's question, asked
     once a session and kept, D18). The prompt is sent only after the last gate."""
     if off(env):
@@ -314,8 +315,9 @@ def prompt(env, raw):
     if design_run(project):
         return  # a design run has its own memory flow (D24)
     capture = capture_module()
-    remote = capture.origin(project)
-    repository = capture.repository_of(remote) if remote else ""
+    if capture.turned_off(project):
+        return
+    repository = capture.project_of(project)
     host = capture.target(env, project)[0] if repository else ""
     token = capture.token_of(env, host) if host else ""
     if not token:
@@ -382,8 +384,9 @@ def start(env, raw):
     if design_run(project):
         return
     capture = capture or capture_module()
-    remote = capture.origin(project)
-    repository = capture.repository_of(remote) if remote else ""
+    if capture.turned_off(project):
+        return
+    repository = capture.project_of(project)
     host = capture.target(env, project)[0] if repository else ""
     token = capture.token_of(env, host) if host else ""
     if not token or not organisations(env, capture, host, token, session_id, repository):

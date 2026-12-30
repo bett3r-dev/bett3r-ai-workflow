@@ -42,7 +42,8 @@ Blueprint says the work landed; each line once, kept in the record (landing), an
 when it became another kind. At SessionStart one line names each session of the person's in
 this repository that landed with questions open (MySidekicks).
 
-Nothing is written for a subagent or in one of Blueprint's own worktrees. At SessionStart
+Nothing is written for a subagent, in one of Blueprint's own worktrees, or in a clone where
+blueprint-pv4 off was run. At SessionStart
 the files of Claude Codes that are gone are removed.
 """
 
@@ -606,8 +607,7 @@ class Context:
 def still_open(env, project):
     """SessionStart: the person's sessions in this repository that landed with questions
     open. Asks nothing in a repository this machine does not know as the organisation's."""
-    remote = CAPTURE.origin(project)
-    repository = CAPTURE.repository_of(remote) if remote else ""
+    repository = CAPTURE.project_of(project)
     if not repository or not known(env, repository):
         return
     host = CAPTURE.target(env, project)[0]
@@ -705,8 +705,8 @@ def reported(record, sha, pushed):
 def checkout(record, *folders):
     """The first of folders that is a checkout of the session's repository, else ""."""
     for folder in folders:
-        remote = CAPTURE.origin(folder) if folder and not CAPTURE.DESIGN_RUN.search(folder.replace(os.sep, "/") + "/") else ""
-        if remote and CAPTURE.repository_of(remote) == record.get("repository"):
+        elsewhere = not folder or CAPTURE.DESIGN_RUN.search(folder.replace(os.sep, "/") + "/")
+        if not elsewhere and CAPTURE.project_of(folder) == record.get("repository"):
             return folder
     return ""
 
@@ -870,6 +870,8 @@ def hook(env, payload):
     if not conversation or not pid.isdigit():
         return
     if any(CAPTURE.DESIGN_RUN.search(d.replace(os.sep, "/") + "/") for d in (project, cwd) if d):
+        return
+    if CAPTURE.turned_off(project):  # blueprint-pv4 off
         return
     if payload.get("hook_event_name") == "PostToolUse":  # a subagent's push is the conversation's too
         return landing(env, conversation, payload)

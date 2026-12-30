@@ -33,7 +33,7 @@ each cut to one line of at most 240 characters with no backtick, then the answer
 Blueprint's MCP tools. What it printed is kept per session (Session).
 
 Host, token and repository are the capture's (hooks/blueprint-capture.py: target, token_of,
-origin, repository_of): the repository is the checkout's origin, as Blueprint names the
+project_of): the repository is the checkout's project, as Blueprint names the
 branch's captured conversation; the branch is the call's --head (-H) or the MCP call's head,
 else the branch git is on.
 """
@@ -63,7 +63,7 @@ DESIGN_RUN = re.compile(r"\.blueprint-worktrees/.")
 
 def capture_module():
     """hooks/blueprint-capture.py as a module (no bytecode written): its target, token_of,
-    origin, repository_of, request and state_dir are the check's."""
+    project_of, turned_off, request and state_dir are the check's."""
     sys.dont_write_bytecode = True
     loader = importlib.machinery.SourceFileLoader("blueprint_capture", os.path.join(HERE, "blueprint-capture.py"))
     module = importlib.util.module_from_spec(importlib.util.spec_from_loader("blueprint_capture", loader))
@@ -147,11 +147,13 @@ def placed(capture, project, pr):
     repository and branch gets that branch's check, read from conversations about other
     work. The branch is the call's --head or head; else, in the session's own repository,
     the branch git is on; else what gh says the pull request's head is, since the session's
-    checkout is not the one it was opened from. "" where neither is known."""
-    remote = capture.origin(project)
-    here = capture.repository_of(remote) if remote else ""
+    checkout is not the one it was opened from. "" where neither is known. One opened on the
+    session's own origin is its project's, whatever the project is named."""
+    here = capture.project_of(project)
     named = PULL_REPOSITORY.match(pr.get("url") or "")
     repository = capture.repository_of(named.group(1)) if named else here
+    if repository != here and repository == capture.repository_of(capture.PV4.origin(project)):
+        repository = here
     head = pr.get("head") or ""
     if not head and repository:
         head = capture.current_branch(project) if repository == here else head_of(project, pr["url"])
@@ -237,7 +239,7 @@ def pull_request_hook(env, raw):
     if not pr:
         return
     project = text(payload, "cwd") or env.get("CLAUDE_PROJECT_DIR") or os.getcwd()
-    if design_run(project):
+    if design_run(project) or capture_module().turned_off(project):
         return  # Blueprint's own worktrees are not captured, so not reported either
     job = json.dumps({"pr": pr, "project": project, "session_id": text(payload, "session_id")})
     if env.get("BLUEPRINT_CAPTURE_FOREGROUND") == "1":
@@ -354,10 +356,9 @@ class Checks:
 
     def ready(self):
         """True when this checkout has a repository, a host and a token."""
-        if off(self.env) or design_run(self.project):
+        if off(self.env) or design_run(self.project) or self.capture.turned_off(self.project):
             return False
-        remote = self.capture.origin(self.project)
-        self.repository = self.capture.repository_of(remote) if remote else ""
+        self.repository = self.capture.project_of(self.project)
         self.host = self.capture.target(self.env, self.project)[0] if self.repository else ""
         self.token = self.capture.token_of(self.env, self.host) if self.host else ""
         return bool(self.token)
@@ -378,7 +379,10 @@ class Checks:
 
     def due(self, timeout):
         """The ready, unanswered checks of the repository on the branch the checkout is on
-        now, not yet printed in this session; None when Blueprint did not answer."""
+        now, not yet printed in this session, none once Blueprint is turned off here; None when
+        Blueprint did not answer."""
+        if self.capture.turned_off(self.project):
+            return []
         status, rows = self.get(CHECKS_DUE_PATH, {"repository": self.repository}, timeout)
         if status != 200 or rows is None:
             return None

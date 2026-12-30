@@ -16,12 +16,14 @@ At initialize it decides, in this order, and nothing in it ever fails the connec
 
 1. a Blueprint worktree (a path holding .blueprint-worktrees/): off, the run that started
    the session brings its own server;
-2. no origin remote: off;
+2. no git checkout, blueprint-pv4 off run in this clone, or nothing that names its
+   repository (blueprint-pv4's project_of: the project .blueprint.config.json names, else
+   the origin remote): off;
 3. no host or no token: off, and the instructions tell Claude the login line;
 4. a server the person added by hand for the same endpoint (user or local scope in
    Claude Code's .claude.json, or the project's .mcp.json, any name, the URL's origin the
    host's and its path /api/pv4/mcp or /api/mcp): off, so there are never two copies;
-5. GET /api/conversations/captured-repositories?repository=<origin's repository>: a row,
+5. GET /api/conversations/captured-repositories?repository=<that repository>: a row,
    on; no answer, a 401 or another status, off for now; no row (not one of the
    organisation's repositories yet), 6.
 6. tools/list asked of the tenant once: when this sign-in may call ADD_TOOL there, the
@@ -57,8 +59,10 @@ caller sent. Words found nowhere there are refused here and nothing is sent.
 
 Off answers initialize and ping, lists no tools and answers a tools/call as an error
 naming why. While off for a reason that can change (3, or 5 without an answer) it decides
-again every BLUEPRINT_MCP_RECHECK_S seconds (30), and when that turns on it sends
-notifications/tools/list_changed, so a login made mid-session brings the tools in.
+again every BLUEPRINT_MCP_RECHECK_S seconds (30), so a login made mid-session brings the
+tools in. It also decides again when blueprint-pv4 attach, off or on was run in the folder:
+it looks at their two files at each request and every WATCH_S seconds. Whenever the tools
+served become others it sends notifications/tools/list_changed.
 Nothing is written to stdout but JSON-RPC; one line per decision goes to stderr (Claude
 Code's MCP log), never the token.
 """
@@ -84,6 +88,7 @@ REPOSITORIES_PATH = "/api/conversations/captured-repositories"
 VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"]
 CHECK_S = 5.0  # the organisation question at initialize: a session never waits longer on it
 CALL_S = 120.0  # one forwarded request
+WATCH_S = 2.0  # between two looks at whether the folder was attached, or turned off or on
 # What a signed-in session of a repository the organisation does not have yet is served:
 # the command that makes it a project (blueprint-pv4 modules/branch_overrides, CreateProject,
 # which an admin's laptop may call) and the reads that say whether it is one. Nothing else, so Blueprint stays out of
@@ -130,7 +135,7 @@ def _sidekick():
 
 
 SIDEKICK = _sidekick()
-# hooks/blueprint-capture.py: its target, token_of, origin and repository_of are the
+# hooks/blueprint-capture.py: its target, token_of, project_of and turned_off are the
 # bridge's, so the tools come from where the capture sends.
 CAPTURE = SIDEKICK.CAPTURE
 
@@ -216,6 +221,11 @@ class State:
         self.note = note  # the instructions; "" sends none
 
 
+def served(state):
+    """What Claude Code is given of the tools in that state."""
+    return (state.host, state.repository, state.only) if state.on else ()
+
+
 def get(url, token, timeout):
     req = urllib.request.Request(url, headers={"Accept": "application/json", "Authorization": "Bearer " + token})
     try:
@@ -233,10 +243,11 @@ def decide(env):
     project = env.get("CLAUDE_PROJECT_DIR") or os.getcwd()
     if CAPTURE.DESIGN_RUN.search(project.replace(os.sep, "/") + "/"):
         return State(False, "a Blueprint worktree: the run that started this session brings its own Blueprint server")
-    remote = CAPTURE.origin(project)
-    if not remote:
+    if CAPTURE.turned_off(project):
+        return State(False, CAPTURE.TURNED_OFF)
+    repository = CAPTURE.project_of(project)
+    if not repository:
         return State(False, "%s has no origin remote, so it is no organisation repository" % project)
-    repository = CAPTURE.repository_of(remote)
     host = CAPTURE.target(env, project)[0]
     token = CAPTURE.token_of(env, host) if host else ""
     if not host or not token:
@@ -394,7 +405,10 @@ class Bridge:
         self.env, self.out = env, out or sys.stdout
         self.lock = threading.Lock()
         self.state = None
-        self.checking = False
+        self.looked = None  # what looks() saw when the state was decided
+        self.place = None
+        self.deciding = threading.Lock()
+        self.watching = False
         self.starting = threading.Lock()  # one sidekick start at a time: two calls are one session
 
     def write(self, obj):
@@ -419,19 +433,42 @@ class Bridge:
         log(state.why)
         return state
 
-    def recheck(self):
+    def looks(self):
+        """What blueprint-pv4 attach, off and on change of this folder, from their files alone."""
+        if self.place is None:
+            self.place = CAPTURE.PV4.tree(self.env.get("CLAUDE_PROJECT_DIR") or os.getcwd())
+        common, top = self.place
+        return (os.path.exists(os.path.join(common, CAPTURE.PV4.OFF)), CAPTURE.PV4.declared(top)) if common else ()
+
+    def settle(self, again=False):
+        """The state: the one decided, or a new one when again, or when the folder was
+        attached, turned off or on since. A change of the tools served is told to Claude Code."""
+        looks = self.looks()
+        with self.deciding:
+            if self.state is not None and looks == self.looked and not again:
+                return self.state
+        state = self.decide()
+        with self.deciding:
+            before, self.state, self.looked = self.state, state, looks
+        if before is not None and served(before) != served(state):
+            self.write({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+        return state
+
+    def watch(self):
         every = seconds(self.env, "BLUEPRINT_MCP_RECHECK_S", 30.0)
+        waited, tick = 0.0, min(every, WATCH_S)
         while True:
-            time.sleep(every)
-            state = self.decide()
-            if state.on or not state.again:
-                self.state = state
-                if state.on:
-                    self.write({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+            time.sleep(tick)
+            waited += tick
+            again = self.state.again and waited >= every
+            waited = 0.0 if again else waited
+            try:
+                self.settle(again)
+            except (OSError, ValueError):  # stdout is closed: the session is over
                 return
 
     def initialize(self, id_, params):
-        self.state = self.decide()
+        self.settle()
         asked = params.get("protocolVersion") if isinstance(params, dict) else None
         result = {"protocolVersion": asked if asked in VERSIONS else VERSIONS[0],
                   "capabilities": {"tools": {"listChanged": True}},
@@ -439,9 +476,9 @@ class Bridge:
         if self.state.note:
             result["instructions"] = self.state.note
         self.answer(id_, result)
-        if not self.state.on and self.state.again and not self.checking:
-            self.checking = True
-            threading.Thread(target=self.recheck, daemon=True).start()
+        if not self.watching:
+            self.watching = True
+            threading.Thread(target=self.watch, daemon=True).start()
 
     def forward(self, msg, state):
         """The tenant's answer to msg, under msg's id; a failure is an error result."""
@@ -610,10 +647,7 @@ class Bridge:
                 "Blueprint serves only %s here until %s is one of the organisation's repositories: add it with %s first."
                 % (", ".join(state.only), state.repository, ADD_TOOL)}]})
         self.write(self.forward(msg, state))
-        now = self.decide()
-        if now.on and now.only is None:
-            self.state = now
-            self.write({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+        self.settle(again=True)
 
     def handle(self, msg):
         id_, method = msg.get("id"), msg.get("method")
@@ -621,7 +655,7 @@ class Bridge:
             return self.initialize(id_, msg.get("params"))
         if method == "ping":
             return self.answer(id_, {})
-        state = self.state or self.decide()
+        state = self.settle()
         if state.on and state.only is not None and method in ("tools/list", "tools/call"):
             return self.bootstrap(msg, state)
         if state.on and method == "tools/call" and isinstance(msg.get("params"), dict) and msg["params"].get("name") == START_TOOL:

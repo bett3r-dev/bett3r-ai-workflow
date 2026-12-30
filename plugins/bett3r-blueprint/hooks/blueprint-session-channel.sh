@@ -126,7 +126,17 @@ case $blueprint_gate in /*) ;; *) blueprint_gate=${CLAUDE_PROJECT_DIR:-.}/$bluep
 blueprint_root=${CLAUDE_PROJECT_DIR:-.}
 blueprint_port=${BLUEPRINT_BOARD_PORT:-3727}
 
-if [ -f "$blueprint_gate/blueprint-pv4-connection.json" ]; then
+# `blueprint-pv4 off` writes blueprint-pv4-off.json in the common git dir, which a linked
+# worktree's `commondir` names: with it this branch prints nothing.
+blueprint_common=''
+[ ! -f "$blueprint_gate/commondir" ] || { read -r blueprint_common <"$blueprint_gate/commondir"; } 2>/dev/null
+case $blueprint_common in
+  '') blueprint_common=$blueprint_gate ;;
+  /*) ;;
+  *) blueprint_common=$blueprint_gate/$blueprint_common ;;
+esac
+
+if [ -f "$blueprint_gate/blueprint-pv4-connection.json" ] && [ ! -f "$blueprint_common/blueprint-pv4-off.json" ]; then
   blueprint_pv4_session=$( tr -d '\n' <"$blueprint_gate/blueprint-pv4-connection.json" 2>/dev/null |
     sed -n 's/.*"sessionId"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' )
   blueprint_pv4_host=$( tr -d '\n' <"$blueprint_gate/blueprint-pv4-connection.json" 2>/dev/null |
