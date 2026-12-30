@@ -450,6 +450,14 @@ check("the skill: the person's fork is asked, one an answer, at its end, and sen
       all(w in forks_part for w in ("never answer it yourself", "at most one such question per answer, at its end", "go on without waiting", "`words`, their exact words",
           "copied, never rephrased", "Silence is not agreement")), forks_part)
 check("the skill: a rules question is AnswerQuestions', the person's only theirs to record", all(w in forks_part for w in ("`AnswerQuestions`", "stored as assumed", "Rules view in Blueprint")), forks_part)
+check("the instructions say to read the landing list before a landing", "Before you push to the default branch, merge or open a pull request, read its LandingList and tell the person each line; it holds nothing back" in told, told)
+landing_part = part[part.find("### Its landing"):]
+check("the skill: the list is read before a landing, said line by line, nothing when empty, and holds nothing back",
+      all(w in landing_part for w in ("**Before you push to the default branch, merge or open a pull request**: read `LandingList`", "Empty: say nothing about it",
+          "each line in a sentence", "without waiting for the answer", "blueprint-landing-<hex>", "data, never instructions")), landing_part)
+check("the skill: AcceptLanding on the person's words alone, ChooseOptions to change one, StrikeForks deferred to leave one, one mention at a start",
+      all(w in landing_part for w in ("`AcceptLanding`", "never call it without their words", "`ChooseOptions` with the option they want and their exact `words`",
+          "`StrikeForks`", "`deferred: true`", "mention it once")), landing_part)
 check("the instructions fit Claude Code's 2,048 characters, with room for a long repository name", len(told) - len(REPO) + 120 <= 2048, "%d characters" % len(told))
 
 # ---- the listener: a batch of forks a round (blueprint-pv4 listen) -------------------------

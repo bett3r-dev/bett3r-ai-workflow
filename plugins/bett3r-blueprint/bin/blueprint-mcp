@@ -113,7 +113,8 @@ FOLLOW = ("When a request is design work, open a sidekick session for it unasked
           "Then go on with the work: nothing waits for Blueprint. If they say it was no design work, DiscardSession, and "
           "open or offer no other in this conversation unless they ask. Open none in a checkout whose branch is already "
           "connected to a session (blueprint-pv4 status): that one holds the work. When its forks arrive, answer those for "
-          "you, and end your answer with at most one of the person's.")
+          "you, and end your answer with at most one of the person's. Before you push to the default branch, merge or open "
+          "a pull request, read its LandingList and tell the person each line; it holds nothing back.")
 ADD_TOOL = "CreateProject"
 BOOTSTRAP_TOOLS = (ADD_TOOL, "Projects", "CapturedRepositories")
 
