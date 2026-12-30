@@ -7,9 +7,22 @@
 # in a conversation with a sidekick session it also prints, for Claude, the forks no
 # listener brought and the answers the person was not told: one or two reads, 1.5 s at
 # most. At Stop in such a conversation a detached worker reports the newest commit made in
-# the checkout to Blueprint. Anywhere else a local file, no request and nothing printed. A hook never blocks
-# work and fails open: no `set -e`, every path exits 0, without python3 too.
+# the checkout to Blueprint. PostToolUse on Bash passes "tool": the same report after a git
+# push, git merge or gh pr merge; every other Bash call leaves on the glob below. Anywhere
+# else a local file, no request and nothing printed. A hook never blocks work and fails
+# open: no `set -e`, every path exits 0, without python3 too.
 
 command -v python3 >/dev/null 2>&1 || exit 0
-CLAUDE_PID=${CLAUDE_PID:-$PPID} python3 "$(dirname -- "$0")/blueprint-sidekick.py" hook 2>/dev/null
+CLAUDE_PID=${CLAUDE_PID:-$PPID}
+export CLAUDE_PID
+if [ "$1" = tool ]; then
+  payload=$(cat)
+  case $payload in
+    *git*push* | *git*merge* | *gh*pr*merge*) ;;
+    *) exit 0 ;;
+  esac
+  printf '%s' "$payload" | python3 "$(dirname -- "$0")/blueprint-sidekick.py" hook 2>/dev/null
+  exit 0
+fi
+python3 "$(dirname -- "$0")/blueprint-sidekick.py" hook 2>/dev/null
 exit 0

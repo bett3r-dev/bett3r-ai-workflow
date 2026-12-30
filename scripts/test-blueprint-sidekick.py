@@ -73,8 +73,8 @@ shop = repo("shop")
 declared = json.load(open(os.path.join(plugin, "hooks", "hooks.json"), encoding="utf-8"))["hooks"]
 wired = [(event, entry.get("matcher"), x.get("command"), len(x["args"]), x.get("timeout")) for event in sorted(declared)
          for entry in declared[event] for x in entry["hooks"] if str(x["args"][0]).endswith("hooks/blueprint-sidekick.sh")]
-check("hooks.json declares sh hooks/blueprint-sidekick.sh once each on SessionStart and UserPromptSubmit, 5 s, and on Stop, 15 s, no matcher",
-      wired == [("SessionStart", None, "sh", 1, 5), ("Stop", None, "sh", 1, 15), ("UserPromptSubmit", None, "sh", 1, 5)], json.dumps(wired))
+check("hooks.json declares sh hooks/blueprint-sidekick.sh once each on SessionStart and UserPromptSubmit, 5 s, on Stop, 15 s, and with one argument more on PostToolUse of Bash",
+      wired == [("PostToolUse", "Bash", "sh", 2, 5), ("SessionStart", None, "sh", 1, 5), ("Stop", None, "sh", 1, 15), ("UserPromptSubmit", None, "sh", 1, 5)], json.dumps(wired))
 HOOK = os.path.join(plugin, "hooks", "blueprint-sidekick.sh")
 
 def hook(h, event, conversation, project=None, extra=None, **payload):
@@ -933,6 +933,65 @@ out = fire(lea, "Stop", "c-lea", tree)
 check("in a session somebody watches the report is a detached worker's, and Stop prints nothing",
       out == "" and until(lambda: len(commits) > at) and commits[at:] == told_of(six, "alerts"), out)
 until(lambda: load(state(lea, "sidekick", "c-lea.json"))["commit"] == six)
+
+# ---- after a push, a merge or gh pr merge ------------------------------------------------------
+
+def ran(command, conversation="c-lea", cwd=tree, name="Bash", **more):
+    """(what the hook printed after the call, what Blueprint was told of it)."""
+    at, logged = len(commits), worker_lines()
+    out = fire(lea, "PostToolUse", conversation, cwd, args=["tool"], tool_name=name, tool_input={"command": command}, tool_response={"stdout": "", "stderr": ""}, **more)
+    until(lambda: worker_lines() > logged, 1.5)
+    return out, commits[at:]
+
+def worker_lines():
+    try:
+        with open(state(lea, "worker.log"), encoding="utf-8") as f:
+            return len(f.readlines())
+    except OSError:
+        return 0
+
+got = ran("git push origin alerts 2>&1 | tail -3")
+check("a push that failed reports nothing: no remote branch holds the commit", got == ("", []), json.dumps(got))
+git(tree, "push", "-q", "origin", "alerts")
+got = ran('git add -A && git commit -m "x" && git push -u origin alerts')
+check("after git push the commit is reported as pushed, also when a Stop reported it before", got == ("", told_of(six, "alerts", True)), json.dumps(got))
+got = ran("git push")
+check("and once", got == ("", []), json.dumps(got))
+check("the Stop after it reports nothing", stopped("c-lea") == [])
+seven = commit(tree, "seven")
+for what, command in (("a message naming it", 'git commit -m "then git push" -q'), ("a search for it", "grep -rn 'git merge' ."), ("another git command", "git merge-base HEAD master; git pushy")):
+    got = ran(command)
+    check("%s is no push or merge" % what, got == ("", []), json.dumps(got))
+git(tree, "checkout", "-q", "master")
+git(tree, "merge", "-q", "--ff-only", "alerts")
+got = ran("cd %s && git checkout master && git merge --ff-only alerts" % tree, cwd=shop)
+check("after git merge it is reported as not pushed, a fast-forward too, from the folder the command went to", got == ("", told_of(seven, "alerts")), json.dumps(got))
+git(tree, "checkout", "-q", "-b", "side", base)
+eight = commit(tree, "eight")
+git(tree, "checkout", "-q", "master")
+git(tree, "merge", "-q", "--no-ff", "-m", "side in", "side")
+nine = git(tree, "rev-parse", "HEAD")
+got = ran("git -C %s merge --no-ff side" % tree, cwd=shop)
+check("a merge commit is one it made", nine not in (seven, eight) and got == ("", told_of(nine, "master")), json.dumps(got))
+git(tree, "push", "-q", "origin", "master")
+got = ran("git push", agent_id="a1", agent_type="general-purpose")
+check("a subagent's push is the conversation's", got == ("", told_of(nine, "master", True)), json.dumps(got))
+git(tree, "checkout", "-q", "-b", "squashed")
+ten = commit(tree, "ten")
+git(tree, "checkout", "-q", "master")
+git(tree, "branch", "-q", "-D", "squashed")
+got = ran("gh pr merge 12 --squash --delete-branch")
+check("after gh pr merge it is reported as pushed, also when the merge deleted its branch", got == ("", told_of(ten, "squashed", True)), json.dumps(got))
+eleven = commit(tree, "eleven")
+at = len(reqs)
+other = repo("other", "git@github.com:acme/other.git")
+quiet = [fire(lea, "PostToolUse", "c-none", tree, args=["tool"], tool_name="Bash", tool_input={"command": "git merge x"}),
+         fire(lea, "PostToolUse", "c-lea", other, extra={"CLAUDE_PROJECT_DIR": tree}, args=["tool"], tool_name="Bash", tool_input={"command": "git -C %s merge x" % other}),
+         fire(lea, "PostToolUse", "c-lea", tree, args=["tool"], tool_name="Edit", tool_input={"command": "git merge x"}),
+         fire(lea, "PostToolUse", "c-lea", tree, args=["tool"], tool_name="Bash", tool_input={"command": "ls"})]
+time.sleep(0.5)
+check("a conversation with no sidekick, a merge in another repository, another tool and any other command report nothing",
+      quiet == ["", "", "", ""] and len(reqs) == at, json.dumps(quiet))
 
 # ---- end of cases ------------------------------------------------------------------------
 

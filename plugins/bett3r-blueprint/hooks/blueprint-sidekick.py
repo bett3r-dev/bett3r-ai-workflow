@@ -2,8 +2,8 @@
 """A conversation's sidekick session: the local files, the session's id, and the batch of forks.
 
   blueprint-sidekick.py hook         hooks/blueprint-sidekick.sh, on SessionStart,
-                                     UserPromptSubmit and Stop: the event on stdin; prints
-                                     at a prompt alone
+                                     UserPromptSubmit, Stop and PostToolUse of Bash: the
+                                     event on stdin; prints at a prompt alone
   blueprint-sidekick.py report <job> the worker that reports a commit
 
 A sidekick session follows one Claude Code conversation (blueprint-pv4
@@ -33,7 +33,8 @@ not told, until MarkAnswersShown. It waits for Blueprint PROMPT_S at most and fa
 At Stop the newest commit made in the checkout since the session was connected is reported to
 Blueprint (ReportSessionCommit), by a detached worker, so the session's landing can be told
 apart from anybody else's. The checkout's reflog says what was made here: a commit a pull or a
-checkout brought is not one.
+checkout brought is not one. After a git push, git merge or gh pr merge the same report is
+made at once, as pushed when a remote has it.
 
 Nothing is written for a subagent or in one of Blueprint's own worktrees. At SessionStart
 the files of Claude Codes that are gone are removed.
@@ -547,12 +548,13 @@ def held_elsewhere(env, sha, session):
     return False
 
 
-def newest(env, record, folder):
-    """(sha, branch) of the session's newest commit in the checkout at folder, or ("", "")."""
+def newest(env, record, folder, dropped=False):
+    """(sha, branch) of the session's newest commit in the checkout at folder, or ("", "");
+    with dropped, also one no branch holds any more."""
     for sha, branch in made(folder, CAPTURE.epoch(record.get("connectedAt")) or time.time()):
         if held_elsewhere(env, sha, record["sessionId"]):
             break
-        if sha == record.get("commit") or kept(folder, sha):
+        if dropped or sha == record.get("commit") or kept(folder, sha):
             return sha, branch
     return "", ""
 
@@ -620,6 +622,51 @@ def stop(env, conversation, payload, *folders):
             pass
 
 
+# A command that may land the session's work, where a shell command starts, so that a message
+# or a search naming one is none.
+STARTS = r"(?:^|[;&|(\n])\s*(?:\w+=\S*\s+)*"
+LANDS = re.compile(STARTS + r"(?:git\s+(?:-C\s+(?P<at>\"[^\"]+\"|'[^']+'|\S+)\s+|-c\s+\S+\s+)*(?P<git>push|merge)|"
+                   r"gh\s+(?:(?:-R|--repo)[=\s]\S+\s+)?pr\s+(?P<gh>merge))(?![\w-])")
+GOES = re.compile(STARTS + r"cd\s+(\"[^\"]+\"|'[^']+'|\S+)")
+
+
+def landing_command(command, cwd):
+    """(what command may have landed with, of "push", "merge" and "pr"; the folder its last
+    one ran in: git -C's, else the last cd's before it, else cwd)."""
+    kinds, folder = set(), cwd
+    for found in LANDS.finditer(command):
+        kinds.add("pr" if found.group("gh") else found.group("git"))
+        gone = [g.group(1) for g in GOES.finditer(command, 0, found.start() + 1)]
+        there = cwd
+        for step in gone[-1:] + ([found.group("at")] if found.group("at") else []):
+            there = os.path.join(there, os.path.expanduser(step.strip("\"'")))
+        folder = there if os.path.isdir(there) else cwd
+    return kinds, folder
+
+
+def landing(env, conversation, payload):
+    """After a Bash call that ran git push, git merge or gh pr merge in a conversation with a
+    sidekick session: its newest commit is reported, as pushed when a remote branch holds it
+    now or a pull request was merged. A push that failed changed no remote branch: nothing."""
+    call = payload.get("tool_input")
+    command = call.get("command") if isinstance(call, dict) and payload.get("tool_name") == "Bash" else None
+    record = read_sidekick(env, conversation)
+    if not isinstance(command, str) or not record or record.get("discarded"):
+        return
+    cwd = payload["cwd"] if isinstance(payload.get("cwd"), str) else ""
+    kinds, folder = landing_command(command, cwd)
+    folder = checkout(record, folder) if kinds else ""
+    if not folder:
+        return
+    sha, branch = newest(env, record, folder, dropped="pr" in kinds)  # gh deletes the branch it merged
+    pushed = "pr" in kinds or ("push" in kinds and bool(
+        git(folder, "for-each-ref", "--count=1", "--format=%(refname)", "--contains", sha or "HEAD", "refs/remotes")))
+    if not pushed and "merge" not in kinds:
+        return
+    if sha and not reported(record, sha, pushed):
+        send_commit(conversation, record, sha, branch, pushed)
+
+
 # ---- the hook ---------------------------------------------------------------------
 
 def alive(pid):
@@ -670,9 +717,13 @@ def hook(env, payload):
 
     conversation, cwd, pid = text("session_id"), text("cwd"), env.get("CLAUDE_PID") or ""
     project = env.get("CLAUDE_PROJECT_DIR") or cwd
-    if not conversation or not pid.isdigit() or payload.get("agent_id"):
+    if not conversation or not pid.isdigit():
         return
     if any(CAPTURE.DESIGN_RUN.search(d.replace(os.sep, "/") + "/") for d in (project, cwd) if d):
+        return
+    if payload.get("hook_event_name") == "PostToolUse":  # a subagent's push is the conversation's too
+        return landing(env, conversation, payload)
+    if payload.get("agent_id"):
         return
     if payload.get("hook_event_name") == "Stop":
         return stop(env, conversation, payload, cwd, project)
