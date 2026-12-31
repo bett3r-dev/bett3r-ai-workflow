@@ -134,9 +134,11 @@ Map agreed, Design done, Done and Run again are the person's presses. A `pv4s_` 
 
 On a fork of a session Blueprint leads, the who-decides rule (a sidekick session's is "Its forks" above):
 
+- The person states their choice in this conversation, whichever option it is and whoever the fork waits for: send it at once with `ChooseOptions`, the option they mean and `words`, their exact words (no `option` when they only take a choice back). The plugin finds the `conversation` and the `line` they said them at and sends both. It is recorded as their own decision, as if they pressed it in Blueprint, so never send them there for it. Not theirs to decide: "Colleagues" above says what is refused and what to do.
+- Without their words you take only the option the card recommends, never another, and only as the next lines allow. Any option of your own is a sidekick session's alone.
 - The code settles it: choose the card's recommendation with settled_by: code and cite the code (CiteSources).
 - A question only the person can answer (what they want, priority, money, who it is for, the why): raise it with for_person: true and leave it.
-- Anything else stays open for the person. Choose a recommendation only on a fork you raised yourself in this session.
+- Anything else stays open for the person: ask, and send their words as above. Choose a recommendation of your own accord only on a fork you raised yourself in this session.
 
 ## Refusals
 

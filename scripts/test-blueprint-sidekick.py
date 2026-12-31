@@ -471,6 +471,10 @@ check("the skill: a rules question is AnswerQuestions', the person's asked and s
       all(w in forks_part for w in ("`AnswerQuestions`", "stored as assumed", "it is recorded as theirs")) and "Rules view" not in part, forks_part)
 check("the skill gives MarkAnswersShown's forks and AcceptLanding's lines as the lists of objects they are",
       '`[{ "fork": "T1" }]`' in forks_part and '`[{ "line": "F1" }]`' in forks_part and "Send `lines` empty (`[]`) only when they accept the whole list" in forks_part, forks_part)
+led_part = skill[skill.find("On a fork of a session Blueprint leads"):skill.find("## Refusals")]
+check("the skill: on a session Blueprint leads too the person's stated choice is sent in their words, and without them only the recommendation",
+      all(w in led_part for w in ("The person states their choice in this conversation", "`ChooseOptions`", "`words`, their exact words", "`conversation`", "`line`",
+          "Without their words you take only the option the card recommends", "a sidekick session's alone")), led_part)
 check("the instructions say to read the landing list before a landing", "Before you push to the default branch, merge or open a pull request, read its LandingList and tell the person each line; it holds nothing back" in told, told)
 landing_part = part[part.find("### Its landing"):]
 check("the skill: the list is read before a landing, said line by line, nothing when empty, and holds nothing back",
