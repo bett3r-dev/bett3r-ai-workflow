@@ -239,12 +239,15 @@ class H(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))) or b"{}")
         params = body.get("params") or {}
         args = params.get("arguments") or {}
-        if self.path == "/api/session_engine/report-session-commit":
+        reported = re.fullmatch("/api/session_engine/session/([^/]+)/report-session-commit", self.path)
+        if reported:  # a command on a record: its id is the path's (blueprint-pv4 modules/session_engine/web_gen.go, ReportSessionCommitPath)
             with lock:
                 reqs.append({"path": self.path, "body": body, "token": self.headers.get("Authorization")})
                 if not how.get("commit"):
-                    commits.append(body)
+                    commits.append(dict(body, id=reported.group(1)))
             return self.reply(how.get("commit") or 200, {})
+        if self.path.startswith("/api/session_engine/"):
+            return self.reply(404, {})
         if body.get("method") == "tools/list":
             with lock:
                 reqs.append({"path": self.path, "rpc": "tools/list"})
@@ -924,8 +927,8 @@ one = commit(tree, "one")
 got = stopped("c-lea")
 check("at Stop a commit made in the checkout is reported, full sha, its branch, not pushed", got == told_of(one, "alerts") and len(one) == 40, json.dumps(got))
 kept = load(state(lea, "sidekick", "c-lea.json"))
-check("with the sign-in, and the conversation's record keeps it",
-      [r["token"] for r in reqs if r["path"].endswith("report-session-commit")] == ["Bearer " + TOKEN] and (kept["commit"], kept["pushed"]) == (one, False), json.dumps(kept))
+check("on the session's own path, with the sign-in, and the conversation's record keeps it",
+      [(r["path"], r["token"]) for r in reqs if r["path"].endswith("report-session-commit")] == [("/api/session_engine/session/s-lea/report-session-commit", "Bearer " + TOKEN)] and (kept["commit"], kept["pushed"]) == (one, False), json.dumps(kept))
 got = stopped("c-lea")
 check("a commit already reported is not again", got == [], json.dumps(got))
 two = commit(tree, "one", "--amend")

@@ -63,6 +63,7 @@ import sys
 import tempfile
 import time
 import unicodedata
+import urllib.parse
 import uuid
 
 STARTED = time.monotonic()  # the prompt's bound counts from here, module loads included
@@ -75,7 +76,7 @@ LINEAGE_MAX = 50  # conversations back: no chain of /clear is that long, a loop 
 WAITS_PATH = "/api/session_engine/laptop-waits"
 RULES_PATH = "/api/rules/rules-questions"
 TOUCHING_PATH = "/api/session_engine/touching-sessions"
-COMMIT_PATH = "/api/session_engine/report-session-commit"
+COMMIT_PATH = "/api/session_engine/session/%s/report-session-commit"
 REPORT_S = 30.0  # one commit's report, the wait for the one before it included
 REPORT_WAIT_S = 10.0  # a run nobody watches may be killed when it ends: its Stop waits this long
 LANDING_PATH = "/api/session_engine/landing-list"
@@ -811,8 +812,8 @@ def report(env, job):
         CAPTURE._deadline, CAPTURE._request_s = until, REPORT_S
         host = record.get("host") or ""
         try:
-            status, _ = CAPTURE.post_json(host, CAPTURE.token_of(env, host), COMMIT_PATH,
-                                          {"id": session, "sha": sha, "branch": job["branch"], "pushed": pushed})
+            status, _ = CAPTURE.post_json(host, CAPTURE.token_of(env, host), COMMIT_PATH % urllib.parse.quote(session, safe=""),
+                                          {"sha": sha, "branch": job["branch"], "pushed": pushed})
             outcome = "reported" if status == 200 else "not reported: %s answered %d" % (host, status)
         except CAPTURE.Unreachable as e:
             status, outcome = 0, "not reported: %s did not answer (%s)" % (host, e)
