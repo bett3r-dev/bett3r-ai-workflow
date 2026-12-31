@@ -1232,7 +1232,22 @@ check("attach writes project, plain, at the top of the working tree's config, fr
 ATTACHED = content(os.path.join(fork_of, CONFIG))
 pv4(fork_of, "attach", "github.com/acme/other")
 moved = content(os.path.join(fork_of, CONFIG))
-pv4(fork_of, "attach", REPO)
+again = pv4(fork_of, "attach", REPO)
+UNTIL = "Commit that file and push it to the repository's default branch: until it is there, Blueprint's worker does not serve this folder as %s, and no design round runs from it." % REPO
+TEAM = "Commit that file, so your team has it too."
+check("attach says in plain words that the file must be committed and pushed before a design round runs", UNTIL in got[1] and UNTIL in again[1] and TEAM not in again[1], again[1])
+own = repo("own-name")
+check("attached to the name origin already gives, nothing waits for the push", TEAM in pv4(own, "attach", REPO)[1] and UNTIL not in pv4(own, "attach", REPO)[1])
+landed_key = repo("pushed-key", "git@github.com:ana/shop.git")
+pv4(landed_key, "attach", REPO)
+def key_at_origin(folder, ref):
+    """folder's config committed, and ref of origin at that commit."""
+    for args in (["add", CONFIG], ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "key"], ["update-ref", "refs/remotes/" + ref, "HEAD"]):
+        subprocess.run(["git", "-C", folder] + args, check=True)
+key_at_origin(landed_key, "origin/topic")
+topic = pv4(landed_key, "attach", REPO)[1]
+subprocess.run(["git", "-C", landed_key, "update-ref", "refs/remotes/origin/main", "HEAD"], check=True)
+check("a key pushed to another branch still waits; one on origin's default branch waits for nothing", UNTIL in topic and TEAM in pv4(landed_key, "attach", REPO)[1], topic)
 check("attached elsewhere, that value alone is replaced; attached again to the same, nothing is",
       moved == ATTACHED.replace("acme/shop", "acme/other") and content(os.path.join(fork_of, CONFIG)) == ATTACHED, moved)
 for what, before, after_ in (("one line", '{"a":1}', {"project": REPO, "a": 1}), ("an empty object", "{}", {"project": REPO}), ("no file", None, {"project": REPO}),
@@ -1252,6 +1267,17 @@ check("a name that is no host/owner/name, and a folder that is no checkout, are 
       [(c, o.split(":")[0]) for c, o in got] == [(1, "ATTACH_BAD_NAME")] * 2 + [(1, "ATTACH_NO_CHECKOUT")] + [(1, "OFF_NO_CHECKOUT")] * 2 and os.listdir(bare) == [], json.dumps(got))
 
 put(state(pia, "repositories", REPO.replace("/", "_") + ".json"), {"captured": True})
+how["served"] = False
+told_ = {}
+for folder, conversation in ((fork_of, "c-unpushed"), (landed_key, "c-pushed")):
+    in_conversation(pia, conversation)
+    b = Live(pia, folder)
+    told_[conversation] = texts(b.ask(start(49, "Price alerts")))[1]
+    b.close()
+how.clear()
+check("where no worker serves the project, Claude is told of a key not pushed yet, and only of one",
+      "Blueprint's worker does not know this folder as %s yet: tell the person to commit .blueprint.config.json and push it to the repository's default branch" % REPO in told_["c-unpushed"]
+      and "No Steward serves" in told_["c-pushed"] and "does not know this folder" not in told_["c-pushed"], json.dumps(told_))
 at = len(reqs)
 in_conversation(pia, "c-attached")
 b = Live(pia, fork_of)

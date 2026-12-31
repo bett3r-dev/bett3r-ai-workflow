@@ -111,6 +111,9 @@ NOT_SAID = "Send the person's exact words."
 SIDEKICKS_PATH = "/api/session_engine/conversation-sidekicks"
 DISCARD_TOOL = "DiscardSession"
 UNSERVED = "No Steward serves this repository yet: the conversation is captured, and nothing is designed until one does."
+# Why, when the folder's project is named in no pushed file (contract.md section 8).
+UNPUSHED = ("Blueprint's worker does not know this folder as %s yet: tell the person to commit .blueprint.config.json and push it "
+            "to the repository's default branch, where the worker reads it.")
 # What makes a request design work (design.md BFC-1-F1).
 IS_DESIGN = ("when it changes what a user of the product can do, adds or changes a rule, or touches more than one part of the "
              "design; not for a question, a typo, a refactor with no behaviour change, a test fix or tooling")
@@ -314,8 +317,8 @@ def unknown(env, project, host, token, repository):
                  note="Blueprint, the organisation's design board and memory at %s, does not know this folder (%s). The first "
                       "time a request is design work, and never before, ask the person once: \"%s\" It is design work %s. Go "
                       "on with the work meanwhile. %sAttach: Projects lists them; run blueprint-pv4 attach <its repository>. Do "
-                      "not use: run blueprint-pv4 off. attach writes .blueprint.config.json: tell the person to commit it, so "
-                      "the team has it too. Blueprint's other tools then appear in this session: read the "
+                      "not use: run blueprint-pv4 off. attach writes .blueprint.config.json: tell the person to commit it and "
+                      "push it to the default branch, as attach says. Blueprint's other tools then appear in this session: read the "
                       "bett3r-blueprint:blueprint-pv4 skill and open a sidekick session for that request. No answer is a no for "
                       "this conversation: do not ask again."
                       % (host, what, QUESTION % (CREATE_FIRST if create else ATTACH_FIRST), IS_DESIGN,
@@ -620,6 +623,9 @@ class Bridge:
                  listen_line(session)]
         if row.get("served") is False:
             lines.append(UNSERVED)
+            project = CAPTURE.PV4.unpushed_project(self.env.get("CLAUDE_PROJECT_DIR") or os.getcwd())
+            if project:
+                lines.append(UNPUSHED % project)
         result["content"].append({"type": "text", "text": "\n".join(lines)})
         return answer
 

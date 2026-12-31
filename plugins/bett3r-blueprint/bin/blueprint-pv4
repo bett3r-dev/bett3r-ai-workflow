@@ -59,7 +59,8 @@ the listener the pid file names.
 Which project a folder is of (project_of), for the bridge, the capture, memory, the pull
 request check and connect alike: the `project` of the working tree's .blueprint.config.json,
 a plain host/owner/name, else its origin remote. attach writes that key and leaves the rest
-of the file as it was. off writes $(git rev-parse --git-common-dir)/blueprint-pv4-off.json,
+of the file as it was; it says so when the key is not on origin's default branch, where
+Blueprint's worker reads it (unpushed_project). off writes $(git rev-parse --git-common-dir)/blueprint-pv4-off.json,
 which every worktree of the clone shares and nobody commits: while it is there the bridge
 serves no tools and the hooks do nothing (turned_off). on removes it.
 
@@ -301,6 +302,24 @@ def project_of(folder):
     to, else its origin's; "" where neither names one."""
     top = tree(folder)[1]
     return (declared(top) if top else "") or repository_of(origin(folder))
+
+
+def unpushed_project(folder):
+    """The project folder is attached to that Blueprint's worker cannot know yet, else "". A
+    worker reads the key from origin's default branch (as this clone last fetched it here),
+    and goes by origin's own name until it is there."""
+    top = tree(folder)[1]
+    name = declared(top) if top else ""
+    if not name or name == repository_of(origin(folder)):
+        return ""
+    for ref in ("origin/HEAD", "origin/main", "origin/master"):
+        if git_at(folder, "rev-parse", "--verify", "--quiet", "refs/remotes/" + ref):
+            try:
+                data = json.loads(git_at(folder, "show", "refs/remotes/%s:%s" % (ref, CONFIG)))
+            except ValueError:
+                return name
+            return "" if isinstance(data, dict) and data.get("project") == name else name
+    return name
 
 
 def turned_off(folder):
@@ -582,7 +601,12 @@ def cmd_attach(args):
                 f.write(new)
         except OSError as e:
             raise Refused("ATTACH_BAD_FILE: %s could not be written (%s)" % (path, e))
-    print("This folder is %s in Blueprint: %s names it. Commit that file, so your team has it too." % (name, CONFIG))
+    print("This folder is %s in Blueprint: %s names it." % (name, CONFIG))
+    if unpushed_project(top):
+        print("Commit that file and push it to the repository's default branch: until it is there, Blueprint's worker does "
+              "not serve this folder as %s, and no design round runs from it." % name)
+    else:
+        print("Commit that file, so your team has it too.")
     if turned_off("."):
         print("Blueprint is off in this checkout; `blueprint-pv4 on` turns it on.")
     return 0
