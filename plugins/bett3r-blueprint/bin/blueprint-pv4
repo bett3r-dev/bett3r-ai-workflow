@@ -47,8 +47,8 @@ checkout was connected to a new one since), it stops that one and takes its plac
 
 A sidekick session (one a conversation here has, hooks/blueprint-sidekick.py) is listened to
 for its conversation, in no checkout: listen attaches no laptop and answers no ring. On each
-SidekickRoundEndedShown push of the same stream, and after each (re)connect, it reads what
-waits for the conversation (LaptopWaits, TouchingSessions, RulesQuestions) and prints the
+SidekickRoundEndedShown or OptionRecommendedShown push of the same stream, and after each
+(re)connect, it reads what waits for the conversation (LaptopWaits, TouchingSessions, RulesQuestions) and prints the
 forks, rules and sessions on the same elements not printed yet, one block a print, and nothing otherwise. It holds
 <state>/sidekick/<conversation>.pid, one listener a conversation, follows a /clear, and ends
 with its Claude Code. disconnect sends DetachLaptop for the record's session and SIGTERMs
@@ -103,7 +103,8 @@ OPEN_RINGS_PATH = "/api/session_engine/open-laptop-rings"
 BOARD_STREAM_PATH = "/live/session_engine/session-boards"
 BOARD = "map"
 RING_PUSH = "LaptopRungShown"
-ROUND_PUSH = "SidekickRoundEndedShown"
+# What a sidekick's listener reads again after: a round ended, a colleague recommended an option.
+SIDEKICK_PUSHES = ("SidekickRoundEndedShown", "OptionRecommendedShown")
 LISTEN_PID = "blueprint-pv4-listen.pid"
 CLIPPED = " (\u2026 see the board)"
 # A repeated answer is refused by OnlyThePresserAnswers (decisions D29): after a retry,
@@ -828,7 +829,8 @@ def sidekick_module():
 
 
 class SidekickListener(Listener):
-    """Prints what each design round of a sidekick session left for its conversation. A line
+    """Prints what each design round of a sidekick session left for its conversation, and what
+    a colleague recommends on a fork as soon as they do. A line
     it prints wakes Claude, so it says nothing else, and a session that is over is waited
     out, not left: a monitor that ends wakes Claude too."""
 
@@ -874,7 +876,7 @@ class SidekickListener(Listener):
             raise OSError("the conversation's record is held")
 
     def on_push(self, event, data):
-        if event != ROUND_PUSH:
+        if event not in SIDEKICK_PUSHES:
             return
         try:
             on = json.loads(data)["data"]["session_id"]

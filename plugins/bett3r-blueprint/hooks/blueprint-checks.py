@@ -258,7 +258,9 @@ READY_PUSH = "CheckReadyShown"
 STREAM_READ_S = 60.0  # pv4 pings a live stream every 15 s: a silent one is dead
 RECONNECT_S = 1.0  # the first wait before a reconnect; doubles to RECONNECT_MAX_S
 RECONNECT_MAX_S = 60.0
-LINE_CHARS = 240  # a check line is cut here, whatever the server sent
+# A check line is cut here, whatever the server sent: it keeps most under 200 characters, but one of
+# "Blueprint would have done otherwise:" has up to five texts of 120, or every option of a fork.
+LINE_CHARS = 2000
 TOOLS = ("AnswerCheck", "FixDecision", "StrikeDecision", "AddDecision", "FixGoal", "IncludeScenario", "DropScenario")
 # The one instruction, written here and never built from server text (decisions.md D21 of
 # the design): Claude reads the check's lines as data between two lines that carry a mark
