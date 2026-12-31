@@ -583,6 +583,16 @@ class Bridge:
                 more += "\n" + listen_line(row["session_id"])
             return said("Already tracking this as '%s'." % name, more)
 
+        kept = SIDEKICK.read_sidekick(self.env, conversation)
+        if kept.get("taken") and not SIDEKICK.over(kept):  # a colleague's, which the person owns now
+            bound = seconds(self.env, "BLUEPRINT_MCP_CHECK_S", CHECK_S)
+            try:
+                row = SIDEKICK.owned(state.host, state.token, state.repository, kept["sessionId"], time.monotonic() + bound, bound)
+            except SIDEKICK.Unread as e:
+                raise NotNow("No sidekick session was started: Blueprint at %s did not answer (%s). Go on with the work and "
+                             "try again later." % (state.host, e))
+            if row and row.get("landed") is not True:
+                return tracking(row)
         own = sidekicks(self.env, state, conversation)
         if open_one(own):
             return tracking(open_one(own))

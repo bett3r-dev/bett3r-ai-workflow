@@ -51,7 +51,9 @@ SidekickRoundEndedShown or OptionRecommendedShown push of the same stream, and a
 (re)connect, it reads what waits for the conversation (LaptopWaits, TouchingSessions, RulesQuestions) and prints the
 forks, rules and sessions on the same elements not printed yet, one block a print, and nothing otherwise. It holds
 <state>/sidekick/<conversation>.pid, one listener a conversation, follows a /clear, and ends
-with its Claude Code. disconnect sends DetachLaptop for the record's session and SIGTERMs
+with its Claude Code. A sidekick session handed to another member is said to be theirs, once
+(SidekicksHandedOver); the one who owns it now follows it from a conversation of their own with
+listen --session <id> (MySidekicks names it). disconnect sends DetachLaptop for the record's session and SIGTERMs
 the listener the pid file names.
 
 Which project a folder is of (project_of), for the bridge, the capture, memory, the pull
@@ -914,9 +916,31 @@ def listen_sidekick(args, side, conversation):
     return 0
 
 
+def take_over(args, side):
+    """The conversation this Claude Code is in, once its record says it is on args.session, a
+    sidekick session another member started and this laptop's owns now; "" when it is none.
+    One already on a session of its own is refused: a conversation follows one."""
+    env, repository = dict(os.environ), project_of(".")
+    here = side.current(env, env.get("CLAUDE_PID")).get("conversation")
+    if not here or not repository:
+        return ""
+    host, token = signed_in_host(args.host)
+    try:
+        row = side.owned(host, token, repository, args.session, time.monotonic() + TIMEOUT, TIMEOUT)
+    except side.Unread:
+        return ""
+    if not row:
+        return ""
+    record = side.read_sidekick(env, here)
+    if record and not side.over(record):
+        raise Refused("LISTEN_HELD: this conversation follows session %s; listen to %s from a Claude Code conversation of its own" % (record["sessionId"], args.session))
+    side.keep_sidekick(env, here, host, repository, args.session, row.get("name") or "", taken=True)
+    return here
+
+
 def cmd_listen(args):
     side = sidekick_module()
-    conversation = side.followed(dict(os.environ), args.session)
+    conversation = side.followed(dict(os.environ), args.session) or take_over(args, side)
     if conversation:
         return listen_sidekick(args, side, conversation)
     git_dir = git("rev-parse", "--absolute-git-dir")

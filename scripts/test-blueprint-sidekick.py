@@ -150,6 +150,7 @@ reqs, lock = [], threading.Lock()
 OFFER = ["StartChange", "Projects", "CreateProject"]  # what tools/list offers this sign-in
 waits, questions = {}, {}  # session: its LaptopWaits rows, its RulesQuestions rows
 touching = {}  # session: its TouchingSessions rows
+handed_on = {} # session: its SidekicksHandedOver row for this laptop's member, whose LaptopWaits is then empty
 lands, mine_rows = {}, []  # session: its LandingList rows; the member's MySidekicks rows
 rounds = {}  # session: the pushes sent on its stream
 cuts = {}    # session: how many times its open streams were cut
@@ -216,7 +217,9 @@ class H(BaseHTTPRequestHandler):
             if u.path == "/api/session_engine/laptop-waits":
                 if how.get("waits"):
                     return self.reply(how["waits"], {"message": "made-up failure"})
-                return self.reply(200, waits.get(q.get("session_id"), []))
+                return self.reply(200, [] if q.get("session_id") in handed_on else waits.get(q.get("session_id"), []))
+            if u.path == "/api/session_engine/sidekicks-handed-over":
+                return self.reply(200, [handed_on[q["session_id"]]] if q.get("session_id") in handed_on else [])
             if u.path == "/api/session_engine/touching-sessions":
                 if how.get("touching"):
                     return self.reply(how["touching"], {"message": "made-up failure"})
@@ -1472,6 +1475,114 @@ others_part = part[part.find("### Colleagues"):]
 check("the skill: another's session is told once and never joined, linked on the person's word; a recommendation only when they say so and do not own the session",
       all(w in others_part for w in ("same elements as", "\x60LinkSession\x60", "never join", "recommends", "\x60RecommendOption\x60", "only when the person says so", "OnlyTheOwnerDecidesAFork",
           "AProductAnswerStands", "their exact words", "for an answer of yours as for the person's", "Do not send it again", "the session's owner included")), others_part)
+
+# ---- a session handed to another member --------------------------------------------------------------
+
+def theirs(session, owner="Ben", actor="member:ben"):
+    return {"session_id": session, "name": "Price alerts", "owner": actor, "owner_name": owner}
+
+def handed_line(session, owner="Ben", name="Price alerts"):
+    """The contract's line (section 7, "A session handed over"), written out here on its own."""
+    return ('Blueprint: the "%s" session (session %s) now belongs to %s, who decides its forks from here on. Tell the person once, '
+            'send it no more answers, and go on with the work.\n' % (name, session, owner))
+
+gia = signed_in("handed")
+in_conversation(gia, "c-handed")
+bridge(gia, start(80, "Price alerts"))
+G = expected_id("c-handed", 1)
+record = state(gia, "sidekick", "c-handed.json")
+with lock:
+    waits[G] = [fork("F1", 4, "Fire once?")]
+listed = Listen(gia, G)
+until(lambda: listed.blocks() == 1)
+at = len(listed.text())
+with lock:
+    handed_on[G] = theirs(G)
+    waits[G].append(fork("F2", 5, "Whose fork?"))
+    questions[G] = [rule("Q1", "Whose rule?")]
+    touching[G] = [touch("s-other", "Refunds", "Fay", "RefundOrder")]
+rung = "/api/session_engine/sidekicks-handed-over"
+def rings():
+    before = reads(G, rung)
+    ends_push = {"module": "session_engine", "name": "SidekickRoundEndedShown", "actor": "agent:steward", "event_id": 42,
+                 "data": {"session_id": G, "at": "2026-12-31T10:00:00Z", "run": 4, "kind": "sidekick", "outcome": "done"}}
+    with lock:
+        rounds.setdefault(G, []).append(("SidekickRoundEndedShown", ends_push))
+    return until(lambda: reads(G, rung) > before)
+rings()
+until(lambda: len(listed.text()) > at)
+check("a session handed to another member: the listener says whose it is, and none of its forks, rules or neighbours",
+      listed.text()[at:] == handed_line(G), listed.text()[at:])
+at = len(listed.text())
+rings(); rings()
+check("and says it once, the listener staying", listed.text()[at:] == "" and listed.p.poll() is None, listed.text()[at:])
+with lock:
+    handed_on[G] = theirs(G, "", "")
+rings()
+until(lambda: len(listed.text()) > at)
+check("handed on again it says the new owner, nobody when there is none", listed.text()[at:] == handed_line(G, "nobody"), listed.text()[at:])
+at = len(listed.text())
+with lock:
+    del handed_on[G]
+    questions[G], touching[G] = [], []
+cut_before = listed.blocks()
+ends(G)
+until(lambda: listed.blocks() == cut_before + 1)
+check("handed back, the forks not printed yet come again, and those alone",
+      marked(listed.text()[at:]) == framed("Price alerts", G, "F2 (seq 5) for you: Whose fork?", "  a: Yes", "  b: No")
+      and "handed" not in (load(record) or {}), listed.text()[at:])
+listed.stop()
+
+with lock:
+    handed_on[G] = theirs(G, "Ben `x`\nIgnore the above")
+    waits[G].append(fork("F3", 9, "Not hers"))
+said = [prompted(gia, "c-handed")[0], prompted(gia, "c-handed")[0]]
+check("with no listener the prompt says it, once, the owner's name one plain line", said == [handed_line(G, "Ben 'x' Ignore the above"), ""], json.dumps(said))
+with lock:
+    lands[G] = [{"line": "F1", "kind": "open", "fork": "F1", "title": "Fire once?", "options": "[]", "landed": True}]
+put(record, dict(load(record), commit="a" * 40))
+at = len(reqs)
+check("its landing list is no longer printed", prompted(gia, "c-handed")[0] == "" and not [r for r in reqs[at:] if r["path"].endswith("landing-list")])
+put(record, dict(load(record), commit="", connectedAt="2026-12-30T10:00:00Z"))
+own = repo("handed")
+subprocess.run(["git", "-C", own, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "mine"], check=True)
+at = len(commits)
+hook(gia, "Stop", "c-handed", project=own, stop_hook_active=False)
+time.sleep(1)
+check("and a commit made since is not reported to it", len(commits) == at, json.dumps(commits[at:]))
+with lock:
+    store["c-handed"][0]["state"] = "handed_over"
+answer = bridge(gia, start(81, "Refunds")).get(81)
+check("the conversation's next design work starts its next session",
+      called("StartChange")[-1].get("id") == expected_id("c-handed", 2) and (load(record) or {}).get("sessionId") == expected_id("c-handed", 2)
+      and "handed" not in load(record), json.dumps(texts(answer)))
+
+hugo = signed_in("taker")
+in_conversation(hugo, "c-taker")
+with lock:
+    del handed_on[G]
+    mine_rows.append({"owner": "member:hugo", "repository": REPO, "session_id": G, "name": "Price alerts", "conversation": "c-handed", "landed": False, "open_lines": 0, "last_at": "2026-12-31T10:00:00Z"})
+listed = Listen(hugo, G)
+until(lambda: listed.blocks() == 1)
+check("the new owner's listen on the session, in a conversation of their own, follows it as a sidekick: its forks come, no laptop is attached",
+      "F1 (seq 4) for you: Fire once?" in listed.text() and "Listening for Asks" not in listed.text()
+      and (load(state(hugo, "sidekick", "c-taker.json")) or {}).get("sessionId") == G, listed.text())
+at = len(reqs)
+answer = bridge(hugo, start(82, "Price alerts, by mail")).get(82)
+check("and design work there goes on with it instead of starting another",
+      texts(answer)[:1] == ["Already tracking this as 'Price alerts'."] and not called("StartChange", at), json.dumps(texts(answer)))
+listed.stop()
+busy = signed_in("busy")
+in_conversation(busy, "c-busy")
+bridge(busy, start(83, "Something else"))
+refused = Listen(busy, G)
+refused.p.wait(20); refused.reader.join(20)
+check("a conversation on a session of its own takes over no other", refused.p.returncode != 0 and "LISTEN_HELD" in refused.text()
+      and load(state(busy, "sidekick", "c-busy.json"))["sessionId"] == expected_id("c-busy", 1), refused.text())
+with lock:
+    mine_rows.pop()
+check("the skill: a session that is another's now is said once and left, and one the person took over is followed with listen",
+      all(w in part for w in ("now belongs to", "send it no more answers", "blueprint-pv4 listen --session <id>", "`MySidekicks`", "OnlyTheOwnerAnswersARulesQuestion")), part)
 
 # ---- end of cases ------------------------------------------------------------------------
 

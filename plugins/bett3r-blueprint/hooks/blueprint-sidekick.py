@@ -15,7 +15,7 @@ owner-only, each written whole by rename:
       that Claude Code is in now. The hook writes it; bin/blueprint-mcp, its child, reads
       it. The folder also holds the capture's <conversation>.json files, never touched here.
   sidekick/<conversation>.json        {host, repository, sessionId, name, connectedAt,
-      printed, recommended, landing, rules, touching, commit, pushed, discarded}: the sidekick session the
+      printed, recommended, landing, rules, touching, commit, pushed, discarded, handed, taken}: the sidekick session the
       conversation has. bin/blueprint-mcp writes it when it starts or finds one; the hook hands it on to
       the conversation a /clear or a fork puts in the same Claude Code, since a conversation
       that follows another continues its session.
@@ -29,7 +29,9 @@ between two marks under a fixed instruction (contract.md, "The batch of forks").
 prints it after each round, the hook at a prompt when no listener is alive; what was printed
 is kept in the conversation's record, so a fork is printed once, and again only when it
 changed (its seq) or a colleague recommended something on it. At each prompt the hook also names the answers of Claude's the person was
-not told, until MarkAnswersShown. It waits for Blueprint PROMPT_S at most and fails open.
+not told, until MarkAnswersShown. A session handed to another member is
+said so once (SidekicksHandedOver, handed in the record), and nothing of it is printed or
+reported after, until it is handed back. It waits for Blueprint PROMPT_S at most and fails open.
 
 At Stop the newest commit made in the checkout since the session was connected is reported to
 Blueprint (ReportSessionCommit), by a detached worker, so the session's landing can be told
@@ -78,6 +80,7 @@ REPORT_S = 30.0  # one commit's report, the wait for the one before it included
 REPORT_WAIT_S = 10.0  # a run nobody watches may be killed when it ends: its Stop waits this long
 LANDING_PATH = "/api/session_engine/landing-list"
 MINE_PATH = "/api/session_engine/my-sidekicks"
+MOVED_PATH = "/api/session_engine/sidekicks-handed-over"
 MINE_MAX = 3  # sessions named at a session's start
 LOCK_S = 2.0  # a record is read, changed and written in milliseconds
 LINE_CHARS = 240  # a line of a batch is cut here, whatever the server sent
@@ -100,6 +103,8 @@ LANDED = ("Blueprint compared \"{name}\" (session {session}) with what the code 
 LANDED_TOOLS = ("Tools: {p}AcceptLanding (id, lines, words) when they keep the code; {p}ChooseOptions with their words to change "
                 "one or answer an open one; {p}StrikeForks with deferred: true to leave one for later.")
 OPEN_STILL = "Blueprint: the \"{name}\" session still has {n} open question{s} (session {session}). Mention it once; LandingList shows them."
+HANDED = ("Blueprint: the \"{name}\" session (session {session}) now belongs to {owner}, who decides its forks from here on. Tell the "
+          "person once, send it no more answers, and go on with the work.")
 # Added when a block has a rule only the person answers: Claude asks and relays their words.
 PERSONS_RULE = " For a rule for the person, ask them, then send AnswerQuestions their exact words (session, answers of key, option, words)."
 
@@ -189,8 +194,15 @@ def changing(env, conversation):
         yield
 
 
-def keep_sidekick(env, conversation, host, repository, session, name, before=""):
-    """The conversation's record says it is on session. What was already printed for that
+def over(record):
+    """Whether the conversation no longer follows its record's session: the person discarded it,
+    or it belongs to someone else now."""
+    return bool(record.get("discarded") or record.get("handed"))
+
+
+def keep_sidekick(env, conversation, host, repository, session, name, before="", taken=False):
+    """The conversation's record says it is on session, taken over from another member when
+    taken. What was already printed for that
     session is kept, from this conversation's record or from before's, the one it follows."""
     with changing(env, conversation):
         record = next((r for r in (read_sidekick(env, c) for c in (conversation, before) if c)
@@ -198,6 +210,9 @@ def keep_sidekick(env, conversation, host, repository, session, name, before="")
         if record is None:
             record = {"connectedAt": now(), "printed": {}, "recommended": {}, "landing": {}, "rules": [], "touching": [], "commit": "", "pushed": False}
         record.update({"host": host, "repository": repository, "sessionId": session, "name": name, "discarded": False})
+        record.pop("handed", None)
+        if taken:
+            record["taken"] = True
         write_sidekick(env, conversation, record)
 
 
@@ -406,14 +421,25 @@ def rows_of(host, token, path, query, deadline, request_s):
     return rows
 
 
+def owned(host, token, repository, session, deadline, request_s):
+    """MySidekicks' row of session, when the person owns it and it has not ended, else {}."""
+    rows = rows_of(host, token, MINE_PATH, {"repository": repository}, deadline, request_s)
+    return next((r for r in rows if r.get("session_id") == session), {})
+
+
 def waiting(host, token, session, deadline, request_s, whole=True):
-    """(LaptopWaits' rows, the open Rules questions, TouchingSessions' rows not linked yet) of
-    session, read by deadline (on time.monotonic); without whole, the first alone. Unread
+    """(LaptopWaits' rows, the open Rules questions, TouchingSessions' rows not linked yet, the
+    SidekicksHandedOver row when the session is someone else's now, else None) of session, read
+    by deadline (on time.monotonic); without whole, the first alone. LaptopWaits has rows for
+    the owner only, so the last is asked when it has none. Unread
     when Blueprint did not say what waits; either of the others unread is none, the next
     read's to show."""
     waits = rows_of(host, token, WAITS_PATH, {"session_id": session}, deadline, request_s)
     if not whole:
-        return waits, [], []
+        return waits, [], [], None
+    moved = [] if waits else rows_of(host, token, MOVED_PATH, {"session_id": session}, deadline, request_s)
+    if moved:
+        return [], [], [], moved[0]
     try:
         touching = rows_of(host, token, TOUCHING_PATH, {"session_id": session}, deadline, request_s)
     except Unread:
@@ -424,7 +450,7 @@ def waiting(host, token, session, deadline, request_s, whole=True):
         rules = None
     # One raised on the map (fork) is a fork above, and answered there only.
     return (waits, [r for r in rules or [] if status == 200 and r.get("status") == "open" and not r.get("fork")],
-            [r for r in touching if r.get("other") and r.get("linked") is not True])
+            [r for r in touching if r.get("other") and r.get("linked") is not True], None)
 
 
 def listed(value):
@@ -527,15 +553,28 @@ def tools_prefix(env, host):
     return checks.tools_prefix(env, project, host) or checks.PLUGIN_TOOLS
 
 
-def show(env, conversation, session, waits, rules, touching, out, forks=True, untold=False):
+def show(env, conversation, session, waits, rules, touching, moved, out, forks=True, untold=False):
     """Prints one block of what waits for the conversation on session: with forks, each fork,
     Rules question and session on the same elements not printed yet, kept as printed once out
     has taken it; with untold, a line for each answer of Claude's the person was not told.
-    True when more is left than one block holds. Prints nothing when there is nothing, or its record left session."""
+    True when more is left than one block holds. Prints nothing when there is nothing, or its record left session.
+    When the session is someone else's now (moved), says so instead, once an owner; it is the conversation's
+    again once it is handed back."""
     with changing(env, conversation):
         record = read_sidekick(env, conversation)
         if record.get("sessionId") != session or record.get("discarded"):
             return False
+        if moved:
+            owner = plain(moved.get("owner")) or "nobody"
+            if record.get("handed") != owner:
+                out.write(HANDED.format(name=cut(quoted(record.get("name")), LABEL_CHARS), session=plain(session),
+                                        owner=cut(plain(moved.get("owner_name")), NAME_CHARS) or "nobody") + "\n")
+                out.flush()
+                write_sidekick(env, conversation, dict(record, handed=owner))
+            return False
+        if forks and record.get("handed"):
+            record = {k: v for k, v in record.items() if k != "handed"}
+            write_sidekick(env, conversation, record)
         items = new_items(record, waits, rules, touching) if forks else []
         lines, taken, size = [], [], 0
         for item in items:
@@ -767,7 +806,7 @@ def report(env, job):
     with CAPTURE.lock_file(env, "commit-" + conversation) as lock:
         CAPTURE.wait_for(lock, until)
         record = read_sidekick(env, conversation)
-        if record.get("sessionId") != session or record.get("discarded") or reported(record, sha, pushed):
+        if record.get("sessionId") != session or over(record) or reported(record, sha, pushed):
             return
         CAPTURE._deadline, CAPTURE._request_s = until, REPORT_S
         host = record.get("host") or ""
@@ -788,7 +827,7 @@ def report(env, job):
 def stop(env, conversation, payload, *folders):
     """The turn ended: the session's newest commit is reported when it was not yet."""
     record = read_sidekick(env, conversation)
-    if not record or record.get("discarded"):
+    if not record or over(record):
         return
     folder = checkout(record, *folders)
     sha, branch = newest(env, record, folder) if folder else ("", "")
@@ -832,7 +871,7 @@ def landing(env, conversation, payload):
     call = payload.get("tool_input")
     command = call.get("command") if isinstance(call, dict) and payload.get("tool_name") == "Bash" else None
     record = read_sidekick(env, conversation)
-    if not isinstance(command, str) or not record or record.get("discarded"):
+    if not isinstance(command, str) or not record or over(record):
         return
     cwd = payload["cwd"] if isinstance(payload.get("cwd"), str) else ""
     kinds, folder = landing_command(command, cwd)
@@ -894,10 +933,10 @@ def prompt(env, conversation):
         return
     alone = not listening(env, conversation, record["sessionId"])
     bound = STARTED + CAPTURE.PV4.seconds("BLUEPRINT_SIDEKICK_PROMPT_S", PROMPT_S)
-    waits, rules, touching = waiting(host, token, record["sessionId"], bound, PROMPT_S, whole=alone)
+    found = waiting(host, token, record["sessionId"], bound, PROMPT_S, whole=alone)
     out = Counted()
-    show(env, conversation, record["sessionId"], waits, rules, touching, out, forks=alone, untold=True)
-    if record.get("commit"):
+    show(env, conversation, record["sessionId"], *found, out, forks=alone, untold=True)
+    if record.get("commit") and not over(read_sidekick(env, conversation)):
         rows = rows_of(host, token, LANDING_PATH, {"session_id": record["sessionId"]}, bound, PROMPT_S)
         show_landing(env, conversation, record["sessionId"], [r for r in rows if r.get("landed") is True], out, BATCH_CHARS - out.size)
 
