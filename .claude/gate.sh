@@ -182,7 +182,7 @@ step repeat-causes fast <<'EOF'
 python3 scripts/check-repeat-causes.py
 EOF
 # bett3r-blueprint's hooks, monitor, bin and MCP server (split out of bett3r-ai-workflow 0.130.0).
-step hooks full 'plugins/bett3r-blueprint/hooks/*' 'plugins/bett3r-blueprint/monitors/*' 'plugins/bett3r-blueprint/bin/*' 'plugins/bett3r-blueprint/.mcp.json' 'plugins/bett3r-blueprint/README.md' 'plugins/bett3r-blueprint/skills/blueprint-pv4/*' 'scripts/test-blueprint-checks.py' 'scripts/test-blueprint-memory.py' 'scripts/test-blueprint-backfill.py' 'scripts/test-hooks.sh' 'scripts/fixtures/blueprint-pending/*' 'scripts/fixtures/plain-repository/*' <<'EOF'
+step hooks full 'plugins/bett3r-blueprint/hooks/*' 'plugins/bett3r-blueprint/monitors/*' 'plugins/bett3r-blueprint/bin/*' 'plugins/bett3r-blueprint/.mcp.json' 'plugins/bett3r-blueprint/README.md' 'plugins/bett3r-blueprint/skills/blueprint-pv4/*' 'scripts/test-blueprint-checks.py' 'scripts/test-blueprint-memory.py' 'scripts/test-blueprint-backfill.py' 'scripts/test-blueprint-sidekick.py' 'scripts/test-hooks.sh' 'scripts/fixtures/blueprint-pending/*' 'scripts/fixtures/plain-repository/*' <<'EOF'
 sh scripts/test-hooks.sh
 HOOK_SH=dash sh scripts/test-hooks.sh
 HOOK_SH=bash sh scripts/test-hooks.sh
